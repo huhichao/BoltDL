@@ -1,0 +1,13 @@
+[package]
+name = "boltdl-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "boltdl-cli"
+path = "src/main.rs"
+
+[dependencies]
+boltdl-core.workspace = true
+tokio.workspace = true

@@ -1,0 +1,15 @@
+pub mod engine;
+pub mod i18n;
+pub mod model;
+pub mod probe;
+pub mod scheduler;
+pub mod storage;
+pub mod store;
+
+pub use engine::DownloadManager;
+pub use i18n::{format_bytes, format_eta, format_speed, tr, Language, Strings};
+pub use model::{
+    AppConfig, CoreError, CoreResult, DownloadRequest, DownloadTask, EngineEvent, EngineSnapshot,
+    SegmentProgress, TaskId, TaskStatus,
+};
+pub use storage::{compute_sha256, default_data_dir, default_downloads_dir};

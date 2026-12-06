@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: boltdl-macos-arm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: boltdl-windows-x64
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Run core tests
+        run: cargo test -p boltdl-core
+      - name: Build release binaries
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            target/${{ matrix.target }}/release/boltdl
+            target/${{ matrix.target }}/release/boltdl.exe
+            target/${{ matrix.target }}/release/boltdl-cli
+            target/${{ matrix.target }}/release/boltdl-cli.exe
+          if-no-files-found: ignore

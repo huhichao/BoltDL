@@ -3,21 +3,23 @@ use crate::platform::{
 };
 use block2::RcBlock;
 use boltdl_core::{
-    format_bytes, format_eta, format_speed, theme_button_label, tr, DownloadManager, DownloadTask,
-    EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus, ThemeMode,
+    format_bytes, format_eta, format_speed, theme_button_label, tr, CloseDecision,
+    DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus,
+    ThemeMode,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
-    NSBezierPath, NSBezelStyle, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSEvent, NSEventModifierFlags, NSFont, NSFontWeightMedium, NSFontWeightRegular,
-    NSFontWeightSemibold, NSForegroundColorAttributeName, NSFontAttributeName, NSMenu, NSMenuItem,
-    NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeString, NSScrollView, NSStringDrawing,
-    NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
-    NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearance, NSAppearanceNameAqua,
+    NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+    NSBackingStoreType, NSBezierPath, NSBezelStyle, NSButton, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
+    NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName,
+    NSMenu, NSMenuItem, NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeString, NSScrollView,
+    NSStringDrawing, NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -1135,21 +1137,46 @@ define_class!(
 
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, sender: &NSWindow) -> bool {
-            let should_minimize = self
-                .ivars()
-                .shared
-                .get()
-                .is_some_and(|s| s.manager.should_minimize_on_close());
-            if should_minimize {
-                sender.miniaturize(None);
-                false
+            if let Some(shared) = self.ivars().shared.get() {
+                match shared.manager.close_decision() {
+                    CloseDecision::Minimize => {
+                        sender.miniaturize(None);
+                        false
+                    }
+                    CloseDecision::QuitDirectly => {
+                        if let Some(h) = self.ivars().add_panel.borrow_mut().take() {
+                            h.panel.close();
+                        }
+                        if let Some(h) = self.ivars().settings_panel.borrow_mut().take() {
+                            h.panel.close();
+                        }
+                        true
+                    }
+                    CloseDecision::ConfirmQuit => {
+                        let mtm = MainThreadMarker::from(self);
+                        let lang = shared.manager.config().language;
+                        let s = tr(lang);
+                        let alert = NSAlert::new(mtm);
+                        alert.setAlertStyle(NSAlertStyle::Warning);
+                        alert.setMessageText(&ns_str(s.confirm_quit_title));
+                        alert.setInformativeText(&ns_str(s.confirm_quit_message));
+                        alert.addButtonWithTitle(&ns_str(s.btn_quit_confirm));
+                        alert.addButtonWithTitle(&ns_str(s.btn_close));
+                        let confirmed = alert.runModal() == NSAlertFirstButtonReturn;
+                        if confirmed {
+                            if let Some(h) = self.ivars().add_panel.borrow_mut().take() {
+                                h.panel.close();
+                            }
+                            if let Some(h) = self.ivars().settings_panel.borrow_mut().take() {
+                                h.panel.close();
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
             } else {
-                if let Some(h) = self.ivars().add_panel.borrow_mut().take() {
-                    h.panel.close();
-                }
-                if let Some(h) = self.ivars().settings_panel.borrow_mut().take() {
-                    h.panel.close();
-                }
                 true
             }
         }
@@ -1981,7 +2008,7 @@ impl AppDelegate {
                 mtm,
             )
         };
-        close_min_btn.setFrame(CGRect::new(CGPoint::new(20.0, 84.0), CGSize::new(230.0, 22.0)));
+        close_min_btn.setFrame(CGRect::new(CGPoint::new(20.0, 84.0), CGSize::new(160.0, 22.0)));
         close_min_btn.setState(if cfg.minimize_to_tray {
             NSControlStateValueOn
         } else {
@@ -1997,7 +2024,7 @@ impl AppDelegate {
                 mtm,
             )
         };
-        close_quit_btn.setFrame(CGRect::new(CGPoint::new(256.0, 84.0), CGSize::new(150.0, 22.0)));
+        close_quit_btn.setFrame(CGRect::new(CGPoint::new(186.0, 84.0), CGSize::new(140.0, 22.0)));
         close_quit_btn.setState(if !cfg.minimize_to_tray {
             NSControlStateValueOn
         } else {

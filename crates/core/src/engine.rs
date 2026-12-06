@@ -21,6 +21,13 @@ const USER_AGENT: &str = "BoltDL/0.1 (Fast Native Rust Downloader)";
 const WRITE_BUFFER_BYTES: usize = 256 * 1024; // 256 KiB per worker
 const MAX_SEGMENT_RETRIES: usize = 5;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseDecision {
+    Minimize,
+    QuitDirectly,
+    ConfirmQuit,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StopReason {
     Pause,
@@ -282,11 +289,17 @@ impl DownloadManager {
             .any(|t| t.status.is_active())
     }
 
-    /// Returns `true` when closing the main window should minimize instead of quitting
-    /// (only when `minimize_to_tray` is enabled AND at least one download task is active).
-    pub fn should_minimize_on_close(&self) -> bool {
+    /// Evaluates what closing the main window should do given `AppConfig::minimize_to_tray`
+    /// and whether any download task is currently active.
+    pub fn close_decision(&self) -> CloseDecision {
         let st = self.inner.state.lock().unwrap();
-        st.config.minimize_to_tray && st.tasks.iter().any(|t| t.status.is_active())
+        if st.config.minimize_to_tray {
+            CloseDecision::Minimize
+        } else if st.tasks.iter().any(|t| t.status.is_active()) {
+            CloseDecision::ConfirmQuit
+        } else {
+            CloseDecision::QuitDirectly
+        }
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
@@ -1529,7 +1542,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_should_minimize_on_close_requires_setting_and_active_task() {
+    async fn test_close_decision_policy() {
         let uniq = now_unix_secs();
         let tmp_dir = std::env::temp_dir().join(format!("boltdl_test_close_policy_{uniq}"));
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -1538,11 +1551,17 @@ mod tests {
         let mgr = DownloadManager::with_runtime(tmp_dir.clone(), tokio::runtime::Handle::current())
             .unwrap();
 
-        // Default config has minimize_to_tray = true, but no tasks -> quit directly.
+        // Default minimize_to_tray = true -> always minimizes regardless of task count.
         assert!(!mgr.has_active_tasks());
-        assert!(!mgr.should_minimize_on_close());
+        assert_eq!(mgr.close_decision(), CloseDecision::Minimize);
 
-        // Add a task that stays active, then pause it.
+        // Switching to Quit directly with no active tasks -> quits immediately without prompt.
+        let mut cfg = mgr.config();
+        cfg.minimize_to_tray = false;
+        mgr.update_config(cfg.clone()).unwrap();
+        assert_eq!(mgr.close_decision(), CloseDecision::QuitDirectly);
+
+        // Adding an active task while in Quit directly mode -> requires user confirmation.
         let id = mgr
             .add_download(DownloadRequest {
                 url: "http://127.0.0.1:9/unreachable.bin".to_string(),
@@ -1552,20 +1571,17 @@ mod tests {
             })
             .unwrap();
         assert!(mgr.has_active_tasks());
-        assert!(mgr.should_minimize_on_close());
+        assert_eq!(mgr.close_decision(), CloseDecision::ConfirmQuit);
 
-        // Switching minimize_to_tray off forces direct quit even with active tasks.
-        let mut cfg = mgr.config();
-        cfg.minimize_to_tray = false;
-        mgr.update_config(cfg.clone()).unwrap();
-        assert!(!mgr.should_minimize_on_close());
-
-        // Re-enable setting, then pause task -> no active tasks -> quit directly.
-        cfg.minimize_to_tray = true;
-        mgr.update_config(cfg).unwrap();
+        // Pausing the task -> no active tasks -> quits directly again.
         mgr.pause(id).unwrap();
         assert!(!mgr.has_active_tasks());
-        assert!(!mgr.should_minimize_on_close());
+        assert_eq!(mgr.close_decision(), CloseDecision::QuitDirectly);
+
+        // Switching back to Minimize with paused/idle tasks -> still minimizes.
+        cfg.minimize_to_tray = true;
+        mgr.update_config(cfg).unwrap();
+        assert_eq!(mgr.close_decision(), CloseDecision::Minimize);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

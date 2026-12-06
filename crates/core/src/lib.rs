@@ -6,7 +6,7 @@ pub mod scheduler;
 pub mod storage;
 pub mod store;
 
-pub use engine::DownloadManager;
+pub use engine::{CloseDecision, DownloadManager};
 pub use i18n::{
     format_bytes, format_eta, format_speed, theme_button_label, tr, Language, Strings,
 };

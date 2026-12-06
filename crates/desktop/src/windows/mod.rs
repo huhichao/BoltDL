@@ -4,8 +4,9 @@ use crate::platform::{
     extract_http_urls, open_file, reveal_task_in_folder, truncate_middle, FilterTab,
 };
 use boltdl_core::{
-    format_bytes, format_eta, format_speed, theme_button_label, tr, DownloadManager, DownloadTask,
-    EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus, ThemeMode,
+    format_bytes, format_eta, format_speed, theme_button_label, tr, CloseDecision,
+    DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus,
+    ThemeMode,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -43,15 +44,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowTextW,
-    ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_MULTILINE,
-    ES_WANTRETURN, HMENU, IDC_ARROW, IDI_APPLICATION, MSG, SW_MINIMIZE, SW_SHOW, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    GetMessageW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON,
+    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL,
+    ES_MULTILINE, ES_WANTRETURN, HMENU, IDC_ARROW, IDI_APPLICATION, IDYES, MB_DEFBUTTON2,
+    MB_ICONQUESTION, MB_YESNO, MSG, SW_MINIMIZE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT,
+    WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_GROUP, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
@@ -1318,7 +1319,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         WS_GROUP | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
         18,
         338,
-        230,
+        160,
         22,
         ID_SET_CLOSE_MIN,
     ) {
@@ -1330,9 +1331,9 @@ unsafe fn open_settings_modal(parent: HWND) {
         w!("BUTTON"),
         s.close_quit,
         WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-        254,
+        186,
         338,
-        150,
+        140,
         22,
         ID_SET_CLOSE_QUIT,
     ) {
@@ -1550,15 +1551,32 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            let should_minimize = APP_STATE.with(|c| {
+            let decision_and_lang = APP_STATE.with(|c| {
                 c.borrow()
                     .as_ref()
-                    .is_some_and(|st| st.manager.should_minimize_on_close())
+                    .map(|st| (st.manager.close_decision(), st.snapshot.config.language))
             });
-            if should_minimize {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
-            } else {
-                let _ = DestroyWindow(hwnd);
+            match decision_and_lang {
+                Some((CloseDecision::Minimize, _)) => {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                Some((CloseDecision::ConfirmQuit, lang)) => {
+                    let s = tr(lang);
+                    let msg_w = to_wide(s.confirm_quit_message);
+                    let title_w = to_wide(s.confirm_quit_title);
+                    let res = MessageBoxW(
+                        Some(hwnd),
+                        PCWSTR(msg_w.as_ptr()),
+                        PCWSTR(title_w.as_ptr()),
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                    );
+                    if res == IDYES {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+                _ => {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             LRESULT(0)
         }

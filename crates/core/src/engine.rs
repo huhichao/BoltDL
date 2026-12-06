@@ -1,3 +1,4 @@
+use crate::memory::reclaim_process_memory;
 use crate::model::{
     now_unix_secs, AppConfig, CoreError, CoreResult, DownloadRequest, DownloadTask, EngineEvent,
     EngineSnapshot, SegmentProgress, TaskId, TaskStatus, ThemeMode,
@@ -12,14 +13,18 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
 use url::Url;
 
 const USER_AGENT: &str = "BoltDL/0.1 (Fast Native Rust Downloader)";
 const WRITE_BUFFER_BYTES: usize = 256 * 1024; // 256 KiB per worker
+const WRITE_BUFFER_POOL_MAX: usize = 16;
 const MAX_SEGMENT_RETRIES: usize = 5;
+const IDLE_DRAIN_DELAY: Duration = Duration::from_secs(10);
+const IO_THREAD_STACK_BYTES: usize = 512 * 1024;
+const BLOCKING_DISK_STACK_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StopReason {
@@ -108,6 +113,62 @@ impl RateLimiter {
     }
 }
 
+struct WriteBufferPool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl WriteBufferPool {
+    fn new() -> Self {
+        Self {
+            buffers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take(&self) -> Vec<u8> {
+        if let Some(mut buf) = self.buffers.lock().unwrap().pop() {
+            buf.clear();
+            buf
+        } else {
+            Vec::with_capacity(WRITE_BUFFER_BYTES)
+        }
+    }
+
+    fn recycle(&self, mut buf: Vec<u8>) {
+        // Only pool reasonably-sized chunk buffers to avoid retaining oversized allocations.
+        if buf.capacity() < WRITE_BUFFER_BYTES || buf.capacity() > WRITE_BUFFER_BYTES * 2 {
+            return;
+        }
+        buf.clear();
+        let mut pool = self.buffers.lock().unwrap();
+        if pool.len() < WRITE_BUFFER_POOL_MAX {
+            pool.push(buf);
+        }
+    }
+
+    fn drain(&self) {
+        let mut pool = self.buffers.lock().unwrap();
+        pool.clear();
+        pool.shrink_to_fit();
+    }
+}
+
+struct OwnedRuntime {
+    shutdown: Arc<Notify>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for OwnedRuntime {
+    fn drop(&mut self) {
+        self.shutdown.notify_one();
+        if let Some(handle) = self.thread.take() {
+            // Avoid deadlocking if somehow dropped from inside the runtime thread itself.
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 struct HttpClients {
     /// Dedicated HTTP/1.1 client for multi-segment parallel TCP Range downloads.
     h1: Client,
@@ -122,7 +183,8 @@ impl HttpClients {
                 .user_agent(USER_AGENT)
                 .connect_timeout(Duration::from_secs(15))
                 .read_timeout(Duration::from_secs(30))
-                .pool_max_idle_per_host(32)
+                .pool_idle_timeout(IDLE_DRAIN_DELAY)
+                .pool_max_idle_per_host(16)
                 .tcp_nodelay(true);
             if h1_only {
                 b = b.http1_only();
@@ -145,12 +207,75 @@ struct ManagerInner {
     store: StateStore,
     state: Mutex<PersistedState>,
     controls: Mutex<HashMap<TaskId, Arc<TaskControl>>>,
-    clients: Mutex<Arc<HttpClients>>,
+    /// Lazily constructed on first download and dropped on 10s idle drain to release
+    /// native TLS session buffers (macOS Security.framework / Windows SChannel).
+    clients: Mutex<Option<Arc<HttpClients>>>,
+    buffer_pool: Arc<WriteBufferPool>,
     limiter: Arc<RateLimiter>,
     events: broadcast::Sender<EngineEvent>,
-    wake_ticker: Notify,
+    wake_ticker: Arc<Notify>,
     rt_handle: tokio::runtime::Handle,
-    _owned_rt: Option<tokio::runtime::Runtime>,
+    _owned_rt: Option<OwnedRuntime>,
+}
+
+impl ManagerInner {
+    fn is_idle(&self) -> bool {
+        if !self.controls.lock().unwrap().is_empty() {
+            return false;
+        }
+        let st = self.state.lock().unwrap();
+        !st.tasks.iter().any(|t| t.status.is_active())
+    }
+
+    fn get_or_init_clients(&self) -> CoreResult<Arc<HttpClients>> {
+        if let Some(existing) = self.clients.lock().unwrap().as_ref() {
+            return Ok(existing.clone());
+        }
+        let proxy_url = self.state.lock().unwrap().config.proxy_url.clone();
+        let built = Arc::new(
+            HttpClients::build(proxy_url.as_deref()).or_else(|_| HttpClients::build(None))?,
+        );
+        let mut guard = self.clients.lock().unwrap();
+        if let Some(existing) = guard.as_ref() {
+            return Ok(existing.clone());
+        }
+        *guard = Some(built.clone());
+        Ok(built)
+    }
+
+    /// Drains idle HTTP connection/TLS pools, write buffers, and dynamic collection slack,
+    /// then asks the OS allocator/kernel to reclaim unused physical pages.
+    fn drain_idle_resources(&self) -> bool {
+        if !self.is_idle() {
+            return false;
+        }
+
+        // 1. Drop HTTP clients so idle hyper sockets & native TLS session buffers are freed.
+        let dropped_clients = self.clients.lock().unwrap().take();
+        drop(dropped_clients);
+
+        // 2. Release all pooled 256 KiB chunk write buffers.
+        self.buffer_pool.drain();
+
+        // 3. Shrink dynamic collections.
+        {
+            let mut ctrls = self.controls.lock().unwrap();
+            if ctrls.is_empty() {
+                ctrls.shrink_to_fit();
+            }
+        }
+        {
+            let mut st = self.state.lock().unwrap();
+            for task in &mut st.tasks {
+                task.segments.shrink_to_fit();
+            }
+            st.tasks.shrink_to_fit();
+        }
+
+        // 4. Return freed heap pages back to the OS.
+        reclaim_process_memory();
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -159,21 +284,50 @@ pub struct DownloadManager {
 }
 
 impl DownloadManager {
-    /// Creates a manager backed by a lean 2-thread Tokio runtime (minimal RAM overhead).
+    /// Creates a manager backed by a lightweight single-threaded Tokio reactor (`current_thread`)
+    /// plus a bounded, 256 KiB-stack blocking disk I/O pool for minimal idle RAM overhead.
     pub fn new() -> CoreResult<Self> {
         Self::with_data_dir(default_data_dir())
     }
 
     pub fn with_data_dir(data_dir: PathBuf) -> CoreResult<Self> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(8)
-            .thread_name("boltdl-io")
-            .enable_all()
-            .build()
+        let (tx, rx) = std::sync::mpsc::sync_channel::<CoreResult<tokio::runtime::Handle>>(1);
+        let shutdown = Arc::new(Notify::new());
+        let shutdown_bg = shutdown.clone();
+
+        let thread = std::thread::Builder::new()
+            .name("boltdl-io".to_string())
+            .stack_size(IO_THREAD_STACK_BYTES)
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .max_blocking_threads(4)
+                    .thread_keep_alive(IDLE_DRAIN_DELAY)
+                    .thread_stack_size(BLOCKING_DISK_STACK_BYTES)
+                    .thread_name("boltdl-disk")
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = tx.send(Err(CoreError::Io(e)));
+                        return;
+                    }
+                };
+                let _ = tx.send(Ok(rt.handle().clone()));
+                rt.block_on(async move {
+                    shutdown_bg.notified().await;
+                });
+            })
             .map_err(CoreError::Io)?;
-        let handle = rt.handle().clone();
-        Self::init_internal(data_dir, handle, Some(rt))
+
+        let handle = rx
+            .recv()
+            .map_err(|e| CoreError::State(format!("Failed to initialize Tokio runtime: {e}")))??;
+        let owned = OwnedRuntime {
+            shutdown,
+            thread: Some(thread),
+        };
+        Self::init_internal(data_dir, handle, Some(owned))
     }
 
     /// Creates a manager attached to an existing Tokio runtime (useful in async CLI/tests).
@@ -184,14 +338,10 @@ impl DownloadManager {
     fn init_internal(
         data_dir: PathBuf,
         rt_handle: tokio::runtime::Handle,
-        owned_rt: Option<tokio::runtime::Runtime>,
+        owned_rt: Option<OwnedRuntime>,
     ) -> CoreResult<Self> {
         let store = StateStore::new(&data_dir);
         let persisted = store.load();
-        let clients = Arc::new(
-            HttpClients::build(persisted.config.proxy_url.as_deref())
-                .or_else(|_| HttpClients::build(None))?,
-        );
         let limiter = Arc::new(RateLimiter::new(persisted.config.speed_limit_bps));
         let (events, _) = broadcast::channel(128);
 
@@ -199,10 +349,11 @@ impl DownloadManager {
             store,
             state: Mutex::new(persisted),
             controls: Mutex::new(HashMap::new()),
-            clients: Mutex::new(clients),
+            clients: Mutex::new(None),
+            buffer_pool: Arc::new(WriteBufferPool::new()),
             limiter,
             events,
-            wake_ticker: Notify::new(),
+            wake_ticker: Arc::new(Notify::new()),
             rt_handle: rt_handle.clone(),
             _owned_rt: owned_rt,
         });
@@ -235,8 +386,23 @@ impl DownloadManager {
         };
 
         if proxy_changed {
-            let new_clients = Arc::new(HttpClients::build(new_cfg.proxy_url.as_deref())?);
-            *self.inner.clients.lock().unwrap() = new_clients;
+            if let Some(raw) = new_cfg
+                .proxy_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                // Validate proxy URL upfront without eagerly building idle HTTP clients.
+                Proxy::all(raw)
+                    .map_err(|e| CoreError::InvalidUrl(format!("Invalid proxy: {e}")))?;
+            }
+            let has_active = !self.inner.controls.lock().unwrap().is_empty();
+            if has_active {
+                let new_clients = Arc::new(HttpClients::build(new_cfg.proxy_url.as_deref())?);
+                *self.inner.clients.lock().unwrap() = Some(new_clients);
+            } else {
+                *self.inner.clients.lock().unwrap() = None;
+            }
         }
 
         self.inner.limiter.set_limit(new_cfg.speed_limit_bps);
@@ -270,6 +436,26 @@ impl DownloadManager {
 
     pub fn toggle_theme(&self, is_effective_dark: bool) -> ThemeMode {
         self.set_theme(ThemeMode::toggle_from_effective_dark(is_effective_dark))
+    }
+
+    /// Fast, zero-allocation summary `(active_count, total_speed_bps)` for background status/tray updates.
+    pub fn active_summary(&self) -> (usize, u64) {
+        let st = self.inner.state.lock().unwrap();
+        let mut active_count = 0usize;
+        let mut total_speed_bps = 0u64;
+        for t in &st.tasks {
+            if t.status.is_active() {
+                active_count += 1;
+                total_speed_bps = total_speed_bps.saturating_add(t.speed_bps);
+            }
+        }
+        (active_count, total_speed_bps)
+    }
+
+    /// Immediately drains idle HTTP/TLS pools, chunk write buffers, and collection slack
+    /// if no download task is currently active. Returns `true` if resources were drained.
+    pub fn drain_idle_now(&self) -> bool {
+        self.inner.drain_idle_resources()
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
@@ -687,7 +873,7 @@ impl DownloadManager {
             (t, st.config.min_split_bytes)
         };
 
-        let clients = self.inner.clients.lock().unwrap().clone();
+        let clients = self.inner.get_or_init_clients()?;
 
         // Check if we can seamlessly resume existing multi-segment state.
         let can_resume_segments = task.supports_range
@@ -805,12 +991,23 @@ impl DownloadManager {
                 let file = file.clone();
                 let ctrl = ctrl.clone();
                 let limiter = self.inner.limiter.clone();
+                let buffer_pool = self.inner.buffer_pool.clone();
                 let fallback = fallback_single.clone();
                 let if_range = if_range.clone();
 
                 join_set.spawn(async move {
-                    run_segment_worker(client, url, if_range, sched, file, ctrl, limiter, fallback)
-                        .await
+                    run_segment_worker(
+                        client,
+                        url,
+                        if_range,
+                        sched,
+                        file,
+                        ctrl,
+                        limiter,
+                        buffer_pool,
+                        fallback,
+                    )
+                    .await
                 });
             }
 
@@ -946,7 +1143,8 @@ impl DownloadManager {
         }
 
         let mut offset = 0u64;
-        let mut buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
+        let buffer_pool = self.inner.buffer_pool.clone();
+        let mut buf = buffer_pool.take();
         let mut buf_start = 0u64;
 
         loop {
@@ -969,21 +1167,33 @@ impl DownloadManager {
             ctrl.bytes_counter.store(offset, Ordering::Release);
 
             if buf.len() >= WRITE_BUFFER_BYTES {
-                let data = std::mem::replace(&mut buf, Vec::with_capacity(WRITE_BUFFER_BYTES));
+                let data = std::mem::replace(&mut buf, buffer_pool.take());
                 let f = file.clone();
+                let pool = buffer_pool.clone();
                 let write_off = buf_start;
-                tokio::task::spawn_blocking(move || f.write_all_at(write_off, &data))
-                    .await
-                    .map_err(|e| CoreError::State(e.to_string()))??;
+                tokio::task::spawn_blocking(move || {
+                    let res = f.write_all_at(write_off, &data);
+                    pool.recycle(data);
+                    res
+                })
+                .await
+                .map_err(|e| CoreError::State(e.to_string()))??;
             }
         }
 
         if !buf.is_empty() {
             let f = file.clone();
+            let pool = buffer_pool.clone();
             let write_off = buf_start;
-            tokio::task::spawn_blocking(move || f.write_all_at(write_off, &buf))
-                .await
-                .map_err(|e| CoreError::State(e.to_string()))??;
+            tokio::task::spawn_blocking(move || {
+                let res = f.write_all_at(write_off, &buf);
+                pool.recycle(buf);
+                res
+            })
+            .await
+            .map_err(|e| CoreError::State(e.to_string()))??;
+        } else {
+            buffer_pool.recycle(buf);
         }
         let f = file.clone();
         tokio::task::spawn_blocking(move || f.sync_data())
@@ -1007,31 +1217,73 @@ impl DownloadManager {
     }
 
     fn spawn_telemetry_loop(&self) {
-        let inner = self.inner.clone();
-        let rt = inner.rt_handle.clone();
+        let weak: Weak<ManagerInner> = Arc::downgrade(&self.inner);
+        let rt = self.inner.rt_handle.clone();
         rt.spawn(async move {
             let mut last_bytes: HashMap<TaskId, u64> = HashMap::new();
             let mut ema_speed: HashMap<TaskId, f64> = HashMap::new();
             let mut last_tick = Instant::now();
             let mut last_save = Instant::now();
+            // Drain startup scratch memory after 10s if launched into idle background,
+            // and after every completed/paused download batch.
+            let mut needs_idle_drain = true;
 
             loop {
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+
                 let active_controls: Vec<(TaskId, Arc<TaskControl>)> = {
                     let ctrls = inner.controls.lock().unwrap();
                     ctrls.iter().map(|(&id, c)| (id, c.clone())).collect()
                 };
 
                 if active_controls.is_empty() {
-                    last_bytes.clear();
-                    ema_speed.clear();
-                    // Sleep with zero CPU usage until a download starts!
-                    inner.wake_ticker.notified().await;
+                    if !last_bytes.is_empty() {
+                        last_bytes.clear();
+                        last_bytes.shrink_to_fit();
+                    }
+                    if !ema_speed.is_empty() {
+                        ema_speed.clear();
+                        ema_speed.shrink_to_fit();
+                    }
+
+                    if needs_idle_drain {
+                        // Wait 10 seconds of uninterrupted idleness before draining pools & OS pages.
+                        let notified = inner.wake_ticker.clone().notified_owned();
+                        drop(inner);
+                        tokio::select! {
+                            _ = notified => {
+                                // New download started before idle window elapsed.
+                            }
+                            _ = tokio::time::sleep(IDLE_DRAIN_DELAY) => {
+                                if let Some(inner) = weak.upgrade() {
+                                    if inner.drain_idle_resources() {
+                                        needs_idle_drain = false;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        // Sleep with zero CPU usage & zero timers until a download starts.
+                        let notified = inner.wake_ticker.clone().notified_owned();
+                        drop(inner);
+                        notified.await;
+                    }
                     last_tick = Instant::now();
                     last_save = Instant::now();
                     continue;
                 }
 
+                needs_idle_drain = true;
+                drop(inner);
                 tokio::time::sleep(Duration::from_millis(150)).await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+
                 let now = Instant::now();
                 let dt = now.duration_since(last_tick).as_secs_f64().max(0.05);
                 last_tick = now;
@@ -1089,6 +1341,7 @@ impl DownloadManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_segment_worker(
     client: Client,
     url: String,
@@ -1097,6 +1350,7 @@ async fn run_segment_worker(
     file: PositionalFile,
     ctrl: Arc<TaskControl>,
     limiter: Arc<RateLimiter>,
+    buffer_pool: Arc<WriteBufferPool>,
     fallback_single: Arc<AtomicBool>,
 ) -> CoreResult<()> {
     let mut retries = 0usize;
@@ -1114,6 +1368,7 @@ async fn run_segment_worker(
             &file,
             &ctrl,
             &limiter,
+            &buffer_pool,
             &fallback_single,
         )
         .await;
@@ -1154,6 +1409,7 @@ async fn download_one_segment(
     file: &PositionalFile,
     ctrl: &Arc<TaskControl>,
     limiter: &Arc<RateLimiter>,
+    buffer_pool: &Arc<WriteBufferPool>,
     fallback_single: &Arc<AtomicBool>,
 ) -> CoreResult<()> {
     let (start_cur, end_excl) = seg.current_range();
@@ -1185,7 +1441,7 @@ async fn download_one_segment(
         )));
     }
 
-    let mut buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
+    let mut buf = buffer_pool.take();
     let mut buf_offset = start_cur;
 
     loop {
@@ -1219,15 +1475,21 @@ async fn download_one_segment(
 
         if buf.len() >= WRITE_BUFFER_BYTES {
             let flush_len = buf.len() as u64;
-            let data = std::mem::replace(&mut buf, Vec::with_capacity(WRITE_BUFFER_BYTES));
+            let data = std::mem::replace(&mut buf, buffer_pool.take());
             let f = file.clone();
+            let pool = buffer_pool.clone();
             let off = buf_offset;
-            let write_res = tokio::task::spawn_blocking(move || f.write_all_at(off, &data))
-                .await
-                .map_err(|e| CoreError::State(e.to_string()))?;
+            let write_res = tokio::task::spawn_blocking(move || {
+                let res = f.write_all_at(off, &data);
+                pool.recycle(data);
+                res
+            })
+            .await
+            .map_err(|e| CoreError::State(e.to_string()))?;
             if let Err(io_err) = write_res {
                 seg.rollback(flush_len);
                 ctrl.bytes_counter.fetch_sub(flush_len, Ordering::Relaxed);
+                buffer_pool.recycle(buf);
                 return Err(CoreError::Io(io_err));
             }
         }
@@ -1241,15 +1503,22 @@ async fn download_one_segment(
     if !buf.is_empty() {
         let flush_len = buf.len() as u64;
         let f = file.clone();
+        let pool = buffer_pool.clone();
         let off = buf_offset;
-        let write_res = tokio::task::spawn_blocking(move || f.write_all_at(off, &buf))
-            .await
-            .map_err(|e| CoreError::State(e.to_string()))?;
+        let write_res = tokio::task::spawn_blocking(move || {
+            let res = f.write_all_at(off, &buf);
+            pool.recycle(buf);
+            res
+        })
+        .await
+        .map_err(|e| CoreError::State(e.to_string()))?;
         if let Err(io_err) = write_res {
             seg.rollback(flush_len);
             ctrl.bytes_counter.fetch_sub(flush_len, Ordering::Relaxed);
             return Err(CoreError::Io(io_err));
         }
+    } else {
+        buffer_pool.recycle(buf);
     }
 
     // Verify we actually finished `[start, current_end)` unless stopped/fallback.
@@ -1507,6 +1776,142 @@ mod tests {
 
         let task = mgr.get_task(id).unwrap();
         assert_eq!(task.filename, "resumable.bin");
+        assert_eq!(mgr.verify_sha256(id).unwrap(), expected_hash);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_idle_drain_releases_clients_and_buffers_and_rebuilds_cleanly() {
+        let size = 1024 * 1024 + 333;
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 19 + 5) % 251) as u8).collect();
+        let expected_hash = {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(&payload);
+            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+
+        let url = spawn_mock_range_server(Arc::new(payload), true).await;
+        let tmp_dir = std::env::temp_dir().join(format!("boltdl_test_drain_{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mgr = DownloadManager::with_runtime(tmp_dir.clone(), tokio::runtime::Handle::current())
+            .unwrap();
+        // Clients start unallocated (lazy init).
+        assert!(mgr.inner.clients.lock().unwrap().is_none());
+
+        let mut cfg = mgr.config();
+        cfg.default_dir = tmp_dir.clone();
+        cfg.min_split_bytes = 128 * 1024;
+        mgr.update_config(cfg).unwrap();
+
+        let mut rx = mgr.subscribe();
+        let id1 = mgr
+            .add_download(DownloadRequest {
+                url: url.clone(),
+                save_dir: Some(tmp_dir.clone()),
+                filename: Some("first.bin".into()),
+                connections: Some(4),
+            })
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(EngineEvent::TaskCompleted { id: done_id, .. }) = rx.recv().await {
+                    if done_id == id1 {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("first download timed out");
+
+        assert!(mgr.inner.clients.lock().unwrap().is_some());
+        assert_eq!(mgr.active_summary().0, 0);
+
+        // Drain idle resources -> HTTP clients and write buffer pool must be empty.
+        assert!(mgr.drain_idle_now());
+        assert!(mgr.inner.clients.lock().unwrap().is_none());
+        assert!(mgr.inner.buffer_pool.buffers.lock().unwrap().is_empty());
+
+        // Subsequent download transparently recreates clients and completes with intact SHA-256.
+        let id2 = mgr
+            .add_download(DownloadRequest {
+                url,
+                save_dir: Some(tmp_dir.clone()),
+                filename: Some("second.bin".into()),
+                connections: Some(4),
+            })
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(EngineEvent::TaskCompleted { id: done_id, .. }) = rx.recv().await {
+                    if done_id == id2 {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("second download timed out");
+
+        assert_eq!(mgr.verify_sha256(id2).unwrap(), expected_hash);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_lean_current_thread_runtime_handles_16_segments() {
+        let size = 4 * 1024 * 1024 + 99;
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 29 + 11) % 251) as u8).collect();
+        let expected_hash = {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(&payload);
+            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+
+        let tmp_dir = std::env::temp_dir().join(format!("boltdl_test_lean_rt_{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mgr = DownloadManager::with_data_dir(tmp_dir.clone()).unwrap();
+        let mut cfg = mgr.config();
+        cfg.default_dir = tmp_dir.clone();
+        cfg.min_split_bytes = 256 * 1024;
+        mgr.update_config(cfg).unwrap();
+
+        let url = mgr
+            .runtime_handle()
+            .block_on(spawn_mock_range_server(Arc::new(payload), true));
+
+        let mut rx = mgr.subscribe();
+        let id = mgr
+            .add_download(DownloadRequest {
+                url,
+                save_dir: Some(tmp_dir.clone()),
+                filename: Some("lean16.bin".into()),
+                connections: Some(16),
+            })
+            .unwrap();
+
+        // Also exercises CLI-style `runtime_handle().block_on(...)` on the owned current_thread runtime.
+        mgr.runtime_handle().block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    match rx.recv().await {
+                        Ok(EngineEvent::TaskCompleted { id: done_id, .. }) if done_id == id => break,
+                        Ok(EngineEvent::TaskFailed { id: fid, error }) if fid == id => {
+                            panic!("Download failed: {error}");
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("16-segment download on lean runtime timed out");
+        });
+
         assert_eq!(mgr.verify_sha256(id).unwrap(), expected_hash);
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -1,4 +1,4 @@
-use boltdl_core::{DownloadTask, TaskStatus};
+use boltdl_core::{AppConfig, DownloadTask, Language, TaskStatus, ThemeMode};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,6 +14,58 @@ impl FilterTab {
             Self::All => true,
             Self::Active => !matches!(task.status, TaskStatus::Completed | TaskStatus::Canceled),
             Self::Completed => matches!(task.status, TaskStatus::Completed),
+        }
+    }
+}
+
+/// Last normal window frame/position retained across transient window destroy/recreate cycles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub is_maximized: bool,
+}
+
+/// Pure-Rust resident UI session state kept alive while the native window shell is destroyed
+/// in background/tray mode or unloaded while minimized.
+#[derive(Debug, Clone)]
+pub struct UiSessionState {
+    pub filter: FilterTab,
+    pub theme: ThemeMode,
+    pub language: Language,
+    pub scroll_y: f64,
+    pub window_bounds: Option<WindowBounds>,
+    pub startup_ms: f64,
+}
+
+impl UiSessionState {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            filter: FilterTab::All,
+            theme: cfg.theme,
+            language: cfg.language,
+            scroll_y: 0.0,
+            window_bounds: None,
+            startup_ms: 0.0,
+        }
+    }
+
+    pub fn sync_from_config(&mut self, cfg: &AppConfig) {
+        self.theme = cfg.theme;
+        self.language = cfg.language;
+    }
+
+    pub fn save_window_bounds(&mut self, x: f64, y: f64, width: f64, height: f64, is_maximized: bool) {
+        if width >= 320.0 && height >= 240.0 {
+            self.window_bounds = Some(WindowBounds {
+                x,
+                y,
+                width,
+                height,
+                is_maximized,
+            });
         }
     }
 }
@@ -195,5 +247,41 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_ui_session_state_persists_bounds_and_syncs_config() {
+        let mut cfg = AppConfig::default();
+        cfg.theme = ThemeMode::Dark;
+        cfg.language = Language::EnUs;
+
+        let mut session = UiSessionState::from_config(&cfg);
+        assert_eq!(session.filter, FilterTab::All);
+        assert_eq!(session.theme, ThemeMode::Dark);
+        assert_eq!(session.language, Language::EnUs);
+        assert_eq!(session.scroll_y, 0.0);
+        assert!(session.window_bounds.is_none());
+
+        // Reject degenerate/minimized bounds; keep valid normal frame.
+        session.save_window_bounds(0.0, 0.0, 120.0, 40.0, false);
+        assert!(session.window_bounds.is_none());
+
+        session.save_window_bounds(120.0, 80.0, 960.0, 620.0, false);
+        assert_eq!(
+            session.window_bounds,
+            Some(WindowBounds {
+                x: 120.0,
+                y: 80.0,
+                width: 960.0,
+                height: 620.0,
+                is_maximized: false,
+            })
+        );
+
+        cfg.theme = ThemeMode::Light;
+        cfg.language = Language::ZhCn;
+        session.sync_from_config(&cfg);
+        assert_eq!(session.theme, ThemeMode::Light);
+        assert_eq!(session.language, Language::ZhCn);
     }
 }

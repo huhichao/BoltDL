@@ -1,16 +1,15 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::platform::{
-    extract_http_urls, open_file, reveal_task_in_folder, truncate_middle, FilterTab, UiSessionState,
+    extract_http_urls, open_file, reveal_task_in_folder, truncate_middle, FilterTab,
 };
 use boltdl_core::{
-    format_bytes, format_eta, format_speed, reclaim_process_memory, theme_button_label, tr,
-    DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus,
-    ThemeMode,
+    format_bytes, format_eta, format_speed, theme_button_label, tr, DownloadManager, DownloadTask,
+    EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus, ThemeMode,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -20,8 +19,8 @@ use windows::Win32::Graphics::Gdi::{
     InvalidateRect, Polygon, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
-    HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, SRCCOPY, TRANSPARENT,
+    HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -45,23 +44,21 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowPlacement,
-    GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetWindowPlacement,
-    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
-    BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN, HMENU, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR,
-    MF_STRING, MSG, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_RESTORE, SW_SHOW,
-    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOWPLACEMENT, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_MOUSEWHEEL, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_GROUP,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowTextLengthW,
+    GetWindowTextW, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu,
+    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
+    BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_MULTILINE,
+    ES_WANTRETURN, HMENU, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
+    SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
-const TRAY_TIP_THROTTLE: Duration = Duration::from_secs(1);
 
 const TRAY_CMD_SHOW: usize = 4001;
 const TRAY_CMD_NEW: usize = 4002;
@@ -186,110 +183,18 @@ impl Palette {
     }
 }
 
-/// Lazily-allocated GDI offscreen back-buffer for flicker-free ClearType double buffering.
-/// Explicitly released on `SIZE_MINIMIZED` and `WM_CLOSE`/`WM_DESTROY` to free full-window
-/// bitmap memory immediately.
-#[derive(Default)]
-struct BackBuffer {
-    mem_dc: HDC,
-    mem_bmp: HBITMAP,
-    old_bmp: HGDIOBJ,
-    width: i32,
-    height: i32,
-}
-
-impl BackBuffer {
-    unsafe fn ensure(&mut self, hdc: HDC, width: i32, height: i32) -> Option<HDC> {
-        if width <= 0 || height <= 0 {
-            return None;
-        }
-        if !self.mem_dc.0.is_null()
-            && !self.mem_bmp.0.is_null()
-            && self.width == width
-            && self.height == height
-        {
-            return Some(self.mem_dc);
-        }
-        self.release();
-        let dc = CreateCompatibleDC(Some(hdc));
-        if dc.0.is_null() {
-            return None;
-        }
-        let bmp = CreateCompatibleBitmap(hdc, width, height);
-        if bmp.0.is_null() {
-            let _ = DeleteDC(dc);
-            return None;
-        }
-        let old = SelectObject(dc, HGDIOBJ(bmp.0));
-        self.mem_dc = dc;
-        self.mem_bmp = bmp;
-        self.old_bmp = old;
-        self.width = width;
-        self.height = height;
-        Some(self.mem_dc)
-    }
-
-    unsafe fn release(&mut self) {
-        if !self.mem_dc.0.is_null() {
-            if !self.old_bmp.0.is_null() {
-                SelectObject(self.mem_dc, self.old_bmp);
-                self.old_bmp = HGDIOBJ::default();
-            }
-            if !self.mem_bmp.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
-                self.mem_bmp = HBITMAP::default();
-            }
-            let _ = DeleteDC(self.mem_dc);
-            self.mem_dc = HDC::default();
-        } else if !self.mem_bmp.0.is_null() {
-            let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
-            self.mem_bmp = HBITMAP::default();
-        }
-        self.width = 0;
-        self.height = 0;
-    }
-}
-
-struct MainWindowRuntime {
-    hwnd: HWND,
-    back_buffer: BackBuffer,
-    hits: Vec<HitZone>,
-    max_scroll_y: i32,
-    is_minimized: bool,
-}
-
 struct WinAppState {
     manager: DownloadManager,
-    tray_hwnd: HWND,
-    taskbar_created_msg: u32,
-    session: UiSessionState,
+    hwnd: HWND,
+    filter: FilterTab,
+    scroll_y: i32,
+    max_scroll_y: i32,
+    snapshot: EngineSnapshot,
+    hits: Vec<HitZone>,
     dark_mode: bool,
-    snapshot: Option<EngineSnapshot>,
-    main_window: Option<MainWindowRuntime>,
+    startup_ms: f64,
     add_hwnd: Option<HWND>,
-    add_font: Option<HFONT>,
     settings_hwnd: Option<HWND>,
-    settings_font: Option<HFONT>,
-    last_tray_tip: String,
-    last_tray_update: Option<Instant>,
-    quitting: bool,
-}
-
-impl WinAppState {
-    fn main_hwnd(&self) -> Option<HWND> {
-        self.main_window.as_ref().map(|m| m.hwnd)
-    }
-
-    fn is_main_foreground(&self) -> bool {
-        self.main_window.as_ref().is_some_and(|m| !m.is_minimized)
-    }
-
-    fn refresh_snapshot(&mut self) {
-        let snap = self.manager.snapshot();
-        self.session.sync_from_config(&snap.config);
-        self.dark_mode = resolve_dark_mode(snap.config.theme);
-        self.snapshot = Some(snap);
-    }
 }
 
 thread_local! {
@@ -503,167 +408,39 @@ fn pt_in_rect(x: i32, y: i32, r: RECT) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
-fn format_tray_tip(speed_bps: u64) -> String {
-    if speed_bps > 0 {
-        format!("BoltDL - {}", format_speed(speed_bps))
-    } else {
-        "BoltDL".to_string()
-    }
-}
-
-fn add_or_update_tray_raw(tray_hwnd: HWND, tip: &str, add: bool) {
+fn add_or_update_tray(hwnd: HWND, speed_bps: u64, add: bool) {
     unsafe {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: tray_hwnd,
+            hWnd: hwnd,
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_APP_TRAY,
             hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
             ..Default::default()
         };
-        let tip_w = to_wide(tip);
+        let tip = if speed_bps > 0 {
+            format!("BoltDL - {}", format_speed(speed_bps))
+        } else {
+            "BoltDL".to_string()
+        };
+        let tip_w = to_wide(&tip);
         let n = tip_w.len().min(nid.szTip.len());
         nid.szTip[..n].copy_from_slice(&tip_w[..n]);
         let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid);
     }
 }
 
-fn sync_tray_tooltip(st: &mut WinAppState, speed_bps: u64, force: bool) {
-    let now = Instant::now();
-    if !force && speed_bps > 0 {
-        if let Some(prev) = st.last_tray_update {
-            if now.duration_since(prev) < TRAY_TIP_THROTTLE {
-                return;
-            }
-        }
-    }
-    let next_tip = format_tray_tip(speed_bps);
-    if !force && st.last_tray_tip == next_tip {
-        return;
-    }
-    add_or_update_tray_raw(st.tray_hwnd, &next_tip, false);
-    st.last_tray_tip = next_tip;
-    st.last_tray_update = Some(now);
-}
-
-fn remove_tray(tray_hwnd: HWND) {
+fn remove_tray(hwnd: HWND) {
     unsafe {
         let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: tray_hwnd,
+            hWnd: hwnd,
             uID: 1,
             ..Default::default()
         };
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
-}
-
-unsafe fn capture_window_placement(hwnd: HWND, session: &mut UiSessionState) {
-    let mut wp = WINDOWPLACEMENT {
-        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-        ..Default::default()
-    };
-    if GetWindowPlacement(hwnd, &mut wp).is_ok() {
-        let rc = wp.rcNormalPosition;
-        let width = (rc.right - rc.left) as f64;
-        let height = (rc.bottom - rc.top) as f64;
-        let is_max = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
-        session.save_window_bounds(rc.left as f64, rc.top as f64, width, height, is_max);
-    }
-}
-
-unsafe fn ensure_main_window_visible() -> Option<HWND> {
-    let existing = APP_STATE.with(|c| {
-        let mut borrow = c.borrow_mut();
-        let st = borrow.as_mut()?;
-        st.refresh_snapshot();
-        st.main_window
-            .as_ref()
-            .map(|m| (m.hwnd, m.is_minimized, st.dark_mode))
-    });
-
-    if let Some((hwnd, was_minimized, dark_mode)) = existing {
-        apply_window_theme(hwnd, dark_mode);
-        if was_minimized {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-        }
-        let _ = SetForegroundWindow(hwnd);
-        let _ = InvalidateRect(Some(hwnd), None, false);
-        return Some(hwnd);
-    }
-
-    // Create fresh transient main HWND from resident UiSessionState.
-    let (saved_bounds, dark_mode) = APP_STATE.with(|c| {
-        let mut borrow = c.borrow_mut();
-        let st = borrow.as_mut().unwrap();
-        st.refresh_snapshot();
-        (st.session.window_bounds, st.dark_mode)
-    });
-
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let (x, y, w, h) = match saved_bounds {
-        Some(b) => (b.x as i32, b.y as i32, b.width as i32, b.height as i32),
-        None => (CW_USEDEFAULT, CW_USEDEFAULT, 920, 600),
-    };
-
-    let Ok(hwnd) = CreateWindowExW(
-        Default::default(),
-        w!("BoltDLMainWindow"),
-        w!("BoltDL"),
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        x,
-        y,
-        w,
-        h,
-        None,
-        None,
-        Some(hinst.into()),
-        None,
-    ) else {
-        return None;
-    };
-
-    apply_window_theme(hwnd, dark_mode);
-
-    APP_STATE.with(|c| {
-        if let Some(st) = c.borrow_mut().as_mut() {
-            st.main_window = Some(MainWindowRuntime {
-                hwnd,
-                back_buffer: BackBuffer::default(),
-                hits: Vec::new(),
-                max_scroll_y: 0,
-                is_minimized: false,
-            });
-        }
-    });
-
-    if let Some(b) = saved_bounds {
-        let wp = WINDOWPLACEMENT {
-            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-            showCmd: if b.is_maximized {
-                SW_SHOWMAXIMIZED.0 as u32
-            } else {
-                SW_SHOWNORMAL.0 as u32
-            },
-            rcNormalPosition: RECT {
-                left: b.x as i32,
-                top: b.y as i32,
-                right: (b.x + b.width) as i32,
-                bottom: (b.y + b.height) as i32,
-            },
-            ..Default::default()
-        };
-        let _ = SetWindowPlacement(hwnd, &wp);
-    } else {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-    }
-
-    let _ = SetForegroundWindow(hwnd);
-    let _ = InvalidateRect(Some(hwnd), None, false);
-    Some(hwnd)
 }
 
 unsafe fn paint_main_window(hwnd: HWND) {
@@ -672,13 +449,14 @@ unsafe fn paint_main_window(hwnd: HWND) {
 
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
-    let width = rc.right - rc.left;
-    let height = rc.bottom - rc.top;
-    if width <= 0 || height <= 0 {
-        let _ = EndPaint(hwnd, &ps);
-        return;
-    }
+    let width = (rc.right - rc.left).max(1);
+    let height = (rc.bottom - rc.top).max(1);
     let dpi = GetDpiForWindow(hwnd).max(96);
+
+    // Double buffer for zero flicker
+    let mem_dc = CreateCompatibleDC(Some(hdc));
+    let mem_bmp = CreateCompatibleBitmap(hdc, width, height);
+    let old_bmp = SelectObject(mem_dc, HGDIOBJ(mem_bmp.0));
 
     let f_brand = create_ui_font(14, FW_SEMIBOLD.0 as i32, dpi);
     let f_title = create_ui_font(10, FW_SEMIBOLD.0 as i32, dpi);
@@ -691,27 +469,10 @@ unsafe fn paint_main_window(hwnd: HWND) {
         let Some(st) = borrow.as_mut() else {
             return;
         };
-        if st.snapshot.is_none() {
-            st.refresh_snapshot();
-        }
-        let Some(main_win) = st.main_window.as_mut() else {
-            return;
-        };
-        if main_win.is_minimized {
-            return;
-        }
-        let Some(mem_dc) = main_win.back_buffer.ensure(hdc, width, height) else {
-            return;
-        };
-        let Some(snap) = st.snapshot.as_ref() else {
-            return;
-        };
         let pal = Palette::for_theme(st.dark_mode);
+        let snap = &st.snapshot;
         let lang = snap.config.language;
         let s = tr(lang);
-        let filter = st.session.filter;
-        let startup_ms = st.session.startup_ms;
-        let mut scroll_y = st.session.scroll_y.round() as i32;
         let mut hits = Vec::new();
 
         let sw = scale(SIDEBAR_W, dpi);
@@ -773,7 +534,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
         );
         draw_text_rect(
             mem_dc,
-            &format!("v0.1 · {:.0}ms", startup_ms),
+            &format!("v0.1 · {:.0}ms", st.startup_ms),
             RECT {
                 left: scale(20, dpi),
                 top: scale(44, dpi),
@@ -799,7 +560,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                 right: sw - scale(12, dpi),
                 bottom: ny + scale(34, dpi),
             };
-            let selected = tab == filter;
+            let selected = tab == st.filter;
             if selected {
                 draw_round_box(mem_dc, r, scale(10, dpi), pal.accent_soft, None);
             }
@@ -958,7 +719,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
         let tasks: Vec<&DownloadTask> = snap
             .tasks
             .iter()
-            .filter(|t| filter.matches(t))
+            .filter(|t| st.filter.matches(t))
             .collect();
 
         if tasks.is_empty() {
@@ -989,8 +750,8 @@ unsafe fn paint_main_window(hwnd: HWND) {
                 pal.text_muted,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
-            main_win.max_scroll_y = 0;
-            scroll_y = 0;
+            st.max_scroll_y = 0;
+            st.scroll_y = 0;
         } else {
             let pad_x = scale(CARD_PAD_X, dpi);
             let gap_y = scale(CARD_GAP_Y, dpi);
@@ -1004,10 +765,10 @@ unsafe fn paint_main_window(hwnd: HWND) {
                 total_content_h += scale(if seg { CARD_H_ACTIVE } else { CARD_H_COMPACT }, dpi) + gap_y;
             }
             let view_h = (height - th).max(1);
-            main_win.max_scroll_y = (total_content_h - view_h).max(0);
-            scroll_y = scroll_y.clamp(0, main_win.max_scroll_y);
+            st.max_scroll_y = (total_content_h - view_h).max(0);
+            st.scroll_y = st.scroll_y.clamp(0, st.max_scroll_y);
 
-            let mut y = th + scale(14, dpi) - scroll_y;
+            let mut y = th + scale(14, dpi) - st.scroll_y;
             for task in tasks {
                 let show_seg = task.segments.len() > 1
                     && matches!(task.status, TaskStatus::Downloading | TaskStatus::Paused);
@@ -1259,11 +1020,13 @@ unsafe fn paint_main_window(hwnd: HWND) {
             }
         }
 
-        let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
-        main_win.hits = hits;
-        st.session.scroll_y = scroll_y as f64;
+        st.hits = hits;
     });
 
+    let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
+    SelectObject(mem_dc, old_bmp);
+    let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
+    let _ = DeleteDC(mem_dc);
     let _ = DeleteObject(HGDIOBJ(f_brand.0));
     let _ = DeleteObject(HGDIOBJ(f_title.0));
     let _ = DeleteObject(HGDIOBJ(f_body.0));
@@ -1414,9 +1177,6 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
     APP_STATE.with(|c| {
         if let Some(st) = c.borrow_mut().as_mut() {
             st.add_hwnd = Some(hwnd);
-            if let Some(old_font) = st.add_font.replace(font) {
-                let _ = DeleteObject(HGDIOBJ(old_font.0));
-            }
         }
     });
 }
@@ -1648,197 +1408,8 @@ unsafe fn open_settings_modal(parent: HWND) {
     APP_STATE.with(|c| {
         if let Some(st) = c.borrow_mut().as_mut() {
             st.settings_hwnd = Some(hwnd);
-            if let Some(old_font) = st.settings_font.replace(font) {
-                let _ = DeleteObject(HGDIOBJ(old_font.0));
-            }
         }
     });
-}
-
-unsafe extern "system" fn tray_host_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    // Handle Explorer restart broadcast (`TaskbarCreated`) to restore tray icon automatically.
-    let is_taskbar_created = APP_STATE.with(|c| {
-        c.borrow()
-            .as_ref()
-            .is_some_and(|st| st.taskbar_created_msg != 0 && msg == st.taskbar_created_msg)
-    });
-    if is_taskbar_created {
-        APP_STATE.with(|c| {
-            if let Some(st) = c.borrow_mut().as_mut() {
-                let (_, speed) = st.manager.active_summary();
-                let tip = format_tray_tip(speed);
-                add_or_update_tray_raw(hwnd, &tip, true);
-                st.last_tray_tip = tip;
-                st.last_tray_update = Some(Instant::now());
-            }
-        });
-        return LRESULT(0);
-    }
-
-    match msg {
-        WM_APP_REFRESH => {
-            let fg_hwnd = APP_STATE.with(|c| {
-                let mut borrow = c.borrow_mut();
-                let st = borrow.as_mut()?;
-                if st.is_main_foreground() {
-                    st.refresh_snapshot();
-                    let (active, speed) = st
-                        .snapshot
-                        .as_ref()
-                        .map(|s| (s.active_count, s.total_speed_bps))
-                        .unwrap_or((0, 0));
-                    sync_tray_tooltip(st, speed, active == 0);
-                    st.main_hwnd()
-                } else {
-                    // Hidden or minimized: zero-allocation summary for throttled tray tooltip.
-                    let (active, speed) = st.manager.active_summary();
-                    sync_tray_tooltip(st, speed, active == 0);
-                    None
-                }
-            });
-            if let Some(main_hwnd) = fg_hwnd {
-                let _ = InvalidateRect(Some(main_hwnd), None, false);
-            }
-            LRESULT(0)
-        }
-        WM_SETTINGCHANGE => {
-            let changed = APP_STATE.with(|c| {
-                let mut borrow = c.borrow_mut();
-                let st = borrow.as_mut()?;
-                if st.session.theme == ThemeMode::System {
-                    let next_dark = resolve_dark_mode(ThemeMode::System);
-                    if next_dark != st.dark_mode {
-                        st.dark_mode = next_dark;
-                        return Some((st.main_hwnd(), next_dark));
-                    }
-                }
-                None
-            });
-            if let Some((Some(main_hwnd), dark)) = changed {
-                apply_window_theme(main_hwnd, dark);
-                let _ = InvalidateRect(Some(main_hwnd), None, false);
-            }
-            LRESULT(0)
-        }
-        WM_APP_TRAY => {
-            let ev = (lparam.0 & 0xFFFF) as u32;
-            if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
-                let _ = ensure_main_window_visible();
-            } else if ev == WM_RBUTTONUP {
-                let lang = APP_STATE.with(|c| {
-                    c.borrow()
-                        .as_ref()
-                        .map(|s| s.session.language)
-                        .unwrap_or(Language::ZhCn)
-                });
-                let s = tr(lang);
-                if let Ok(menu) = CreatePopupMenu() {
-                    let w_show = to_wide(s.tray_show);
-                    let w_new = to_wide(s.btn_new_download);
-                    let w_pause = to_wide(s.btn_pause_all);
-                    let w_quit = to_wide(s.tray_quit);
-                    let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_SHOW, PCWSTR(w_show.as_ptr()));
-                    let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_NEW, PCWSTR(w_new.as_ptr()));
-                    let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_PAUSE_ALL, PCWSTR(w_pause.as_ptr()));
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-                    let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUIT, PCWSTR(w_quit.as_ptr()));
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = TrackPopupMenu(
-                        menu,
-                        TPM_BOTTOMALIGN | TPM_LEFTALIGN,
-                        pt.x,
-                        pt.y,
-                        Some(0),
-                        hwnd,
-                        None,
-                    );
-                    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-                    let _ = DestroyMenu(menu);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_COMMAND => {
-            match wparam.0 & 0xFFFF {
-                TRAY_CMD_SHOW => {
-                    let _ = ensure_main_window_visible();
-                }
-                TRAY_CMD_NEW => {
-                    if let Some(main_hwnd) = ensure_main_window_visible() {
-                        open_add_modal(main_hwnd, None);
-                    }
-                }
-                TRAY_CMD_PAUSE_ALL => {
-                    let fg_hwnd = APP_STATE.with(|c| {
-                        let mut borrow = c.borrow_mut();
-                        let st = borrow.as_mut()?;
-                        st.manager.pause_all();
-                        let (active, speed) = st.manager.active_summary();
-                        sync_tray_tooltip(st, speed, active == 0);
-                        if st.is_main_foreground() {
-                            st.refresh_snapshot();
-                            st.main_hwnd()
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(main_hwnd) = fg_hwnd {
-                        let _ = InvalidateRect(Some(main_hwnd), None, false);
-                    }
-                }
-                TRAY_CMD_QUIT => {
-                    let to_destroy = APP_STATE.with(|c| {
-                        if let Some(st) = c.borrow_mut().as_mut() {
-                            st.quitting = true;
-                            (st.add_hwnd.take(), st.settings_hwnd.take(), st.main_hwnd())
-                        } else {
-                            (None, None, None)
-                        }
-                    });
-                    if let Some(h) = to_destroy.0 {
-                        let _ = DestroyWindow(h);
-                    }
-                    if let Some(h) = to_destroy.1 {
-                        let _ = DestroyWindow(h);
-                    }
-                    if let Some(h) = to_destroy.2 {
-                        let _ = DestroyWindow(h);
-                    }
-                    remove_tray(hwnd);
-                    let _ = DestroyWindow(hwnd);
-                }
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            remove_tray(hwnd);
-            APP_STATE.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    if let Some(mut main_win) = st.main_window.take() {
-                        main_win.back_buffer.release();
-                    }
-                    if let Some(font) = st.add_font.take() {
-                        let _ = DeleteObject(HGDIOBJ(font.0));
-                    }
-                    if let Some(font) = st.settings_font.take() {
-                        let _ = DeleteObject(HGDIOBJ(font.0));
-                    }
-                    st.manager.shutdown();
-                }
-            });
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
 }
 
 unsafe extern "system" fn main_wnd_proc(
@@ -1854,49 +1425,18 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_SIZE => {
-            let size_type = wparam.0 as u32;
-            if size_type == SIZE_MINIMIZED {
-                // Keep HWND alive for taskbar button, but release offscreen GDI back-buffer
-                // and reclaim physical working-set pages immediately.
-                APP_STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        capture_window_placement(hwnd, &mut st.session);
-                        if let Some(main_win) = st.main_window.as_mut() {
-                            main_win.is_minimized = true;
-                            main_win.back_buffer.release();
-                            main_win.hits.clear();
-                            main_win.hits.shrink_to_fit();
-                        }
-                        st.snapshot = None;
-                    }
-                });
-                reclaim_process_memory();
-            } else if size_type == SIZE_RESTORED || size_type == SIZE_MAXIMIZED {
-                APP_STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        if let Some(main_win) = st.main_window.as_mut() {
-                            if main_win.is_minimized {
-                                main_win.is_minimized = false;
-                            }
-                        }
-                        if st.snapshot.is_none() {
-                            st.refresh_snapshot();
-                        }
-                    }
-                });
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
             let changed = APP_STATE.with(|c| {
-                let mut borrow = c.borrow_mut();
-                let st = borrow.as_mut()?;
-                if st.session.theme == ThemeMode::System {
-                    let next_dark = resolve_dark_mode(ThemeMode::System);
-                    if next_dark != st.dark_mode {
-                        st.dark_mode = next_dark;
-                        return Some(next_dark);
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    if st.snapshot.config.theme == ThemeMode::System {
+                        let next_dark = resolve_dark_mode(ThemeMode::System);
+                        if next_dark != st.dark_mode {
+                            st.dark_mode = next_dark;
+                            return Some(next_dark);
+                        }
                     }
                 }
                 None
@@ -1907,14 +1447,26 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_REFRESH => {
+            let speed = APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.snapshot = st.manager.snapshot();
+                    Some(st.snapshot.total_speed_bps)
+                } else {
+                    None
+                }
+            });
+            if let Some(bps) = speed {
+                add_or_update_tray(hwnd, bps, false);
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as i32;
             APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
-                    if let Some(main_win) = st.main_window.as_ref() {
-                        let cur = st.session.scroll_y.round() as i32;
-                        st.session.scroll_y = (cur - delta / 2).clamp(0, main_win.max_scroll_y) as f64;
-                    }
+                    st.scroll_y = (st.scroll_y - delta / 2).clamp(0, st.max_scroll_y);
                 }
             });
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1926,8 +1478,7 @@ unsafe extern "system" fn main_wnd_proc(
             let action = APP_STATE.with(|c| {
                 c.borrow()
                     .as_ref()
-                    .and_then(|st| st.main_window.as_ref())
-                    .and_then(|m| m.hits.iter().find(|h| pt_in_rect(x, y, h.rect)).map(|h| h.action))
+                    .and_then(|st| st.hits.iter().find(|h| pt_in_rect(x, y, h.rect)).map(|h| h.action))
             });
             if let Some(act) = action {
                 match act {
@@ -1938,12 +1489,11 @@ unsafe extern "system" fn main_wnd_proc(
                             if let Some(st) = c.borrow_mut().as_mut() {
                                 match other {
                                     HitAction::Tab(t) => {
-                                        st.session.filter = t;
-                                        st.session.scroll_y = 0.0;
+                                        st.filter = t;
+                                        st.scroll_y = 0;
                                     }
                                     HitAction::ToggleTheme => {
                                         let next = st.manager.toggle_theme(st.dark_mode);
-                                        st.session.theme = next;
                                         st.dark_mode = resolve_dark_mode(next);
                                         apply_window_theme(hwnd, st.dark_mode);
                                     }
@@ -1974,7 +1524,7 @@ unsafe extern "system" fn main_wnd_proc(
                                     }
                                     HitAction::NewDownload | HitAction::OpenSettings => {}
                                 }
-                                st.refresh_snapshot();
+                                st.snapshot = st.manager.snapshot();
                             }
                         });
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1996,7 +1546,7 @@ unsafe extern "system" fn main_wnd_proc(
                         APP_STATE.with(|c| {
                             if let Some(st) = c.borrow_mut().as_mut() {
                                 st.manager.toggle_language();
-                                st.refresh_snapshot();
+                                st.snapshot = st.manager.snapshot();
                             }
                         });
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2005,10 +1555,9 @@ unsafe extern "system" fn main_wnd_proc(
                         APP_STATE.with(|c| {
                             if let Some(st) = c.borrow_mut().as_mut() {
                                 let next = st.manager.toggle_theme(st.dark_mode);
-                                st.session.theme = next;
                                 st.dark_mode = resolve_dark_mode(next);
                                 apply_window_theme(hwnd, st.dark_mode);
-                                st.refresh_snapshot();
+                                st.snapshot = st.manager.snapshot();
                             }
                         });
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -2018,47 +1567,79 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_CLOSE => {
-            // Hide to system tray by saving placement and destroying the transient main HWND +
-            // offscreen GDI back-buffer completely (tray host HWND stays resident).
-            let modals = APP_STATE.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    capture_window_placement(hwnd, &mut st.session);
-                    if let Some(main_win) = st.main_window.as_mut() {
-                        main_win.back_buffer.release();
-                        main_win.hits.clear();
-                        main_win.hits.shrink_to_fit();
-                    }
-                    st.snapshot = None;
-                    (st.add_hwnd.take(), st.settings_hwnd.take())
-                } else {
-                    (None, None)
+        WM_APP_TRAY => {
+            let ev = (lparam.0 & 0xFFFF) as u32;
+            if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            } else if ev == WM_RBUTTONUP {
+                let lang = APP_STATE.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .map(|s| s.snapshot.config.language)
+                        .unwrap_or(Language::ZhCn)
+                });
+                let s = tr(lang);
+                if let Ok(menu) = CreatePopupMenu() {
+                    let w_show = to_wide(s.tray_show);
+                    let w_new = to_wide(s.btn_new_download);
+                    let w_pause = to_wide(s.btn_pause_all);
+                    let w_quit = to_wide(s.tray_quit);
+                    let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_SHOW, PCWSTR(w_show.as_ptr()));
+                    let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_NEW, PCWSTR(w_new.as_ptr()));
+                    let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_PAUSE_ALL, PCWSTR(w_pause.as_ptr()));
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                    let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUIT, PCWSTR(w_quit.as_ptr()));
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, Some(0), hwnd, None);
+                    let _ = DestroyMenu(menu);
                 }
-            });
-            if let Some(h) = modals.0 {
-                let _ = DestroyWindow(h);
             }
-            if let Some(h) = modals.1 {
-                let _ = DestroyWindow(h);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            match wparam.0 & 0xFFFF {
+                TRAY_CMD_SHOW => {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                TRAY_CMD_NEW => {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    open_add_modal(hwnd, None);
+                }
+                TRAY_CMD_PAUSE_ALL => {
+                    APP_STATE.with(|c| {
+                        if let Some(st) = c.borrow_mut().as_mut() {
+                            st.manager.pause_all();
+                            st.snapshot = st.manager.snapshot();
+                        }
+                    });
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                TRAY_CMD_QUIT => {
+                    remove_tray(hwnd);
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
             }
-            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // Hide to system tray to keep RAM ~2MB while downloads continue!
+            let _ = ShowWindow(hwnd, SW_HIDE);
             LRESULT(0)
         }
         WM_DESTROY => {
-            let should_reclaim = APP_STATE.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    if let Some(mut main_win) = st.main_window.take() {
-                        main_win.back_buffer.release();
-                    }
-                    st.snapshot = None;
-                    !st.quitting
-                } else {
-                    false
+            remove_tray(hwnd);
+            APP_STATE.with(|c| {
+                if let Some(st) = c.borrow().as_ref() {
+                    st.manager.shutdown();
                 }
             });
-            if should_reclaim {
-                reclaim_process_memory();
-            }
+            PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2105,7 +1686,7 @@ unsafe extern "system" fn add_modal_proc(
                                 Some(name.trim().to_string())
                             };
                             let res = st.manager.add_batch_urls(&url, save_dir, fname, threads);
-                            st.refresh_snapshot();
+                            st.snapshot = st.manager.snapshot();
                             res.iter().any(|r| r.is_ok())
                         } else {
                             false
@@ -2132,14 +1713,9 @@ unsafe extern "system" fn add_modal_proc(
             APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     st.add_hwnd = None;
-                    if let Some(font) = st.add_font.take() {
-                        let _ = DeleteObject(HGDIOBJ(font.0));
-                    }
-                    if let Some(main_hwnd) = st.main_hwnd() {
-                        let _ = EnableWindow(main_hwnd, true);
-                        let _ = SetForegroundWindow(main_hwnd);
-                        let _ = InvalidateRect(Some(main_hwnd), None, false);
-                    }
+                    let _ = EnableWindow(st.hwnd, true);
+                    let _ = SetForegroundWindow(st.hwnd);
+                    let _ = InvalidateRect(Some(st.hwnd), None, false);
                 }
             });
             LRESULT(0)
@@ -2223,14 +1799,10 @@ unsafe extern "system" fn settings_modal_proc(
                                 ThemeMode::System
                             };
                             cfg.language = if is_en { Language::EnUs } else { Language::ZhCn };
-                            st.session.theme = cfg.theme;
-                            st.session.language = cfg.language;
                             st.dark_mode = resolve_dark_mode(cfg.theme);
-                            if let Some(main_hwnd) = st.main_hwnd() {
-                                apply_window_theme(main_hwnd, st.dark_mode);
-                            }
+                            apply_window_theme(st.hwnd, st.dark_mode);
                             let _ = st.manager.update_config(cfg);
-                            st.refresh_snapshot();
+                            st.snapshot = st.manager.snapshot();
                         }
                     });
                     let _ = DestroyWindow(hwnd);
@@ -2252,14 +1824,9 @@ unsafe extern "system" fn settings_modal_proc(
             APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     st.settings_hwnd = None;
-                    if let Some(font) = st.settings_font.take() {
-                        let _ = DeleteObject(HGDIOBJ(font.0));
-                    }
-                    if let Some(main_hwnd) = st.main_hwnd() {
-                        let _ = EnableWindow(main_hwnd, true);
-                        let _ = SetForegroundWindow(main_hwnd);
-                        let _ = InvalidateRect(Some(main_hwnd), None, false);
-                    }
+                    let _ = EnableWindow(st.hwnd, true);
+                    let _ = SetForegroundWindow(st.hwnd);
+                    let _ = InvalidateRect(Some(st.hwnd), None, false);
                 }
             });
             LRESULT(0)
@@ -2277,16 +1844,6 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
 
-        // 1. Register persistent 0x0 top-level tool window class for system tray + Explorer broadcasts.
-        let tray_cls = WNDCLASSW {
-            lpfnWndProc: Some(tray_host_wnd_proc),
-            hInstance: hinst.into(),
-            lpszClassName: w!("BoltDLTrayHost"),
-            ..Default::default()
-        };
-        RegisterClassW(&tray_cls);
-
-        // 2. Register transient main drawing window + modal dialog classes.
         let main_cls = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(main_wnd_proc),
@@ -2302,9 +1859,7 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
             lpfnWndProc: Some(add_modal_proc),
             hInstance: hinst.into(),
             hCursor: cursor,
-            hbrBackground: HBRUSH(
-                (windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as *mut std::ffi::c_void,
-            ),
+            hbrBackground: HBRUSH((windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as *mut std::ffi::c_void),
             lpszClassName: w!("BoltAddModalClass"),
             ..Default::default()
         };
@@ -2314,64 +1869,54 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
             lpfnWndProc: Some(settings_modal_proc),
             hInstance: hinst.into(),
             hCursor: cursor,
-            hbrBackground: HBRUSH(
-                (windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as *mut std::ffi::c_void,
-            ),
+            hbrBackground: HBRUSH((windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as *mut std::ffi::c_void),
             lpszClassName: w!("BoltSettingsModalClass"),
             ..Default::default()
         };
         RegisterClassW(&set_cls);
 
-        // Never-shown 0x0 top-level tool window (NOT HWND_MESSAGE) so it receives `TaskbarCreated`
-        // broadcasts on Explorer restarts while consuming zero GDI bitmap surfaces.
-        let tray_hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            w!("BoltDLTrayHost"),
-            w!("BoltDLTrayHost"),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            w!("BoltDLMainWindow"),
+            w!("BoltDL"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            920,
+            600,
             None,
             None,
             Some(hinst.into()),
             None,
         )
-        .expect("Failed to create Win32 tray host window");
+        .expect("Failed to create Win32 main window");
 
-        let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        let snap = manager.snapshot();
+        let dark_mode = resolve_dark_mode(snap.config.theme);
+        apply_window_theme(hwnd, dark_mode);
 
-        let cfg = manager.config();
-        let mut session = UiSessionState::from_config(&cfg);
-        let dark_mode = resolve_dark_mode(cfg.theme);
-        session.startup_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
-
+        let startup_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
         APP_STATE.with(|c| {
             *c.borrow_mut() = Some(WinAppState {
                 manager: manager.clone(),
-                tray_hwnd,
-                taskbar_created_msg,
-                session,
+                hwnd,
+                filter: FilterTab::All,
+                scroll_y: 0,
+                max_scroll_y: 0,
+                snapshot: snap,
+                hits: Vec::new(),
                 dark_mode,
-                snapshot: None,
-                main_window: None,
+                startup_ms,
                 add_hwnd: None,
-                add_font: None,
                 settings_hwnd: None,
-                settings_font: None,
-                last_tray_tip: "BoltDL".to_string(),
-                last_tray_update: None,
-                quitting: false,
             });
         });
 
-        add_or_update_tray_raw(tray_hwnd, "BoltDL", true);
-        let _ = ensure_main_window_visible();
+        add_or_update_tray(hwnd, 0, true);
+        let _ = ShowWindow(hwnd, SW_SHOW);
 
-        // Zero-polling push updates: post WM_APP_REFRESH to the persistent tray host HWND
-        // so destroying/recreating the transient main HWND never disrupts event delivery.
-        let tray_hwnd_raw = tray_hwnd.0 as usize;
+        // Zero-polling push updates: post WM_APP_REFRESH straight to HWND when engine emits events.
+        let hwnd_raw = hwnd.0 as usize;
         let mut rx = manager.subscribe();
         manager.runtime_handle().spawn(async move {
             loop {
@@ -2381,7 +1926,7 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
                     | Ok(EngineEvent::TaskFailed { .. })
                     | Ok(EngineEvent::ConfigUpdated)
                     | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let h = HWND(tray_hwnd_raw as *mut std::ffi::c_void);
+                        let h = HWND(hwnd_raw as *mut std::ffi::c_void);
                         let _ = PostMessageW(Some(h), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,

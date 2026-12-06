@@ -1,14 +1,13 @@
 use crate::platform::{
-    extract_http_urls, open_file, reveal_task_in_folder, truncate_middle, FilterTab, UiSessionState,
+    extract_http_urls, open_file, reveal_task_in_folder, truncate_middle, FilterTab,
 };
 use block2::RcBlock;
 use boltdl_core::{
-    format_bytes, format_eta, format_speed, reclaim_process_memory, theme_button_label, tr,
-    DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus,
-    ThemeMode,
+    format_bytes, format_eta, format_speed, theme_button_label, tr, DownloadManager, DownloadTask,
+    EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus, ThemeMode,
 };
-use objc2::rc::{autoreleasepool, Retained};
-use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
@@ -27,9 +26,9 @@ use objc2_foundation::{
 };
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 const SIDEBAR_W: CGFloat = 204.0;
 const TOOLBAR_H: CGFloat = 56.0;
@@ -37,53 +36,6 @@ const CARD_PAD_X: CGFloat = 18.0;
 const CARD_GAP_Y: CGFloat = 10.0;
 const CARD_H_ACTIVE: CGFloat = 106.0;
 const CARD_H_COMPACT: CGFloat = 86.0;
-const STATUS_UPDATE_MIN_INTERVAL: Duration = Duration::from_secs(1);
-
-unsafe extern "C" {
-    static _dispatch_main_q: core::ffi::c_void;
-    fn dispatch_async_f(
-        queue: *const core::ffi::c_void,
-        context: *mut core::ffi::c_void,
-        work: unsafe extern "C" fn(*mut core::ffi::c_void),
-    );
-}
-
-/// Dispatches a `Send` closure onto the macOS main GCD queue inside an `autoreleasepool`.
-fn dispatch_main_async<F: FnOnce() + Send + 'static>(f: F) {
-    unsafe extern "C" fn trampoline<F: FnOnce()>(ctx: *mut core::ffi::c_void) {
-        autoreleasepool(|_| {
-            let boxed = unsafe { Box::from_raw(ctx as *mut F) };
-            boxed();
-        });
-    }
-    let ctx = Box::into_raw(Box::new(f)) as *mut core::ffi::c_void;
-    unsafe {
-        dispatch_async_f(
-            core::ptr::addr_of!(_dispatch_main_q),
-            ctx,
-            trampoline::<F>,
-        );
-    }
-}
-
-/// Dispatches a main-thread-only closure to the next main RunLoop / main queue turn
-/// inside an independent `autoreleasepool`.
-fn dispatch_main_async_local<F: FnOnce() + 'static>(_mtm: MainThreadMarker, f: F) {
-    unsafe extern "C" fn trampoline<F: FnOnce()>(ctx: *mut core::ffi::c_void) {
-        autoreleasepool(|_| {
-            let boxed = unsafe { Box::from_raw(ctx as *mut F) };
-            boxed();
-        });
-    }
-    let ctx = Box::into_raw(Box::new(f)) as *mut core::ffi::c_void;
-    unsafe {
-        dispatch_async_f(
-            core::ptr::addr_of!(_dispatch_main_q),
-            ctx,
-            trampoline::<F>,
-        );
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CardAction {
@@ -131,46 +83,25 @@ struct ToolbarHit {
 struct SharedUi {
     manager: DownloadManager,
     version: Arc<AtomicU64>,
-    session: RefCell<UiSessionState>,
-    cached_snapshot: RefCell<Option<EngineSnapshot>>,
-    foreground_active: Arc<AtomicBool>,
-    status_timer_active: Arc<AtomicBool>,
-    bg_wakeup_pending: Arc<AtomicBool>,
-    app_alive: Arc<AtomicBool>,
+    filter: RefCell<FilterTab>,
+    cached_snapshot: RefCell<EngineSnapshot>,
+    startup_ms: Cell<f64>,
 }
 
 impl SharedUi {
     fn new(manager: DownloadManager) -> Arc<Self> {
-        let cfg = manager.config();
+        let snap = manager.snapshot();
         Arc::new(Self {
             manager,
             version: Arc::new(AtomicU64::new(1)),
-            session: RefCell::new(UiSessionState::from_config(&cfg)),
-            cached_snapshot: RefCell::new(None),
-            foreground_active: Arc::new(AtomicBool::new(false)),
-            status_timer_active: Arc::new(AtomicBool::new(false)),
-            bg_wakeup_pending: Arc::new(AtomicBool::new(false)),
-            app_alive: Arc::new(AtomicBool::new(true)),
+            filter: RefCell::new(FilterTab::All),
+            cached_snapshot: RefCell::new(snap),
+            startup_ms: Cell::new(0.0),
         })
     }
 
-    fn refresh_snapshot_now(&self) {
-        let snap = self.manager.snapshot();
-        self.session.borrow_mut().sync_from_config(&snap.config);
-        *self.cached_snapshot.borrow_mut() = Some(snap);
-    }
-
-    fn clear_cached_snapshot(&self) {
-        *self.cached_snapshot.borrow_mut() = None;
-    }
-
     fn bump(&self) {
-        if self.foreground_active.load(Ordering::Acquire) {
-            self.refresh_snapshot_now();
-        } else {
-            let cfg = self.manager.config();
-            self.session.borrow_mut().sync_from_config(&cfg);
-        }
+        *self.cached_snapshot.borrow_mut() = self.manager.snapshot();
         self.version.fetch_add(1, Ordering::Release);
     }
 
@@ -178,7 +109,7 @@ impl SharedUi {
         let cur = self.version.load(Ordering::Acquire);
         if cur != last_seen.get() {
             last_seen.set(cur);
-            self.refresh_snapshot_now();
+            *self.cached_snapshot.borrow_mut() = self.manager.snapshot();
             true
         } else {
             false
@@ -369,15 +300,9 @@ define_class!(
             let Some(shared) = self.ivars().shared.get() else {
                 return;
             };
-            let snap_guard = shared.cached_snapshot.borrow();
-            let Some(snap) = snap_guard.as_ref() else {
-                return;
-            };
+            let snap = shared.cached_snapshot.borrow();
             let s = tr(snap.config.language);
-            let (cur_tab, startup_ms) = {
-                let sess = shared.session.borrow();
-                (sess.filter, sess.startup_ms)
-            };
+            let cur_tab = *shared.filter.borrow();
             let bounds = self.bounds();
             let mut hits = Vec::new();
 
@@ -387,7 +312,7 @@ define_class!(
             draw_text("BoltDL", CGPoint::new(43.0, 42.0), &brand_font, &NSColor::labelColor());
 
             let ver_font = NSFont::monospacedDigitSystemFontOfSize_weight(10.5, unsafe { NSFontWeightRegular });
-            let ver_text = format!("v0.1 · {:.0}ms", startup_ms);
+            let ver_text = format!("v0.1 · {:.0}ms", shared.startup_ms.get());
             draw_text(&ver_text, CGPoint::new(20.0, 66.0), &ver_font, &NSColor::tertiaryLabelColor());
 
             // Nav tabs
@@ -520,11 +445,7 @@ define_class!(
                 if let Some(shared) = self.ivars().shared.get() {
                     match action {
                         SidebarAction::Tab(tab) => {
-                            {
-                                let mut sess = shared.session.borrow_mut();
-                                sess.filter = tab;
-                                sess.scroll_y = 0.0;
-                            }
+                            *shared.filter.borrow_mut() = tab;
                             shared.bump();
                             if let Some(cb) = self.ivars().on_refresh.get() {
                                 cb();
@@ -606,10 +527,7 @@ define_class!(
             let Some(shared) = self.ivars().shared.get() else {
                 return;
             };
-            let snap_guard = shared.cached_snapshot.borrow();
-            let Some(snap) = snap_guard.as_ref() else {
-                return;
-            };
+            let snap = shared.cached_snapshot.borrow();
             let s = tr(snap.config.language);
             let bounds = self.bounds();
 
@@ -766,13 +684,10 @@ define_class!(
             let Some(shared) = self.ivars().shared.get() else {
                 return;
             };
-            let snap_guard = shared.cached_snapshot.borrow();
-            let Some(snap) = snap_guard.as_ref() else {
-                return;
-            };
+            let snap = shared.cached_snapshot.borrow();
             let lang = snap.config.language;
             let s = tr(lang);
-            let filter = shared.session.borrow().filter;
+            let filter = *shared.filter.borrow();
             let bounds = self.bounds();
 
             NSColor::windowBackgroundColor().setFill();
@@ -1087,11 +1002,8 @@ impl TaskListView {
         let Some(shared) = self.ivars().shared.get() else {
             return min_h;
         };
-        let snap_guard = shared.cached_snapshot.borrow();
-        let Some(snap) = snap_guard.as_ref() else {
-            return min_h;
-        };
-        let filter = shared.session.borrow().filter;
+        let snap = shared.cached_snapshot.borrow();
+        let filter = *shared.filter.borrow();
         let mut h: CGFloat = 32.0;
         for t in snap.tasks.iter().filter(|t| filter.matches(t)) {
             let show_seg = t.segments.len() > 1
@@ -1104,49 +1016,18 @@ impl TaskListView {
 
 // ---------- Root App Controller / Delegate ----------
 
-struct MainWindowViews {
-    sidebar_effect: Retained<NSVisualEffectView>,
-    sidebar: Retained<SidebarView>,
-    toolbar: Retained<ToolbarView>,
-    scroll: Retained<NSScrollView>,
-    task_list: Retained<TaskListView>,
-}
-
-impl MainWindowViews {
-    fn detach_and_clear(self) {
-        self.sidebar.ivars().hits.borrow_mut().clear();
-        self.sidebar.ivars().hits.borrow_mut().shrink_to_fit();
-        self.toolbar.ivars().hits.borrow_mut().clear();
-        self.toolbar.ivars().hits.borrow_mut().shrink_to_fit();
-        self.task_list.ivars().hits.borrow_mut().clear();
-        self.task_list.ivars().hits.borrow_mut().shrink_to_fit();
-
-        self.scroll.setDocumentView(None);
-        self.sidebar.removeFromSuperview();
-        self.sidebar_effect.removeFromSuperview();
-        self.toolbar.removeFromSuperview();
-        self.scroll.removeFromSuperview();
-        drop(self);
-    }
-}
-
-struct MainWindowShell {
-    window: Retained<NSWindow>,
-    views: Option<MainWindowViews>,
-    is_miniaturized: bool,
-}
-
 struct AppDelegateIvars {
     shared: OnceCell<Arc<SharedUi>>,
     start_instant: Cell<Option<Instant>>,
     last_seen_ver: Cell<u64>,
-    window_generation: Cell<u64>,
-    main_window: RefCell<Option<MainWindowShell>>,
+    window: OnceCell<Retained<NSWindow>>,
+    sidebar_effect: OnceCell<Retained<NSVisualEffectView>>,
+    sidebar: OnceCell<Retained<SidebarView>>,
+    toolbar: OnceCell<Retained<ToolbarView>>,
+    scroll: OnceCell<Retained<NSScrollView>>,
+    task_list: OnceCell<Retained<TaskListView>>,
     status_item: OnceCell<Retained<NSStatusItem>>,
-    last_status_title: RefCell<String>,
-    last_status_update: Cell<Option<Instant>>,
-    ui_timer: RefCell<Option<Retained<NSTimer>>>,
-    status_timer: RefCell<Option<Retained<NSTimer>>>,
+    timer: OnceCell<Retained<NSTimer>>,
     // Active modal panels & fields
     add_panel: RefCell<Option<AddModalHandles>>,
     settings_panel: RefCell<Option<SettingsModalHandles>>,
@@ -1180,13 +1061,14 @@ impl Default for AppDelegateIvars {
             shared: OnceCell::new(),
             start_instant: Cell::new(None),
             last_seen_ver: Cell::new(0),
-            window_generation: Cell::new(0),
-            main_window: RefCell::new(None),
+            window: OnceCell::new(),
+            sidebar_effect: OnceCell::new(),
+            sidebar: OnceCell::new(),
+            toolbar: OnceCell::new(),
+            scroll: OnceCell::new(),
+            task_list: OnceCell::new(),
             status_item: OnceCell::new(),
-            last_status_title: RefCell::new("⚡".to_string()),
-            last_status_update: Cell::new(None),
-            ui_timer: RefCell::new(None),
-            status_timer: RefCell::new(None),
+            timer: OnceCell::new(),
             add_panel: RefCell::new(None),
             settings_panel: RefCell::new(None),
         }
@@ -1210,13 +1092,12 @@ define_class!(
                 apply_app_theme(mtm, shared.manager.config().theme);
             }
             self.setup_menus(mtm);
+            self.setup_main_window(mtm);
             self.setup_status_item(mtm);
-            self.ensure_main_window_visible(mtm);
+            self.setup_timer(mtm);
 
-            if let (Some(t0), Some(shared)) =
-                (self.ivars().start_instant.get(), self.ivars().shared.get())
-            {
-                shared.session.borrow_mut().startup_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if let (Some(t0), Some(shared)) = (self.ivars().start_instant.get(), self.ivars().shared.get()) {
+                shared.startup_ms.set(t0.elapsed().as_secs_f64() * 1000.0);
                 shared.bump();
             }
             self.redraw_all();
@@ -1225,18 +1106,16 @@ define_class!(
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn should_handle_reopen(&self, _sender: &NSApplication, has_visible: bool) -> bool {
             if !has_visible {
-                let mtm = MainThreadMarker::from(self);
-                self.ensure_main_window_visible(mtm);
+                if let Some(win) = self.ivars().window.get() {
+                    win.makeKeyAndOrderFront(None);
+                }
             }
             true
         }
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
-            self.stop_ui_timer();
-            self.stop_status_timer();
             if let Some(shared) = self.ivars().shared.get() {
-                shared.app_alive.store(false, Ordering::Release);
                 shared.manager.shutdown();
             }
         }
@@ -1244,84 +1123,17 @@ define_class!(
 
     unsafe impl NSWindowDelegate for AppDelegate {
         #[unsafe(method(windowDidResize:))]
-        fn window_did_resize(&self, notification: &NSNotification) {
-            if self.notification_is_main_window(notification) {
-                self.layout_views();
-            }
-        }
-
-        #[unsafe(method(windowDidMiniaturize:))]
-        fn window_did_miniaturize(&self, notification: &NSNotification) {
-            if !self.notification_is_main_window(notification) {
-                return;
-            }
-            let mtm = MainThreadMarker::from(self);
-            self.unload_main_window_for_miniaturize(mtm);
-        }
-
-        #[unsafe(method(windowDidDeminiaturize:))]
-        fn window_did_deminiaturize(&self, notification: &NSNotification) {
-            if !self.notification_is_main_window(notification) {
-                return;
-            }
-            let mtm = MainThreadMarker::from(self);
-            self.restore_main_window_after_deminiaturize(mtm);
+        fn window_did_resize(&self, _notification: &NSNotification) {
+            self.layout_views();
         }
 
         #[unsafe(method(windowShouldClose:))]
-        fn window_should_close(&self, sender: &NSWindow) -> bool {
-            let mtm = MainThreadMarker::from(self);
-            let sender_ptr = sender as *const NSWindow as usize;
-
-            let is_add = self
-                .ivars()
-                .add_panel
-                .borrow()
-                .as_ref()
-                .is_some_and(|h| (&*h.panel as *const NSPanel as usize) == sender_ptr);
-            let is_settings = self
-                .ivars()
-                .settings_panel
-                .borrow()
-                .as_ref()
-                .is_some_and(|h| (&*h.panel as *const NSPanel as usize) == sender_ptr);
-            let is_main = self
-                .ivars()
-                .main_window
-                .borrow()
-                .as_ref()
-                .is_some_and(|shell| (&*shell.window as *const NSWindow as usize) == sender_ptr);
-
-            if is_add {
-                self.dismiss_add_modal(mtm);
-                false
-            } else if is_settings {
-                self.dismiss_settings_modal(mtm);
-                false
-            } else if is_main {
-                // Save frame + scroll offset, hide immediately, stop foreground UI timer,
-                // and asynchronously tear down NSWindow on the next RunLoop/main-queue turn.
-                self.capture_main_window_session_state();
-                sender.orderOut(None);
-                self.stop_ui_timer();
-                if let Some(shared) = self.ivars().shared.get() {
-                    shared.foreground_active.store(false, Ordering::Release);
-                }
-
-                let expected_gen = self.ivars().window_generation.get();
-                let self_ptr = self as *const Self as usize;
-                dispatch_main_async_local(mtm, move || unsafe {
-                    let del = &*(self_ptr as *const AppDelegate);
-                    if del.ivars().window_generation.get() != expected_gen {
-                        return;
-                    }
-                    let mtm = MainThreadMarker::from(del);
-                    del.teardown_main_window_now(mtm);
-                });
-                false
-            } else {
-                true
+        fn window_should_close(&self, _sender: &NSWindow) -> bool {
+            // Hide to macOS menu bar for instant reopen & minimal idle footprint.
+            if let Some(win) = self.ivars().window.get() {
+                win.orderOut(None);
             }
+            false
         }
     }
 
@@ -1373,17 +1185,20 @@ define_class!(
         #[unsafe(method(onShowWindow:))]
         fn on_show_window(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
-            self.ensure_main_window_visible(mtm);
+            let app = NSApplication::sharedApplication(mtm);
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+            if let Some(win) = self.ivars().window.get() {
+                win.makeKeyAndOrderFront(None);
+            }
         }
 
         #[unsafe(method(onPauseAll:))]
         fn on_pause_all(&self, _sender: Option<&AnyObject>) {
-            let mtm = MainThreadMarker::from(self);
             if let Some(shared) = self.ivars().shared.get() {
                 shared.manager.pause_all();
                 shared.bump();
                 self.redraw_all();
-                self.sync_timers(mtm);
             }
         }
 
@@ -1422,19 +1237,20 @@ define_class!(
                 };
                 let results = shared.manager.add_batch_urls(&url, save_dir, custom_name, threads);
                 if results.iter().any(|r| r.is_ok()) {
-                    let mtm = MainThreadMarker::from(self);
-                    self.dismiss_add_modal(mtm);
+                    if let Some(h) = self.ivars().add_panel.borrow_mut().take() {
+                        h.panel.close();
+                    }
                     shared.bump();
                     self.redraw_all();
-                    self.sync_timers(mtm);
                 }
             }
         }
 
         #[unsafe(method(onAddCancel:))]
         fn on_add_cancel(&self, _sender: Option<&AnyObject>) {
-            let mtm = MainThreadMarker::from(self);
-            self.dismiss_add_modal(mtm);
+            if let Some(h) = self.ivars().add_panel.borrow_mut().take() {
+                h.panel.close();
+            }
         }
 
         #[unsafe(method(onSettingsBrowseDir:))]
@@ -1492,64 +1308,56 @@ define_class!(
 
         #[unsafe(method(onSettingsSave:))]
         fn on_settings_save(&self, _sender: Option<&AnyObject>) {
-            let mtm = MainThreadMarker::from(self);
-            let maybe_cfg = {
-                let borrow = self.ivars().settings_panel.borrow();
-                match (borrow.as_ref(), self.ivars().shared.get()) {
-                    (Some(h), Some(shared)) => {
-                        let mut cfg = shared.manager.config();
-                        let dir_str = h.dir_field.stringValue().to_string();
-                        if !dir_str.trim().is_empty() {
-                            cfg.default_dir = PathBuf::from(dir_str.trim());
-                        }
-                        if let Ok(t) = h.threads_field.stringValue().to_string().trim().parse::<usize>() {
-                            cfg.default_connections = t.clamp(1, 32);
-                        }
-                        if let Ok(c) = h.concurrent_field.stringValue().to_string().trim().parse::<usize>() {
-                            cfg.max_concurrent_tasks = c.clamp(1, 16);
-                        }
-                        if let Ok(kb) = h.speed_field.stringValue().to_string().trim().parse::<u64>() {
-                            cfg.speed_limit_bps = kb.saturating_mul(1024);
-                        }
-                        let proxy = h.proxy_field.stringValue().to_string();
-                        cfg.proxy_url = if proxy.trim().is_empty() {
-                            None
-                        } else {
-                            Some(proxy.trim().to_string())
-                        };
-                        cfg.theme = if h.theme_light_btn.state() == NSControlStateValueOn {
-                            ThemeMode::Light
-                        } else if h.theme_dark_btn.state() == NSControlStateValueOn {
-                            ThemeMode::Dark
-                        } else {
-                            ThemeMode::System
-                        };
-                        cfg.language = if h.lang_en_btn.state() == NSControlStateValueOn {
-                            Language::EnUs
-                        } else {
-                            Language::ZhCn
-                        };
-                        Some(cfg)
-                    }
-                    _ => None,
+            if let (Some(h), Some(shared)) =
+                (self.ivars().settings_panel.borrow_mut().take(), self.ivars().shared.get())
+            {
+                let mut cfg = shared.manager.config();
+                let dir_str = h.dir_field.stringValue().to_string();
+                if !dir_str.trim().is_empty() {
+                    cfg.default_dir = PathBuf::from(dir_str.trim());
                 }
-            };
-
-            if let (Some(cfg), Some(shared)) = (maybe_cfg, self.ivars().shared.get()) {
+                if let Ok(t) = h.threads_field.stringValue().to_string().trim().parse::<usize>() {
+                    cfg.default_connections = t.clamp(1, 32);
+                }
+                if let Ok(c) = h.concurrent_field.stringValue().to_string().trim().parse::<usize>() {
+                    cfg.max_concurrent_tasks = c.clamp(1, 16);
+                }
+                if let Ok(kb) = h.speed_field.stringValue().to_string().trim().parse::<u64>() {
+                    cfg.speed_limit_bps = kb.saturating_mul(1024);
+                }
+                let proxy = h.proxy_field.stringValue().to_string();
+                cfg.proxy_url = if proxy.trim().is_empty() {
+                    None
+                } else {
+                    Some(proxy.trim().to_string())
+                };
+                cfg.theme = if h.theme_light_btn.state() == NSControlStateValueOn {
+                    ThemeMode::Light
+                } else if h.theme_dark_btn.state() == NSControlStateValueOn {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::System
+                };
+                cfg.language = if h.lang_en_btn.state() == NSControlStateValueOn {
+                    Language::EnUs
+                } else {
+                    Language::ZhCn
+                };
                 let applied_theme = cfg.theme;
                 let _ = shared.manager.update_config(cfg);
-                self.dismiss_settings_modal(mtm);
+                h.panel.close();
+                let mtm = MainThreadMarker::from(self);
                 apply_app_theme(mtm, applied_theme);
                 shared.bump();
                 self.redraw_all();
-                self.sync_timers(mtm);
             }
         }
 
         #[unsafe(method(onSettingsCancel:))]
         fn on_settings_cancel(&self, _sender: Option<&AnyObject>) {
-            let mtm = MainThreadMarker::from(self);
-            self.dismiss_settings_modal(mtm);
+            if let Some(h) = self.ivars().settings_panel.borrow_mut().take() {
+                h.panel.close();
+            }
         }
     }
 );
@@ -1672,34 +1480,38 @@ impl AppDelegate {
         app.setMainMenu(Some(&main_menu));
     }
 
-    fn notification_is_main_window(&self, notification: &NSNotification) -> bool {
-        let Some(obj) = notification.object() else {
-            return false;
+    fn setup_main_window(&self, mtm: MainThreadMarker) {
+        let shared = self.ivars().shared.get().unwrap().clone();
+        let rect = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(920.0, 590.0));
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable
+            | NSWindowStyleMask::FullSizeContentView;
+
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                mtm.alloc(),
+                rect,
+                style,
+                NSBackingStoreType::Buffered,
+                false,
+            )
         };
-        let obj_ptr = Retained::as_ptr(&obj) as usize;
-        self.ivars()
-            .main_window
-            .borrow()
-            .as_ref()
-            .is_some_and(|shell| (&*shell.window as *const NSWindow as usize) == obj_ptr)
-    }
+        window.setTitle(&ns_str("BoltDL"));
+        window.setTitlebarAppearsTransparent(true);
+        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        window.setMovableByWindowBackground(true);
+        window.setMinSize(CGSize::new(720.0, 440.0));
+        window.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(self)));
+        window.center();
 
-    fn build_main_window_views(
-        &self,
-        mtm: MainThreadMarker,
-        content: &NSView,
-        shared: Arc<SharedUi>,
-    ) -> MainWindowViews {
-        let bounds = content.bounds();
-        let w = bounds.size.width.max(720.0);
-        let h = bounds.size.height.max(440.0);
-        let right_w = (w - SIDEBAR_W).max(200.0);
-        let list_h = (h - TOOLBAR_H).max(120.0);
+        let content = window.contentView().expect("contentView");
 
-        // Left native vibrancy sidebar (100% preserved foreground visual fidelity)
+        // Left native vibrancy sidebar
         let sidebar_effect = NSVisualEffectView::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDEBAR_W, h)),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDEBAR_W, 590.0)),
         );
         sidebar_effect.setMaterial(NSVisualEffectMaterial::Sidebar);
         sidebar_effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
@@ -1717,7 +1529,7 @@ impl AppDelegate {
         });
         let sidebar = SidebarView::new(
             mtm,
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDEBAR_W, h)),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDEBAR_W, 590.0)),
             shared.clone(),
             on_settings,
             on_refresh_1,
@@ -1737,7 +1549,7 @@ impl AppDelegate {
         });
         let toolbar = ToolbarView::new(
             mtm,
-            CGRect::new(CGPoint::new(SIDEBAR_W, h - TOOLBAR_H), CGSize::new(right_w, TOOLBAR_H)),
+            CGRect::new(CGPoint::new(SIDEBAR_W, 590.0 - TOOLBAR_H), CGSize::new(920.0 - SIDEBAR_W, TOOLBAR_H)),
             shared.clone(),
             on_new_dl,
             on_refresh_2,
@@ -1747,7 +1559,7 @@ impl AppDelegate {
         // Scrollable task list
         let scroll = NSScrollView::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(SIDEBAR_W, 0.0), CGSize::new(right_w, list_h)),
+            CGRect::new(CGPoint::new(SIDEBAR_W, 0.0), CGSize::new(920.0 - SIDEBAR_W, 590.0 - TOOLBAR_H)),
         );
         scroll.setHasVerticalScroller(true);
         scroll.setDrawsBackground(true);
@@ -1759,304 +1571,28 @@ impl AppDelegate {
         });
         let task_list = TaskListView::new(
             mtm,
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(right_w, list_h)),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(920.0 - SIDEBAR_W, 590.0 - TOOLBAR_H)),
             shared,
             on_refresh_3,
         );
         scroll.setDocumentView(Some(&task_list));
         content.addSubview(&scroll);
 
-        MainWindowViews {
-            sidebar_effect,
-            sidebar,
-            toolbar,
-            scroll,
-            task_list,
-        }
-    }
+        let _ = self.ivars().sidebar_effect.set(sidebar_effect);
+        let _ = self.ivars().sidebar.set(sidebar);
+        let _ = self.ivars().toolbar.set(toolbar);
+        let _ = self.ivars().scroll.set(scroll);
+        let _ = self.ivars().task_list.set(task_list);
+        let _ = self.ivars().window.set(window);
 
-    fn capture_main_window_session_state(&self) {
-        let Some(shared) = self.ivars().shared.get() else {
-            return;
-        };
-        let borrow = self.ivars().main_window.borrow();
-        let Some(shell) = borrow.as_ref() else {
-            return;
-        };
-        let mut sess = shared.session.borrow_mut();
-        if !shell.is_miniaturized {
-            let f = shell.window.frame();
-            sess.save_window_bounds(f.origin.x, f.origin.y, f.size.width, f.size.height, false);
-        }
-        if let Some(views) = shell.views.as_ref() {
-            let origin_y = views.scroll.contentView().bounds().origin.y;
-            sess.scroll_y = origin_y.max(0.0);
-        }
-    }
-
-    fn restore_scroll_offset(&self) {
-        let Some(shared) = self.ivars().shared.get() else {
-            return;
-        };
-        let target_y = shared.session.borrow().scroll_y.max(0.0);
-        if target_y <= 0.0 {
-            return;
-        }
-        let borrow = self.ivars().main_window.borrow();
-        let Some(shell) = borrow.as_ref() else {
-            return;
-        };
-        let Some(views) = shell.views.as_ref() else {
-            return;
-        };
-        let clip = views.scroll.contentView();
-        let visible_h = clip.bounds().size.height;
-        let doc_h = views.task_list.frame().size.height;
-        let max_y = (doc_h - visible_h).max(0.0);
-        let clamped_y = target_y.min(max_y);
-        clip.scrollToPoint(CGPoint::new(0.0, clamped_y));
-        views.scroll.reflectScrolledClipView(&clip);
-    }
-
-    fn ensure_main_window_visible(&self, mtm: MainThreadMarker) {
-        let shared = self.ivars().shared.get().unwrap().clone();
-        // Bump generation to cancel any pending async teardown from a rapid close->reopen.
-        self.ivars()
-            .window_generation
-            .set(self.ivars().window_generation.get().wrapping_add(1));
-
-        apply_app_theme(mtm, shared.manager.config().theme);
-        shared.refresh_snapshot_now();
-
-        let existing_state = {
-            let borrow = self.ivars().main_window.borrow();
-            borrow
-                .as_ref()
-                .map(|shell| (shell.is_miniaturized, shell.views.is_none()))
-        };
-
-        match existing_state {
-            Some((true, _)) => {
-                // Window is miniaturized in Dock: deminiaturize triggers view rebuild.
-                let win = self
-                    .ivars()
-                    .main_window
-                    .borrow()
-                    .as_ref()
-                    .map(|s| s.window.clone());
-                if let Some(win) = win {
-                    let app = NSApplication::sharedApplication(mtm);
-                    #[allow(deprecated)]
-                    app.activateIgnoringOtherApps(true);
-                    win.deminiaturize(None);
-                    win.makeKeyAndOrderFront(None);
-                }
-            }
-            Some((false, needs_views)) => {
-                if needs_views {
-                    self.restore_main_window_after_deminiaturize(mtm);
-                }
-                let win = self
-                    .ivars()
-                    .main_window
-                    .borrow()
-                    .as_ref()
-                    .map(|s| s.window.clone());
-                if let Some(win) = win {
-                    let app = NSApplication::sharedApplication(mtm);
-                    #[allow(deprecated)]
-                    app.activateIgnoringOtherApps(true);
-                    win.makeKeyAndOrderFront(None);
-                }
-                shared.foreground_active.store(true, Ordering::Release);
-                self.sync_timers(mtm);
-                self.redraw_all();
-            }
-            None => {
-                // Rebuild transient NSWindow shell from lightweight UiSessionState.
-                let saved_bounds = shared.session.borrow().window_bounds;
-                let init_rect = match saved_bounds {
-                    Some(b) => CGRect::new(CGPoint::new(b.x, b.y), CGSize::new(b.width, b.height)),
-                    None => CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(920.0, 590.0)),
-                };
-                let style = NSWindowStyleMask::Titled
-                    | NSWindowStyleMask::Closable
-                    | NSWindowStyleMask::Miniaturizable
-                    | NSWindowStyleMask::Resizable
-                    | NSWindowStyleMask::FullSizeContentView;
-
-                let window = unsafe {
-                    NSWindow::initWithContentRect_styleMask_backing_defer(
-                        mtm.alloc(),
-                        init_rect,
-                        style,
-                        NSBackingStoreType::Buffered,
-                        false,
-                    )
-                };
-                // Ownership strictly controlled by Rust `Retained<NSWindow>` — prevents double-free!
-                unsafe {
-                    window.setReleasedWhenClosed(false);
-                }
-                #[allow(deprecated)]
-                window.setOneShot(true);
-                window.setTitle(&ns_str("BoltDL"));
-                window.setTitlebarAppearsTransparent(true);
-                window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
-                window.setMovableByWindowBackground(true);
-                window.setMinSize(CGSize::new(720.0, 440.0));
-                window.setDelegate(Some(ProtocolObject::from_ref(self)));
-                if let Some(b) = saved_bounds {
-                    window.setFrame_display(
-                        CGRect::new(CGPoint::new(b.x, b.y), CGSize::new(b.width, b.height)),
-                        false,
-                    );
-                } else {
-                    window.center();
-                }
-
-                let content = window.contentView().expect("contentView");
-                let views = self.build_main_window_views(mtm, &content, shared.clone());
-
-                *self.ivars().main_window.borrow_mut() = Some(MainWindowShell {
-                    window: window.clone(),
-                    views: Some(views),
-                    is_miniaturized: false,
-                });
-
-                shared.foreground_active.store(true, Ordering::Release);
-                self.ivars()
-                    .last_seen_ver
-                    .set(shared.version.load(Ordering::Acquire));
-
-                self.layout_views();
-                self.restore_scroll_offset();
-                self.sync_timers(mtm);
-
-                let app = NSApplication::sharedApplication(mtm);
-                #[allow(deprecated)]
-                app.activateIgnoringOtherApps(true);
-                window.makeKeyAndOrderFront(None);
-                self.redraw_all();
-            }
-        }
-    }
-
-    /// Runs asynchronously on the next main RunLoop tick (inside an independent autoreleasepool)
-    /// to safely release `NSWindow`, its WindowServer CGSWindow backing store, `NSVisualEffectView`,
-    /// and Retina layer buffers.
-    fn teardown_main_window_now(&self, mtm: MainThreadMarker) {
-        autoreleasepool(|_| {
-            let shell = self.ivars().main_window.borrow_mut().take();
-            if let Some(mut shell) = shell {
-                shell.window.setDelegate(None);
-                if let Some(views) = shell.views.take() {
-                    views.detach_and_clear();
-                }
-                shell.window.setContentView(None);
-                // Shrink backing surface to 1x1 before closing so WindowServer/CoreAnimation
-                // immediately releases the full-window Retina IOSurface swapchain.
-                shell.window.setMinSize(CGSize::new(1.0, 1.0));
-                shell.window.setContentSize(CGSize::new(1.0, 1.0));
-                shell.window.displayIfNeeded();
-                shell.window.close();
-                drop(shell);
-            }
-            if let Some(cls) = objc2::runtime::AnyClass::get(c"CATransaction") {
-                let _: () = unsafe { msg_send![cls, flush] };
-            }
-            if let Some(shared) = self.ivars().shared.get() {
-                shared.foreground_active.store(false, Ordering::Release);
-                shared.clear_cached_snapshot();
-            }
-        });
-        self.sync_timers(mtm);
-        reclaim_process_memory();
-        // Run a follow-up pressure relief pass on the next RunLoop tick after AppKit's
-        // deferred window/CA transaction releases complete.
-        let self_ptr = self as *const Self as usize;
-        let expected_gen = self.ivars().window_generation.get();
-        let blk = RcBlock::new(move |_t: std::ptr::NonNull<NSTimer>| unsafe {
-            let del = &*(self_ptr as *const AppDelegate);
-            if del.ivars().window_generation.get() == expected_gen {
-                if let Some(cls) = objc2::runtime::AnyClass::get(c"CATransaction") {
-                    let _: () = msg_send![cls, flush];
-                }
-                reclaim_process_memory();
-            }
-        });
-        unsafe {
-            let _ = NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.25, false, &blk);
-        }
-    }
-
-    /// Keeps the `NSWindow` alive so the Dock minimized tile stays intact, but swaps its
-    /// `contentView` to an empty lightweight `NSView` to release vibrancy & Retina buffers.
-    fn unload_main_window_for_miniaturize(&self, mtm: MainThreadMarker) {
-        self.capture_main_window_session_state();
-        self.stop_ui_timer();
-        autoreleasepool(|_| {
-            let mut borrow = self.ivars().main_window.borrow_mut();
-            if let Some(shell) = borrow.as_mut() {
-                shell.is_miniaturized = true;
-                if let Some(views) = shell.views.take() {
-                    views.detach_and_clear();
-                }
-                let empty = NSView::initWithFrame(
-                    mtm.alloc(),
-                    CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 1.0)),
-                );
-                shell.window.setContentView(Some(&empty));
-            }
-            if let Some(cls) = objc2::runtime::AnyClass::get(c"CATransaction") {
-                let _: () = unsafe { msg_send![cls, flush] };
-            }
-            if let Some(shared) = self.ivars().shared.get() {
-                shared.foreground_active.store(false, Ordering::Release);
-                shared.clear_cached_snapshot();
-            }
-        });
-        self.sync_timers(mtm);
-        reclaim_process_memory();
-    }
-
-    /// Reconstructs the full vibrancy + Retina `contentView` from `UiSessionState` on deminiaturize.
-    fn restore_main_window_after_deminiaturize(&self, mtm: MainThreadMarker) {
-        let Some(shared) = self.ivars().shared.get().cloned() else {
-            return;
-        };
-        autoreleasepool(|_| {
-            shared.refresh_snapshot_now();
-            let mut borrow = self.ivars().main_window.borrow_mut();
-            if let Some(shell) = borrow.as_mut() {
-                shell.is_miniaturized = false;
-                if shell.views.is_none() {
-                    let frame = shell.window.frame();
-                    let content_rect = shell.window.contentRectForFrameRect(frame);
-                    let root = if let Some(existing) = shell.window.contentView() {
-                        existing.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), content_rect.size));
-                        existing
-                    } else {
-                        let v = NSView::initWithFrame(
-                            mtm.alloc(),
-                            CGRect::new(CGPoint::new(0.0, 0.0), content_rect.size),
-                        );
-                        shell.window.setContentView(Some(&v));
-                        v
-                    };
-                    let views = self.build_main_window_views(mtm, &root, shared.clone());
-                    shell.views = Some(views);
-                }
-            }
-        });
-        shared.foreground_active.store(true, Ordering::Release);
-        self.ivars()
-            .last_seen_ver
-            .set(shared.version.load(Ordering::Acquire));
         self.layout_views();
-        self.restore_scroll_offset();
-        self.sync_timers(mtm);
-        self.redraw_all();
+
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        if let Some(w) = self.ivars().window.get() {
+            w.makeKeyAndOrderFront(None);
+        }
     }
 
     fn setup_status_item(&self, mtm: MainThreadMarker) {
@@ -2109,153 +1645,27 @@ impl AppDelegate {
         let _ = self.ivars().status_item.set(item);
     }
 
-    fn update_status_item_throttled(
-        &self,
-        mtm: MainThreadMarker,
-        total_speed_bps: u64,
-        bypass_throttle: bool,
-    ) {
-        let Some(item) = self.ivars().status_item.get() else {
-            return;
-        };
-        let now = Instant::now();
-        if !bypass_throttle && total_speed_bps > 0 {
-            if let Some(prev) = self.ivars().last_status_update.get() {
-                if now.duration_since(prev) < STATUS_UPDATE_MIN_INTERVAL {
-                    return;
-                }
-            }
-        }
-        let next_title = if total_speed_bps > 0 {
-            format!("⚡ {}", format_speed(total_speed_bps))
-        } else {
-            "⚡".to_string()
-        };
-        if *self.ivars().last_status_title.borrow() == next_title {
-            return;
-        }
-        autoreleasepool(|_| {
-            if let Some(btn) = item.button(mtm) {
-                btn.setTitle(&ns_str(&next_title));
-            }
-        });
-        *self.ivars().last_status_title.borrow_mut() = next_title;
-        self.ivars().last_status_update.set(Some(now));
-    }
-
-    fn start_ui_timer(&self) {
-        if self.ivars().ui_timer.borrow().is_some() {
-            return;
-        }
+    fn setup_timer(&self, _mtm: MainThreadMarker) {
         let self_ptr = self as *const Self as usize;
         let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| unsafe {
-            autoreleasepool(|_| {
-                let del = &*(self_ptr as *const AppDelegate);
-                if let Some(shared) = del.ivars().shared.get() {
-                    if shared.foreground_active.load(Ordering::Acquire)
-                        && shared.refresh_if_needed(&del.ivars().last_seen_ver)
-                    {
-                        del.redraw_all();
-                    }
+            let del = &*(self_ptr as *const AppDelegate);
+            if let Some(shared) = del.ivars().shared.get() {
+                if shared.refresh_if_needed(&del.ivars().last_seen_ver) {
+                    del.redraw_all();
                 }
-            });
+            }
         });
         let timer = unsafe {
             NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.15, true, &block)
         };
-        *self.ivars().ui_timer.borrow_mut() = Some(timer);
-    }
-
-    fn stop_ui_timer(&self) {
-        if let Some(t) = self.ivars().ui_timer.borrow_mut().take() {
-            t.invalidate();
-        }
-    }
-
-    fn start_status_timer(&self) {
-        if self.ivars().status_timer.borrow().is_some() {
-            return;
-        }
-        if let Some(shared) = self.ivars().shared.get() {
-            shared.status_timer_active.store(true, Ordering::Release);
-        }
-        let self_ptr = self as *const Self as usize;
-        let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| unsafe {
-            autoreleasepool(|_| {
-                let del = &*(self_ptr as *const AppDelegate);
-                let mtm = MainThreadMarker::from(del);
-                let Some(shared) = del.ivars().shared.get() else {
-                    return;
-                };
-                if shared.foreground_active.load(Ordering::Acquire) {
-                    del.stop_status_timer();
-                    return;
-                }
-                let (active, speed) = shared.manager.active_summary();
-                del.update_status_item_throttled(mtm, speed, active == 0);
-                if active == 0 {
-                    // Stop status timer completely while idle in background (zero CPU & zero leaks).
-                    del.stop_status_timer();
-                }
-            });
-        });
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0, true, &block)
-        };
-        *self.ivars().status_timer.borrow_mut() = Some(timer);
-    }
-
-    fn stop_status_timer(&self) {
-        if let Some(t) = self.ivars().status_timer.borrow_mut().take() {
-            t.invalidate();
-        }
-        if let Some(shared) = self.ivars().shared.get() {
-            shared.status_timer_active.store(false, Ordering::Release);
-        }
-    }
-
-    fn sync_timers(&self, mtm: MainThreadMarker) {
-        let Some(shared) = self.ivars().shared.get() else {
-            return;
-        };
-        if shared.foreground_active.load(Ordering::Acquire) {
-            self.stop_status_timer();
-            self.start_ui_timer();
-        } else {
-            self.stop_ui_timer();
-            let (active, speed) = shared.manager.active_summary();
-            self.update_status_item_throttled(mtm, speed, active == 0);
-            if active > 0 {
-                self.start_status_timer();
-            } else {
-                self.stop_status_timer();
-            }
-        }
-    }
-
-    fn on_background_engine_event(&self, mtm: MainThreadMarker) {
-        let Some(shared) = self.ivars().shared.get() else {
-            return;
-        };
-        shared.bg_wakeup_pending.store(false, Ordering::Release);
-        if shared.foreground_active.load(Ordering::Acquire) {
-            return;
-        }
-        self.sync_timers(mtm);
+        let _ = self.ivars().timer.set(timer);
     }
 
     fn layout_views(&self) {
-        let borrow = self.ivars().main_window.borrow();
-        let Some(shell) = borrow.as_ref() else {
+        let Some(win) = self.ivars().window.get() else {
             return;
         };
-        if shell.is_miniaturized {
-            return;
-        }
-        let Some(views) = shell.views.as_ref() else {
-            return;
-        };
-        let Some(content) = shell.window.contentView() else {
+        let Some(content) = win.contentView() else {
             return;
         };
         let bounds = content.bounds();
@@ -2264,112 +1674,54 @@ impl AppDelegate {
         let right_w = (w - SIDEBAR_W).max(200.0);
         let list_h = (h - TOOLBAR_H).max(120.0);
 
-        views
-            .sidebar_effect
-            .setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDEBAR_W, h)));
-        views
-            .sidebar
-            .setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDEBAR_W, h)));
-        views.toolbar.setFrame(CGRect::new(
-            CGPoint::new(SIDEBAR_W, h - TOOLBAR_H),
-            CGSize::new(right_w, TOOLBAR_H),
-        ));
-        views
-            .scroll
-            .setFrame(CGRect::new(CGPoint::new(SIDEBAR_W, 0.0), CGSize::new(right_w, list_h)));
-        let doc_h = views.task_list.desired_height(list_h);
-        views
-            .task_list
-            .setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(right_w, doc_h)));
+        if let Some(se) = self.ivars().sidebar_effect.get() {
+            se.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDEBAR_W, h)));
+        }
+        if let Some(sb) = self.ivars().sidebar.get() {
+            sb.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDEBAR_W, h)));
+        }
+        if let Some(tb) = self.ivars().toolbar.get() {
+            tb.setFrame(CGRect::new(CGPoint::new(SIDEBAR_W, h - TOOLBAR_H), CGSize::new(right_w, TOOLBAR_H)));
+        }
+        if let Some(sc) = self.ivars().scroll.get() {
+            sc.setFrame(CGRect::new(CGPoint::new(SIDEBAR_W, 0.0), CGSize::new(right_w, list_h)));
+        }
+        if let Some(tl) = self.ivars().task_list.get() {
+            let doc_h = tl.desired_height(list_h);
+            tl.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(right_w, doc_h)));
+        }
     }
 
     fn redraw_all(&self) {
-        let mtm = MainThreadMarker::from(self);
         self.layout_views();
-        {
-            let borrow = self.ivars().main_window.borrow();
-            if let Some(shell) = borrow.as_ref() {
-                if !shell.is_miniaturized {
-                    if let Some(views) = shell.views.as_ref() {
-                        views.sidebar_effect.setNeedsDisplay(true);
-                        views.sidebar.setNeedsDisplay(true);
-                        views.toolbar.setNeedsDisplay(true);
-                        views.scroll.setNeedsDisplay(true);
-                        views.task_list.setNeedsDisplay(true);
-                    }
+        if let Some(se) = self.ivars().sidebar_effect.get() {
+            se.setNeedsDisplay(true);
+        }
+        if let Some(sb) = self.ivars().sidebar.get() {
+            sb.setNeedsDisplay(true);
+        }
+        if let Some(tb) = self.ivars().toolbar.get() {
+            tb.setNeedsDisplay(true);
+        }
+        if let Some(sc) = self.ivars().scroll.get() {
+            sc.setNeedsDisplay(true);
+        }
+        if let Some(tl) = self.ivars().task_list.get() {
+            tl.setNeedsDisplay(true);
+        }
+
+        // Update menu bar status speed badge
+        let mtm = MainThreadMarker::from(self);
+        if let (Some(item), Some(shared)) = (self.ivars().status_item.get(), self.ivars().shared.get()) {
+            let snap = shared.cached_snapshot.borrow();
+            if let Some(btn) = item.button(mtm) {
+                if snap.total_speed_bps > 0 {
+                    btn.setTitle(&ns_str(&format!("⚡ {}", format_speed(snap.total_speed_bps))));
+                } else {
+                    btn.setTitle(&ns_str("⚡"));
                 }
             }
         }
-
-        // Update menu bar status speed badge (throttled to <= 1Hz and only on text change).
-        if let Some(shared) = self.ivars().shared.get() {
-            let (active, speed) = if let Some(snap) = shared.cached_snapshot.borrow().as_ref() {
-                (snap.active_count, snap.total_speed_bps)
-            } else {
-                shared.manager.active_summary()
-            };
-            self.update_status_item_throttled(mtm, speed, active == 0);
-        }
-    }
-
-    fn dismiss_add_modal(&self, mtm: MainThreadMarker) {
-        if let Some(h) = self.ivars().add_panel.borrow().as_ref() {
-            h.panel.orderOut(None);
-        }
-        let self_ptr = self as *const Self as usize;
-        dispatch_main_async_local(mtm, move || unsafe {
-            let del = &*(self_ptr as *const AppDelegate);
-            if let Some(h) = del.ivars().add_panel.borrow_mut().take() {
-                h.panel.setDelegate(None);
-                h.panel.setContentView(None);
-                h.panel.setMinSize(CGSize::new(1.0, 1.0));
-                h.panel.setContentSize(CGSize::new(1.0, 1.0));
-                h.panel.displayIfNeeded();
-                h.panel.close();
-                drop(h);
-                if let Some(cls) = objc2::runtime::AnyClass::get(c"CATransaction") {
-                    let _: () = msg_send![cls, flush];
-                }
-                if del
-                    .ivars()
-                    .shared
-                    .get()
-                    .is_some_and(|s| !s.foreground_active.load(Ordering::Acquire))
-                {
-                    reclaim_process_memory();
-                }
-            }
-        });
-    }
-
-    fn dismiss_settings_modal(&self, mtm: MainThreadMarker) {
-        if let Some(h) = self.ivars().settings_panel.borrow().as_ref() {
-            h.panel.orderOut(None);
-        }
-        let self_ptr = self as *const Self as usize;
-        dispatch_main_async_local(mtm, move || unsafe {
-            let del = &*(self_ptr as *const AppDelegate);
-            if let Some(h) = del.ivars().settings_panel.borrow_mut().take() {
-                h.panel.setDelegate(None);
-                h.panel.setContentView(None);
-                h.panel.setMinSize(CGSize::new(1.0, 1.0));
-                h.panel.setContentSize(CGSize::new(1.0, 1.0));
-                h.panel.displayIfNeeded();
-                h.panel.close();
-                drop(h);
-                if let Some(cls) = objc2::runtime::AnyClass::get(c"CATransaction") {
-                    let _: () = msg_send![cls, flush];
-                }
-                if del
-                    .ivars()
-                    .shared
-                    .get()
-                    .is_some_and(|s| !s.foreground_active.load(Ordering::Acquire))
-                {
-                    reclaim_process_memory();
-                }
-            }
-        });
     }
 
     fn trigger_quick_paste(&self, mtm: MainThreadMarker) {
@@ -2382,10 +1734,7 @@ impl AppDelegate {
 
     fn open_add_modal(&self, mtm: MainThreadMarker, prefill_url: Option<String>) {
         if let Some(old) = self.ivars().add_panel.borrow_mut().take() {
-            old.panel.orderOut(None);
-            old.panel.setDelegate(None);
-            old.panel.setContentView(None);
-            drop(old);
+            old.panel.close();
         }
         let shared = self.ivars().shared.get().unwrap();
         let cfg = shared.manager.config();
@@ -2409,10 +1758,6 @@ impl AppDelegate {
             NSBackingStoreType::Buffered,
             false,
         );
-        unsafe {
-            panel.setReleasedWhenClosed(false);
-        }
-        panel.setDelegate(Some(ProtocolObject::from_ref(self)));
         panel.setTitle(&ns_str(s.modal_new_title));
         panel.setFloatingPanel(true);
         panel.center();
@@ -2506,9 +1851,6 @@ impl AppDelegate {
         start_btn.setKeyEquivalent(&ns_str("\r"));
         content.addSubview(&start_btn);
 
-        let app = NSApplication::sharedApplication(mtm);
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
         panel.makeKeyAndOrderFront(None);
         panel.makeFirstResponder(Some(&url_field));
 
@@ -2523,10 +1865,7 @@ impl AppDelegate {
 
     fn open_settings_modal(&self, mtm: MainThreadMarker) {
         if let Some(old) = self.ivars().settings_panel.borrow_mut().take() {
-            old.panel.orderOut(None);
-            old.panel.setDelegate(None);
-            old.panel.setContentView(None);
-            drop(old);
+            old.panel.close();
         }
         let shared = self.ivars().shared.get().unwrap();
         let cfg = shared.manager.config();
@@ -2542,10 +1881,6 @@ impl AppDelegate {
             NSBackingStoreType::Buffered,
             false,
         );
-        unsafe {
-            panel.setReleasedWhenClosed(false);
-        }
-        panel.setDelegate(Some(ProtocolObject::from_ref(self)));
         panel.setTitle(&ns_str(s.modal_settings_title));
         panel.setFloatingPanel(true);
         panel.center();
@@ -2725,9 +2060,6 @@ impl AppDelegate {
         save_btn.setKeyEquivalent(&ns_str("\r"));
         content.addSubview(&save_btn);
 
-        let app = NSApplication::sharedApplication(mtm);
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
         panel.makeKeyAndOrderFront(None);
 
         *self.ivars().settings_panel.borrow_mut() = Some(SettingsModalHandles {
@@ -2765,19 +2097,8 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
     let mtm = MainThreadMarker::new().expect("macOS GUI must run on the main thread");
     let shared = SharedUi::new(manager.clone());
 
-    let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-
-    let delegate = AppDelegate::new(mtm, shared.clone(), start_instant);
-    let delegate_ptr = Retained::as_ptr(&delegate) as usize;
-
-    // Subscribe to engine events in background: atomically bump version, and only wake the main
-    // thread when hidden/minimized without an active 1s status timer (zero idle CPU overhead).
+    // Subscribe to engine events in background and atomically bump version (zero UI thread overhead).
     let version = shared.version.clone();
-    let fg_active = shared.foreground_active.clone();
-    let status_active = shared.status_timer_active.clone();
-    let bg_wakeup = shared.bg_wakeup_pending.clone();
-    let app_alive = shared.app_alive.clone();
     let mut rx = manager.subscribe();
     manager.runtime_handle().spawn(async move {
         loop {
@@ -2785,36 +2106,22 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
                 Ok(EngineEvent::SnapshotUpdated)
                 | Ok(EngineEvent::TaskCompleted { .. })
                 | Ok(EngineEvent::TaskFailed { .. })
-                | Ok(EngineEvent::ConfigUpdated)
-                | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                | Ok(EngineEvent::ConfigUpdated) => {
                     version.fetch_add(1, Ordering::Release);
-                    if app_alive.load(Ordering::Acquire)
-                        && !fg_active.load(Ordering::Acquire)
-                        && !status_active.load(Ordering::Acquire)
-                        && bg_wakeup
-                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                    {
-                        let alive = app_alive.clone();
-                        dispatch_main_async(move || {
-                            if !alive.load(Ordering::Acquire) {
-                                return;
-                            }
-                            unsafe {
-                                let del = &*(delegate_ptr as *const AppDelegate);
-                                let mtm = MainThreadMarker::from(del);
-                                del.on_background_engine_event(mtm);
-                            }
-                        });
-                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    version.fetch_add(1, Ordering::Release);
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
 
-    let proto = ProtocolObject::from_ref(&*delegate);
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+
+    let delegate = AppDelegate::new(mtm, shared, start_instant);
+    let proto = objc2::runtime::ProtocolObject::from_ref(&*delegate);
     app.setDelegate(Some(proto));
     app.run();
-    shared.app_alive.store(false, Ordering::Release);
 }

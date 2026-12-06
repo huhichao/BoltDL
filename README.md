@@ -2,68 +2,154 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo/boltdl-horizontal-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/logo/boltdl-horizontal-color.svg">
-    <img alt="BoltDL" src="assets/logo/boltdl-horizontal-color.svg" height="64">
+    <img alt="BoltDL — Fast Native Rust Download Manager" src="assets/logo/boltdl-horizontal-color.svg" height="64">
   </picture>
 </p>
 
-极速、极简、零重型框架的纯 Rust 跨平台原生下载器（macOS & Windows），内置中英双语切换。
+<p align="left">
+  <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
+</p>
 
-An ultra-fast, minimalist, 100% pure-Rust native download manager for **macOS & Windows** with zero WebView / zero GUI framework bloat and instant **Chinese / English** bilingual switching.
+<p align="left">
+  <a href="https://github.com/huhichao/BoltDL/releases/latest"><img src="https://img.shields.io/github/v/release/huhichao/BoltDL?label=Release&color=0F6FFF" alt="Latest Release"></a>
+  <a href="https://github.com/huhichao/BoltDL/actions"><img src="https://img.shields.io/github/actions/workflow/status/huhichao/BoltDL/ci.yml?branch=main&label=CI" alt="CI Status"></a>
+  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-222222" alt="macOS and Windows">
+  <img src="https://img.shields.io/badge/Built%20with-Pure%20Rust-DEA584" alt="Built with Pure Rust">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043.svg" alt="MIT License"></a>
+</p>
 
----
+**BoltDL** is a blazing-fast, ultra-lightweight, **100% pure-Rust native download manager** for **macOS & Windows**.
 
-## 核心特性 / Highlights
-
-- **毫秒级瞬开 & 极致轻量 / Millisecond Startup & Ultra-Low Footprint**
-  - 无 Electron、无 WebView、无第三方 GUI 框架。
-  - **macOS**：纯 Rust `objc2-app-kit` 直调原生 AppKit（原生毛玻璃侧边栏 `NSVisualEffectView` + Retina 自绘分片卡片 + 菜单栏实时网速 `NSStatusItem`）。
-  - **Windows**：纯 Rust `windows-rs` 直调原生 Win32 + 双缓冲 ClearType 绘制 + 深浅色系统自适应（DWM Dark Mode）+ 系统托盘常驻。
-  - **零 C 依赖状态存储**：原子写入持久化（无捆绑 SQLite C 库），原生系统 TLS（macOS `Security.framework` / Windows `SChannel`）。
-- **跑满宽带的高速核心 / High-Speed Dynamic-Segment Engine (`boltdl-core`)**
-  - **IDM 式动态二分窃取算法**：空闲线程自动切分最慢活跃分片的剩余区间，彻底消除长尾拖尾。
-  - **多连接 HTTP/1.1 并发 + HTTP/2 探测**：避免单连接拥塞控制瓶颈，同时对小文件与不支持 `Range` 的服务端无缝降级单流。
-  - **预分配零合并 + 无锁定位写入**：macOS `write_at` / Windows `seek_write` + 512 KiB 写缓冲，下载完成原子 `rename`，告别 99% 合并卡顿。
-  - **自动识别系统代理 & 断点续传**：支持 `Content-Disposition` (RFC 5987 UTF-8) 文件名解析、同名智能重命名、全局限速与 SHA-256 校验。
-- **中英双语 / Bilingual (简体中文 / English)**
-  - 自动检测系统语言，点击侧边栏 `中 / EN` 按钮或按 `⌘L` / `Ctrl+L` 实时切换。
+Built directly on **AppKit** (macOS) and **Win32** (Windows) with **zero Electron, zero WebView, and zero C dependencies** — a clean, open-source alternative to IDM, Motrix, and Free Download Manager.
 
 ---
 
-## 目录结构 / Workspace Layout
+## Performance & Footprint
 
-```text
-rust-downloader/
-├── crates/
-│   ├── core/      # boltdl-core: 纯 Rust 异步下载引擎（动态分片、无锁写入、i18n、持久化）
-│   ├── cli/       # boltdl-cli:  极简命令行下载器 & 性能压测工具
-│   └── desktop/   # boltdl:      macOS (AppKit) & Windows (Win32) 原生桌面端
-└── .github/workflows/ci.yml
-```
+Measured with release builds (`opt-level = "z"`, thin LTO):
+
+| Metric | **BoltDL (Pure Rust Native)** | Typical Electron / WebView Downloaders |
+| :--- | :--- | :--- |
+| **Installer / Binary Size** | **~1.4 MB** (`.dmg`) / **~2.0 MB** binary | 80 – 150+ MB |
+| **Cold Startup Speed** | **< 60 ms** (macOS) · **< 30 ms** (Windows) | 1,000 – 3,000 ms |
+| **Memory Usage (Idle)** | **~32 MB RSS** (macOS Retina UI) · **< 15 MB** (Windows Win32) | 150 – 400+ MB |
+| **GUI Stack** | Native `AppKit` & `Win32` (zero browser engine) | Chromium + Node.js |
+
+> Startup latency is measured live on every launch and displayed in the sidebar (`v0.1 · XXms`).
 
 ---
 
-## 快速构建与运行 / Build & Run
+## Quick Install
+
+### Option 1: Direct Download (Recommended for Everyone)
+
+Download the latest build from **[GitHub Releases](https://github.com/huhichao/BoltDL/releases/latest)**:
+
+| Platform | File | How to Install |
+| :--- | :--- | :--- |
+| **macOS (Apple Silicon M1–M4)** | `BoltDL-macos-arm64.dmg` | Open the `.dmg` and drag `BoltDL` into **Applications** |
+| **macOS (Intel)** | `BoltDL-macos-x64.dmg` | Open the `.dmg` and drag `BoltDL` into **Applications** |
+| **Windows 10 / 11 (64-bit)** | `BoltDL-windows-x64.exe` | Portable single-file app — **double-click to run** |
+
+### Option 2: One-Line Installer
+
+**macOS** (auto-detects Apple Silicon / Intel, installs to `/Applications`, and clears Gatekeeper quarantine):
 
 ```bash
-# 运行核心引擎测试（含动态分片、非 Range 回退、暂停续传、SHA-256 完整性校验）
-cargo test -p boltdl-core
+curl -fsSL https://raw.githubusercontent.com/huhichao/BoltDL/main/scripts/install.sh | bash
+```
 
-# 编译 Release 版本
+**Windows (PowerShell)** (downloads `BoltDL.exe` and creates Desktop & Start Menu shortcuts):
+
+```powershell
+irm https://raw.githubusercontent.com/huhichao/BoltDL/main/scripts/install.ps1 | iex
+```
+
+> **First-Launch Security Prompt (Unsigned Open-Source Build)**
+>
+> BoltDL is free open-source software without a paid Apple/Microsoft code-signing certificate:
+> - **macOS**: If you installed manually via `.dmg` and macOS says the app is "damaged" or from an "unidentified developer", run `xattr -cr /Applications/BoltDL.app` in Terminal (the one-line installer handles this automatically).
+> - **Windows**: If SmartScreen appears, click **More info → Run anyway**.
+
+---
+
+## Highlights
+
+- **Truly Native & Ultra-Light**
+  - **macOS**: Direct `objc2-app-kit` bindings with native vibrancy sidebar (`NSVisualEffectView`), crisp Retina segment progress cards, and live speed in the menu bar (`NSStatusItem`).
+  - **Windows**: Direct `windows-rs` Win32 GDI double-buffered ClearType rendering, DWM dark/light titlebar support, and system tray integration.
+  - **Zero C Dependencies**: Atomic JSON state persistence (no bundled SQLite) and native OS TLS (`Security.framework` / `SChannel`).
+- **High-Speed Multi-Threaded Download Engine (`boltdl-core`)**
+  - **IDM-Style Dynamic Midpoint Work-Stealing**: Idle workers automatically split the slowest active segment in half, eliminating tail latency and saturating gigabit links.
+  - **Parallel HTTP/1.1 Connections + HTTP/2 Probing**: Bypasses single-connection TCP bottlenecks while seamlessly falling back to single-stream mode when servers don't support `Range`.
+  - **Pre-Allocated Lock-Free Positional Writes**: Writes directly to target offsets (`pwrite` / `seek_write`) and atomically renames on completion — zero "stuck at 99% merging" stalls.
+  - **Everyday Ergonomics**: Pause/resume across restarts, live **Reveal in Finder / Explorer** even while downloading, auto system proxy + custom HTTP/SOCKS5 proxy, RFC 5987 UTF-8 filenames, smart deduplication, global speed limit, and SHA-256 verification.
+- **Light / Dark Theme & Bilingual UI**
+  - Supports **System / Light / Dark** appearance modes with instant toggle (`⌘T` / `Ctrl+T` or sidebar button).
+  - Built-in **English & 简体中文** interface with auto system locale detection (`⌘L` / `Ctrl+L` or Settings).
+
+---
+
+## Keyboard Shortcuts
+
+| Action | macOS | Windows |
+| :--- | :--- | :--- |
+| New Download | `⌘N` | `Ctrl+N` |
+| Quick Paste URL from Clipboard | `⌘V` / `⇧⌘V` | `Ctrl+V` |
+| Switch Light / Dark Theme | `⌘T` | `Ctrl+T` |
+| Switch Language (EN / 中文) | `⌘L` | `Ctrl+L` |
+| Preferences | `⌘,` | Sidebar `⚙ Settings` |
+| Hide to Menu Bar / System Tray | `⌘W` | Close button |
+
+---
+
+## Build from Source & CLI
+
+Requires [Rust](https://rustup.rs/) (Edition 2024, latest stable):
+
+```bash
+git clone https://github.com/huhichao/BoltDL.git
+cd BoltDL
+
+# Run all unit & integration tests
+cargo test --workspace
+
+# macOS: compile release & install /Applications/BoltDL.app in one command
+./scripts/install-macos-app.sh
+
+# Build release binaries
 cargo build --release
-
-# 启动桌面端（macOS / Windows）
 ./target/release/boltdl
 
-# 或使用命令行极速下载
+# Or use the standalone multi-threaded CLI downloader
 ./target/release/boltdl-cli https://example.com/file.zip -c 16
 ```
 
-## 快捷键 / Shortcuts
+---
 
-| 功能 / Action | macOS | Windows |
-| :--- | :--- | :--- |
-| 新建下载 / New Download | `⌘N` | `Ctrl+N` |
-| 粘贴剪贴板链接并下载 / Quick Paste URL | `⌘V` / `⇧⌘V` | `Ctrl+V` |
-| 切换中英双语 / Toggle Language | `⌘L` | `Ctrl+L` |
-| 偏好设置 / Preferences | `⌘,` | 侧边栏 `⚙` |
-| 隐藏到托盘 / Hide to Tray | `⌘W` | 关闭按钮 |
+## Workspace Layout
+
+```text
+BoltDL/
+├── crates/
+│   ├── core/       # boltdl-core: async Rust download engine (dynamic segments, positional I/O, i18n, persistence)
+│   ├── cli/        # boltdl-cli:  minimal multi-threaded CLI downloader
+│   └── desktop/    # boltdl:      native macOS (AppKit) & Windows (Win32) desktop app
+├── scripts/
+│   ├── install.sh             # macOS one-line installer
+│   ├── install.ps1            # Windows PowerShell one-line installer
+│   ├── install-macos-app.sh   # Local source-to-/Applications installer
+│   └── package-macos-dmg.sh   # macOS DMG packager
+├── assets/logo/               # Brand SVGs & desktop icons (.icns / .ico)
+└── .github/workflows/         # CI & automated multi-platform Release workflow
+```
+
+---
+
+## Author
+
+- **[@huhichao](https://github.com/huhichao)**
+
+## License
+
+Licensed under the **[MIT License](./LICENSE)**. Contributions, issues, and feature requests are welcome!

@@ -10,7 +10,10 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-authors = ["BoltDL Contributors"]
+authors = ["huhichao"]
+repository = "https://github.com/huhichao/BoltDL"
+homepage = "https://github.com/huhichao/BoltDL"
+description = "Ultra-fast, pure-Rust native download manager for macOS & Windows"
 
 [workspace.dependencies]
 boltdl-core = { path = "crates/core" }

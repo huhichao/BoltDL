@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo/boltdl-horizontal-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/logo/boltdl-horizontal-color.svg">
-    <img alt="BoltDL — 纯 Rust 原生极速多线程下载器" src="assets/logo/boltdl-horizontal-color.svg" height="64">
+    <img alt="BoltDL — 极速轻量原生下载器 & CLI" src="assets/logo/boltdl-horizontal-color.svg" height="64">
   </picture>
 </p>
 
@@ -14,46 +14,50 @@
   <a href="https://github.com/huhichao/BoltDL/releases/latest"><img src="https://img.shields.io/github/v/release/huhichao/BoltDL?label=Release&color=0F6FFF" alt="Latest Release"></a>
   <a href="https://github.com/huhichao/BoltDL/actions"><img src="https://img.shields.io/github/actions/workflow/status/huhichao/BoltDL/ci.yml?branch=main&label=CI" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-222222" alt="macOS and Windows">
-  <img src="https://img.shields.io/badge/Built%20with-Pure%20Rust-DEA584" alt="Built with Pure Rust">
+  <img src="https://img.shields.io/badge/Size-~1.5%20MB-0F6FFF" alt="1.5 MB">
+  <img src="https://img.shields.io/badge/CLI%20Startup-~8%20ms-2EA043" alt="8 ms CLI Startup">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043.svg" alt="MIT License"></a>
 </p>
 
-**BoltDL** 是一款极速、超轻量、**100% 纯 Rust 编写的跨平台原生多线程下载器**（支持 **macOS & Windows**）。
+**BoltDL** 是一款极速、超轻量的 **macOS & Windows 原生下载器与命令行工具**。
 
-直接调用系统原生 **AppKit** 与 **Win32** 接口，**无 Electron、无 WebView、无 C 依赖**——更轻量、开源免费的 IDM / Motrix / FDM 替代方案，支持明暗主题切换与中英双语。
+不到 **2 MB** 安装包、**~8 ms** 引擎与 CLI 毫秒级启动、纯正系统原生质感——免费开源、无广告、无 Electron 臃肿内核的 **IDM / Motrix / FDM** 轻量替代方案。
 
 ---
 
-## 体积、启动速度与内存占用
+## 为什么选 BoltDL？
 
-基于 Release 构建（`opt-level = "z"` + Thin LTO）实测：
+- **不到 2 MB 的超小体积**：macOS 安装包仅 **1.45 MB**（`.dmg`），Windows 单文件仅 **1.63 MB**（`.exe`），比常见套壳下载器小 50 倍以上。
+- **毫秒级引擎 & CLI（`~8 ms`）**：核心下载引擎初始化仅 **~5–13 ms**，命令行版 `boltdl-cli` 冷启动仅 **~8 ms**；桌面版直调系统原生窗口，不内嵌浏览器内核。
+- **纯正原生质感**：macOS 配备原生毛玻璃侧边栏、顶部菜单栏实时网速和明暗主题；Windows 原生深浅标题栏、清晰字体与系统托盘常驻。
+- **日常下载超顺手**：多线程跑满宽带、随时暂停与断点续传、**下载过程中就能点「位置」打开文件所在目录**、自动跟随系统代理、全局限速、内置 **简体中文 / English** 双语。
 
-| 指标 | **BoltDL（纯 Rust 原生）** | 常见 Electron / WebView 下载器 |
+| 实测指标 | **BoltDL（纯原生）** | 常见 Electron / WebView 下载器 |
 | :--- | :--- | :--- |
-| **安装包 / 成品体积** | **~1.4 MB**（`.dmg`） / **~2.0 MB** 单文件 | 80 – 150+ MB |
-| **冷启动速度** | **< 60 ms**（macOS）· **< 30 ms**（Windows） | 1,000 – 3,000 ms |
-| **空闲内存占用** | **~32 MB RSS**（macOS Retina 界面）· **< 15 MB**（Windows Win32） | 150 – 400+ MB |
-| **UI 技术栈** | 原生 `AppKit` & `Win32`（零浏览器内核） | Chromium + Node.js |
+| **安装包 / 体积** | **1.45 MB**（macOS `.dmg`）· **1.63 MB**（Windows `.exe`） | 80 – 150+ MB |
+| **引擎 / CLI 启动** | **~8 ms**（`boltdl-cli` 与下载核心） | 1,000 – 3,000 ms |
+| **桌面窗口就绪** | **~0.5 s**（取决于 macOS 系统原生窗口加载） | 1.5 – 4+ s |
+| **空闲内存占用** | **~32 MB**（macOS Retina 窗口）· **< 15 MB**（Windows） | 150 – 400+ MB |
 
-> 每次启动的真实耗时都会实时显示在侧边栏标题下方（`v0.1 · XXms`）。
+> 说明：macOS 上 ~32 MB 内存与 ~0.5 s 开窗耗时主要来自苹果 AppKit 与 Retina 显存自身开销，BoltDL 的 Rust 核心引擎本身只占约 **2–3 MB**。
 
 ---
 
 ## 快速安装
 
-### 方式一：直接下载安装包（小白推荐）
+### 桌面版（小白推荐）
 
-前往 **[GitHub Releases 最新版本页面](https://github.com/huhichao/BoltDL/releases/latest)** 下载对应版本：
+前往 **[GitHub Releases 最新版本页](https://github.com/huhichao/BoltDL/releases/latest)** 直接下载：
 
-| 系统平台 | 下载文件 | 安装方法 |
+| 系统平台 | 下载文件 | 安装方式 |
 | :--- | :--- | :--- |
-| **macOS（Apple Silicon M1–M4）** | `BoltDL-macos-arm64.dmg` | 双击打开 `.dmg`，将 `BoltDL` 拖进 **Applications（应用程序）** |
+| **macOS（M1 / M2 / M3 / M4 芯片）** | `BoltDL-macos-arm64.dmg` | 双击打开 `.dmg`，将 `BoltDL` 拖进 **Applications（应用程序）** |
 | **macOS（Intel 芯片）** | `BoltDL-macos-x64.dmg` | 双击打开 `.dmg`，将 `BoltDL` 拖进 **Applications（应用程序）** |
-| **Windows 10 / 11（64 位）** | `BoltDL-windows-x64.exe` | 绿色单文件免安装，**双击直接运行** |
+| **Windows 10 / 11（64 位）** | `BoltDL-windows-x64.exe` | 绿色单文件免安装，**双击即可使用** |
 
-### 方式二：一行命令自动安装
+也支持**一行命令自动安装**：
 
-**macOS**（自动识别芯片架构、安装到「应用程序」并自动清除首次隔离提示）：
+**macOS**（自动识别芯片、装入「应用程序」并自动清除首次安全拦截）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/huhichao/BoltDL/main/scripts/install.sh | bash
@@ -65,83 +69,87 @@ curl -fsSL https://raw.githubusercontent.com/huhichao/BoltDL/main/scripts/instal
 irm https://raw.githubusercontent.com/huhichao/BoltDL/main/scripts/install.ps1 | iex
 ```
 
-> **首次打开系统安全提示说明**
->
-> 由于本项目为免费开源软件，暂未购买付费开发者签名证书：
-> - **macOS**：若通过 `.dmg` 手动拖入安装后首次打开提示「无法验证开发者」或「已损坏」，在终端运行 `xattr -cr /Applications/BoltDL.app` 即可正常打开（使用上方一键脚本安装会自动处理）。
-> - **Windows**：若 SmartScreen 弹出「Windows 已保护你的电脑」，点击 **「更多信息」→「仍要运行」** 即可。
+> **首次打开系统安全提示说明（免费开源未签名软件常见）**
+> - **macOS**：若通过 `.dmg` 手动拖入后首次打开提示「无法验证开发者」或「已损坏」，在终端运行一行 `xattr -cr /Applications/BoltDL.app` 即可（用上方一行命令安装已自动处理）。
+> - **Windows**：若 SmartScreen 弹出拦截提示，点击 **「更多信息」→「仍要运行」** 即可。
 
 ---
 
-## 核心特性
+### 命令行版（`boltdl-cli` · ~8 ms 瞬启）
 
-- **真正原生 & 极致轻量**
-  - **macOS**：基于 `objc2-app-kit` 直调原生 AppKit，支持毛玻璃侧边栏（`NSVisualEffectView`）、Retina 高清自绘分片进度条、顶部菜单栏实时网速显示（`NSStatusItem`）。
-  - **Windows**：基于 `windows-rs` 直调原生 Win32 + 双缓冲 ClearType 渲染 + DWM 深浅标题栏自适应 + 系统托盘常驻。
-  - **零 C 依赖**：状态文件采用原子写入持久化（不捆绑 SQLite），TLS 直接复用系统原生 `Security.framework` / `SChannel`。
-- **跑满宽带的高速多线程引擎（`boltdl-core`）**
-  - **IDM 式动态二分窃取调度**：空闲线程自动切分最慢活跃分片的剩余区间，彻底消除长尾拖尾，轻松跑满千兆宽带。
-  - **多连接 HTTP/1.1 并发 + HTTP/2 探测**：绕开单连接拥塞控制瓶颈；遇到小文件或不支持 `Range` 的服务端自动无缝回退单流。
-  - **预分配无锁定位写入（零合并卡顿）**：直接按字节偏移写入（`pwrite` / `seek_write`），完成瞬间原子 `rename`，告别 99% 合并卡顿。
-  - **日常实用细节**：断网/重启断点续传、**下载过程中随时点击「位置」直达文件或目录**、自动跟随系统代理与自定义 HTTP/SOCKS5 代理、RFC 5987 UTF-8 文件名解析、同名智能重命名、全局限速、SHA-256 校验。
-- **明暗主题切换 & 中英双语**
-  - 支持 **跟随系统 / 浅色 / 深色** 三种主题模式，点击侧边栏左下角按钮或按 `⌘T` / `Ctrl+T` 实时切换。
-  - 自动检测系统语言，可在设置弹窗自由切换简体中文 / English，或按 `⌘L` / `Ctrl+L` 快速切换。
+喜欢终端或脚本批量下载的用户，可以直接在 **[GitHub Releases](https://github.com/huhichao/BoltDL/releases/latest)** 下载独立的 `boltdl-cli`：
+
+| 系统平台 | 下载文件 |
+| :--- | :--- |
+| **macOS（Apple Silicon）** | `boltdl-cli-macos-arm64.tar.gz` |
+| **macOS（Intel）** | `boltdl-cli-macos-x64.tar.gz` |
+| **Windows（64 位）** | `boltdl-cli-windows-x64.exe`（也已包含在 `BoltDL-windows-x64.zip` 中） |
+
+```bash
+# 16 线程高速下载
+boltdl-cli https://example.com/large-file.zip -c 16
+
+# 指定保存目录
+boltdl-cli https://example.com/large-file.zip -d ~/Downloads
+```
 
 ---
 
-## 快捷键
+## 日常使用与快捷键
+
+- **明暗主题切换**：点左下角按钮（`☀ 自动 / 浅色 / ☾ 深色`）或按 `⌘T` / `Ctrl+T` 即时反转；也可在「⚙ 设置」里选择 **跟随系统 / 浅色 / 深色**。
+- **下载中随时打开位置**：任务卡片右下角的 **「位置」** 按钮在下载中、暂停、失败、完成后都可用，直接高亮定位 `.part` 或最终文件。
+- **剪贴板极速粘贴**：复制单个或多行链接后，在窗口内直接按 `⌘V` / `Ctrl+V` 即可批量创建下载。
 
 | 功能 | macOS | Windows |
 | :--- | :--- | :--- |
 | 新建下载 | `⌘N` | `Ctrl+N` |
-| 粘贴剪贴板链接并下载 | `⌘V` / `⇧⌘V` | `Ctrl+V` |
+| 粘贴剪贴板链接 | `⌘V` / `⇧⌘V` | `Ctrl+V` |
 | 切换明暗主题 | `⌘T` | `Ctrl+T` |
-| 切换中英双语 | `⌘L` | `Ctrl+L` |
+| 切换语言（中 / EN） | `⌘L` | `Ctrl+L` |
 | 偏好设置 | `⌘,` | 侧边栏 `⚙ 设置` |
-| 隐藏到菜单栏 / 托盘 | `⌘W` | 关闭窗口按钮 |
+| 隐藏到菜单栏 / 托盘 | `⌘W` | 关闭按钮 |
 
 ---
 
-## 从源码构建与命令行使用
+## 底层机制与技术架构（开发者向）
 
-需要安装 [Rust](https://rustup.rs/)（Edition 2024，建议使用最新 stable）：
+如果你关心 BoltDL 为什么能做到 ~2 MB 又跑满带宽：
+
+- **100% 纯 Rust 原生栈，零重型框架**
+  - **macOS**：基于 `objc2-app-kit` 直调原生 AppKit（`NSVisualEffectView` 毛玻璃、Retina 自绘分片进度条、`NSStatusItem` 菜单栏），无 Electron、无 WebView、无 Qt。
+  - **Windows**：基于 `windows-rs` 直调原生 Win32 + 双缓冲 ClearType 绘制 + DWM 原生深浅标题栏 + 系统托盘。
+  - **零 C 依赖**：状态持久化使用原子写入 JSON（不捆绑 SQLite C 库），TLS 直接复用系统原生 `Security.framework` / `SChannel`。
+- **IDM 式动态二分窃取调度（`boltdl-core`）**
+  - HTTP/2/1.1 探测元数据后开启多连接 HTTP/1.1 并发 Range 下载，绕开单连接 TCP 拥塞瓶颈。
+  - 空闲线程自动接管并二分切分最慢活跃分片的剩余区间，彻底消除末尾长尾拖尾。
+  - 对小文件或不支持 `Range` 的服务端自动无缝降级单流下载。
+- **预分配无锁定位写入（告别 99% 合并卡顿）**
+  - 预先创建 `.boltdl.part` 文件，多线程直接按偏移位置无锁落盘（macOS `pwrite` / Windows `seek_write`）。
+  - 下载完成瞬间原子 `rename` 成为最终文件，零合并等待。
+  - 支持 RFC 5987 UTF-8 文件名识别、同名智能重命名、令牌桶全局限速、系统与自定义 HTTP/SOCKS5 代理、SHA-256 校验。
+
+### 从源码构建
+
+需要安装 [Rust](https://rustup.rs/)（Edition 2024，最新 stable）：
 
 ```bash
 git clone https://github.com/huhichao/BoltDL.git
 cd BoltDL
 
-# 运行全部测试
-cargo test --workspace
-
-# macOS：一键编译并安装到 /Applications/BoltDL.app
-./scripts/install-macos-app.sh
-
-# 编译 Release 二进制
-cargo build --release
-./target/release/boltdl
-
-# 或使用极简命令行多线程下载器
-./target/release/boltdl-cli https://example.com/file.zip -c 16
+cargo test --workspace                 # 运行全部测试
+./scripts/install-macos-app.sh         # macOS：一键编译并安装到 /Applications/BoltDL.app
+cargo build --release                  # 编译桌面端与 CLI Release 版本
 ```
-
----
-
-## 项目结构
 
 ```text
 BoltDL/
 ├── crates/
-│   ├── core/       # boltdl-core: 纯 Rust 异步下载引擎（动态分片、定位写入、i18n、持久化）
-│   ├── cli/        # boltdl-cli:  极简命令行多线程下载器
+│   ├── core/       # boltdl-core: 纯 Rust 异步下载引擎、动态分片调度、定位写入、i18n
+│   ├── cli/        # boltdl-cli:  独立 ~8 ms 命令行下载器
 │   └── desktop/    # boltdl:      macOS (AppKit) & Windows (Win32) 原生桌面端
-├── scripts/
-│   ├── install.sh             # macOS 一键下载安装脚本
-│   ├── install.ps1            # Windows PowerShell 一键安装脚本
-│   ├── install-macos-app.sh   # 本地源码一键打包安装到 /Applications
-│   └── package-macos-dmg.sh   # macOS DMG 打包脚本
-├── assets/logo/               # 品牌 Logo SVG 与桌面端图标 (.icns / .ico)
-└── .github/workflows/         # CI 与多平台自动打包发布 (Release) 工作流
+├── scripts/        # 一键安装脚本与 macOS .app / .dmg 打包脚本
+└── .github/workflows/  # CI 与多平台自动打包发布工作流
 ```
 
 ---

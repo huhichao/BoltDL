@@ -28,9 +28,9 @@ jobs:
       - name: Run core tests (native arch)
         if: matrix.arch == 'arm64'
         run: cargo test --workspace
-      - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} -p boltdl-desktop
-      - name: Package macOS DMG
+      - name: Build release binaries
+        run: cargo build --release --target ${{ matrix.target }} -p boltdl-desktop -p boltdl-cli
+      - name: Package macOS DMG & CLI
         run: |
           chmod +x scripts/package-macos-dmg.sh
           VERSION="${GITHUB_REF_NAME#v}"
@@ -38,10 +38,13 @@ jobs:
             --bin "target/${{ matrix.target }}/release/boltdl" \
             --version "${VERSION:-0.1.0}" \
             --out "dist/BoltDL-macos-${{ matrix.arch }}.dmg"
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/boltdl-cli-macos-${{ matrix.arch }}.tar.gz" boltdl-cli
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
-          path: dist/BoltDL-macos-${{ matrix.arch }}.dmg
+          path: |
+            dist/BoltDL-macos-${{ matrix.arch }}.dmg
+            dist/boltdl-cli-macos-${{ matrix.arch }}.tar.gz
 
   build-windows:
     runs-on: windows-latest
@@ -59,6 +62,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist, staging | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/boltdl.exe dist/BoltDL-windows-x64.exe
+          Copy-Item target/x86_64-pc-windows-msvc/release/boltdl-cli.exe dist/boltdl-cli-windows-x64.exe
           Copy-Item target/x86_64-pc-windows-msvc/release/boltdl.exe staging/BoltDL.exe
           Copy-Item target/x86_64-pc-windows-msvc/release/boltdl-cli.exe staging/boltdl-cli.exe
           Compress-Archive -Path staging/* -DestinationPath dist/BoltDL-windows-x64.zip -Force
@@ -67,6 +71,7 @@ jobs:
           name: windows-x64
           path: |
             dist/BoltDL-windows-x64.exe
+            dist/boltdl-cli-windows-x64.exe
             dist/BoltDL-windows-x64.zip
 
   publish:

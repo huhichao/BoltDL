@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_D
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject,
-    InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    InvalidateRect, Polygon, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
     HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
@@ -321,6 +321,49 @@ unsafe fn create_ui_font(pt: i32, weight: i32, dpi: u32) -> HFONT {
     )
 }
 
+unsafe fn draw_velocity_bolt(hdc: HDC, ox: i32, oy: i32, size: i32) {
+    let s = size as f64 / 256.0;
+    let pt = |x: f64, y: f64| POINT {
+        x: ox + (x * s).round() as i32,
+        y: oy + (y * s).round() as i32,
+    };
+
+    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+
+    // Upper 60° Mach Cyan impulse streak (#22C7FF)
+    let cyan_brush = CreateSolidBrush(rgb(34, 199, 255));
+    let old_brush = SelectObject(hdc, HGDIOBJ(cyan_brush.0));
+    let top_pts = [
+        pt(143.4, 20.0),
+        pt(195.4, 20.0),
+        pt(172.3, 60.0),
+        pt(120.3, 60.0),
+    ];
+    let _ = Polygon(hdc, &top_pts);
+    SelectObject(hdc, old_brush);
+    let _ = DeleteObject(HGDIOBJ(cyan_brush.0));
+
+    // Lower Electric Blue kinetic bolt-arrow (#0F6FFF)
+    let blue_brush = CreateSolidBrush(rgb(15, 111, 255));
+    let old_brush2 = SelectObject(hdc, HGDIOBJ(blue_brush.0));
+    let body_pts = [
+        pt(109.9, 78.0),
+        pt(161.9, 78.0),
+        pt(138.8, 118.0),
+        pt(197.0, 118.0),
+        pt(127.0, 239.2),
+        pt(59.0, 171.2),
+        pt(105.0, 171.2),
+        pt(123.5, 139.2),
+        pt(74.5, 139.2),
+    ];
+    let _ = Polygon(hdc, &body_pts);
+    SelectObject(hdc, old_brush2);
+    let _ = DeleteObject(HGDIOBJ(blue_brush.0));
+
+    SelectObject(hdc, old_pen);
+}
+
 unsafe fn draw_round_box(
     hdc: HDC,
     r: RECT,
@@ -474,12 +517,13 @@ unsafe fn paint_main_window(hwnd: HWND) {
         );
         let _ = DeleteObject(HGDIOBJ(div_brush.0));
 
-        // Brand title
+        // Brand title with official Velocity Bolt vector mark
+        draw_velocity_bolt(mem_dc, scale(16, dpi), scale(20, dpi), scale(22, dpi));
         draw_text_rect(
             mem_dc,
-            "⚡ BoltDL",
+            "BoltDL",
             RECT {
-                left: scale(18, dpi),
+                left: scale(44, dpi),
                 top: scale(18, dpi),
                 right: sw - scale(14, dpi),
                 bottom: scale(46, dpi),

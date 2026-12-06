@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">BoltDL App Icon</title>
+  <!-- Deep obsidian tile (22% macOS/Win11 rounded square) with crisp two-tone Velocity Bolt -->
+  <rect x="0" y="0" width="256" height="256" rx="56" fill="#0F131B"/>
+  <g id="symbol" transform="translate(36, 34) scale(0.72)">
+    <path fill="#38D4FF" d="M 143.4 20 H 195.4 L 172.3 60 H 120.3 Z"/>
+    <path fill="#1E7CFF" d="M 109.9 78 H 161.9 L 138.8 118 H 197 L 127 239.2 L 59 171.2 H 105 L 123.5 139.2 H 74.5 Z"/>
+  </g>
+</svg>

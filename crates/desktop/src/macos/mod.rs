@@ -169,7 +169,50 @@ fn point_in_rect(p: CGPoint, r: CGRect) -> bool {
 }
 
 fn accent_blue() -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.48, 0.98, 1.0)
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.059, 0.435, 1.0, 1.0) // #0F6FFF
+}
+
+fn mach_cyan() -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(0.133, 0.780, 1.0, 1.0) // #22C7FF
+}
+
+/// Draws the official BoltDL Velocity Bolt geometric mark directly via CoreGraphics/AppKit paths.
+fn draw_velocity_bolt(origin: CGPoint, size: CGFloat, mono_color: Option<&NSColor>) {
+    let s = size / 256.0;
+    let pt = |x: CGFloat, y: CGFloat| CGPoint::new(origin.x + x * s, origin.y + y * s);
+
+    // Upper 60° Mach Cyan impulse streak
+    let top = NSBezierPath::bezierPath();
+    top.moveToPoint(pt(143.4, 20.0));
+    top.lineToPoint(pt(195.4, 20.0));
+    top.lineToPoint(pt(172.3, 60.0));
+    top.lineToPoint(pt(120.3, 60.0));
+    top.closePath();
+    if let Some(c) = mono_color {
+        c.setFill();
+    } else {
+        mach_cyan().setFill();
+    }
+    top.fill();
+
+    // Lower Electric Blue kinetic bolt-arrow
+    let body = NSBezierPath::bezierPath();
+    body.moveToPoint(pt(109.9, 78.0));
+    body.lineToPoint(pt(161.9, 78.0));
+    body.lineToPoint(pt(138.8, 118.0));
+    body.lineToPoint(pt(197.0, 118.0));
+    body.lineToPoint(pt(127.0, 239.2));
+    body.lineToPoint(pt(59.0, 171.2));
+    body.lineToPoint(pt(105.0, 171.2));
+    body.lineToPoint(pt(123.5, 139.2));
+    body.lineToPoint(pt(74.5, 139.2));
+    body.closePath();
+    if let Some(c) = mono_color {
+        c.setFill();
+    } else {
+        accent_blue().setFill();
+    }
+    body.fill();
 }
 
 fn apply_app_theme(mtm: MainThreadMarker, theme: ThemeMode) {
@@ -263,9 +306,10 @@ define_class!(
             let bounds = self.bounds();
             let mut hits = Vec::new();
 
-            // Brand header (below macOS traffic lights)
+            // Brand header (below macOS traffic lights) with official Velocity Bolt vector mark
+            draw_velocity_bolt(CGPoint::new(16.0, 41.0), 22.0, None);
             let brand_font = NSFont::systemFontOfSize_weight(17.0, unsafe { NSFontWeightSemibold });
-            draw_text("⚡ BoltDL", CGPoint::new(18.0, 42.0), &brand_font, &NSColor::labelColor());
+            draw_text("BoltDL", CGPoint::new(43.0, 42.0), &brand_font, &NSColor::labelColor());
 
             let ver_font = NSFont::monospacedDigitSystemFontOfSize_weight(10.5, unsafe { NSFontWeightRegular });
             let ver_text = format!("v0.1 · {:.0}ms", shared.startup_ms.get());
@@ -653,17 +697,14 @@ define_class!(
             let mut hits = Vec::new();
 
             if tasks.is_empty() {
-                let icon_font = NSFont::systemFontOfSize_weight(34.0, unsafe { NSFontWeightRegular });
                 let title_font = NSFont::systemFontOfSize_weight(15.0, unsafe { NSFontWeightSemibold });
                 let sub_font = NSFont::systemFontOfSize_weight(12.5, unsafe { NSFontWeightRegular });
 
                 let cy = (bounds.size.height * 0.38).max(110.0);
-                let icon_sz = measure_text("⚡", &icon_font);
-                draw_text(
-                    "⚡",
-                    CGPoint::new((bounds.size.width - icon_sz.width) / 2.0, cy - 42.0),
-                    &icon_font,
-                    &NSColor::tertiaryLabelColor(),
+                draw_velocity_bolt(
+                    CGPoint::new((bounds.size.width - 44.0) / 2.0, cy - 48.0),
+                    44.0,
+                    None,
                 );
                 let tsz = measure_text(s.empty_title, &title_font);
                 draw_text(

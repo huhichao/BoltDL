@@ -1,4 +1,10 @@
-# ⚡ BoltDL
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/boltdl-horizontal-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo/boltdl-horizontal-color.svg">
+    <img alt="BoltDL" src="assets/logo/boltdl-horizontal-color.svg" height="64">
+  </picture>
+</p>
 
 极速、极简、零重型框架的纯 Rust 跨平台原生下载器（macOS & Windows），内置中英双语切换。
 

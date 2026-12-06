@@ -1,0 +1,8 @@
+<svg fill="#000000" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">BoltDL Logo — Small-Size Optical Cut (16–24px)</title>
+  <!-- Wider air gap (24u) and exact 60°/45° angles for razor legibility at 16px menu bar / tray / favicon -->
+  <g id="symbol">
+    <path fill="#000000" d="M 145.1 18 H 201.1 L 176.9 60 H 120.9 Z"/>
+    <path fill="#000000" d="M 107 84 H 163 L 142.2 120 H 197.3 L 128 240 L 57 169 H 104 L 120.7 140 H 74.7 Z"/>
+  </g>
+</svg>

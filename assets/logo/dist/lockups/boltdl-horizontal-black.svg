@@ -1,0 +1,15 @@
+<svg fill="#000000" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 256" width="800" height="256" role="img" aria-labelledby="title"><title>BoltDL Logo</title>
+  <title id="title">BoltDL Horizontal Logo</title>
+  <g id="symbol" transform="translate(30, 28) scale(0.78)">
+    <path fill="#000000" d="M 143.4 20 H 195.4 L 172.3 60 H 120.3 Z"/>
+    <path fill="#000000" d="M 109.9 78 H 161.9 L 138.8 118 H 197 L 127 239.2 L 59 171.2 H 105 L 123.5 139.2 H 74.5 Z"/>
+  </g>
+  <g id="wordmark" fill="#000000">
+    <path fill-rule="evenodd" d="M 256 76 H 306 A 27 27 0 0 1 333 103 A 25 25 0 0 1 317 126 A 28 28 0 0 1 338 152 A 28 28 0 0 1 310 180 H 256 Z M 276 94 V 119 H 302 A 12.5 12.5 0 0 0 314.5 106.5 A 12.5 12.5 0 0 0 302 94 Z M 276 136 V 162 H 307 A 13 13 0 0 0 320 149 A 13 13 0 0 0 307 136 Z"/>
+    <path fill-rule="evenodd" d="M 392 106 A 38 38 0 1 1 391.9 106 Z M 392 124 A 20 20 0 1 0 392.1 124 Z"/>
+    <path d="M 448 76 H 468 V 180 H 448 Z"/>
+    <path d="M 486 108 H 500 V 84 H 520 V 108 H 542 V 126 H 520 V 156 A 8 8 0 0 0 528 164 H 542 V 180 H 524 A 24 24 0 0 1 500 156 V 126 H 486 Z"/>
+    <path fill-rule="evenodd" d="M 564 76 H 598 A 52 52 0 0 1 650 128 A 52 52 0 0 1 598 180 H 564 Z M 584 94 V 162 H 598 A 34 34 0 0 0 632 128 A 34 34 0 0 0 598 94 Z"/>
+    <path d="M 670 76 H 690 V 162 H 742 V 180 H 670 Z"/>
+  </g>
+</svg>

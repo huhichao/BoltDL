@@ -1,0 +1,45 @@
+{
+  "brand": "BoltDL",
+  "tagline": "Millisecond startup. Full-bandwidth native downloads.",
+  "brief": "A 2MB pure-Rust native download manager for macOS and Windows with zero WebView bloat, dynamic multi-segment work-stealing, and instant bilingual (zh/en) UX.",
+  "adjectives": [
+    "instant",
+    "featherlight",
+    "minimalist",
+    "fast",
+    "native"
+  ],
+  "criteria": "Must read unmistakably as speed + download at 16 px in macOS Menu Bar & Windows Tray, stay razor-clean in one colour, and look native alongside macOS & Windows apps.",
+  "industry": "software",
+  "nav": [
+    "Features",
+    "Benchmarks",
+    "Download"
+  ],
+  "brand_color": "#0F6FFF",
+  "tile_color": "#0F131B",
+  "greyscale": false,
+  "designer": "BoltDL Identity",
+  "round": 2,
+  "concepts": [
+    {
+      "name": "Velocity Bolt",
+      "symbol": "boltdl-symbol-color.svg",
+      "symbol_on_tile": "boltdl-symbol-color.svg",
+      "lockup": "boltdl-horizontal-color.svg",
+      "lockup_on_dark": "boltdl-horizontal-dark.svg",
+      "idea": "An open lightning-download arrow ignited by a floating 60° impulse streak.",
+      "rationale": [
+        "Fuses lightning (Bolt) and downward arrow (DL) with zero heavy box bloat",
+        "Two-tone Mach Cyan + Electric Blue encodes instant ignition while flattening cleanly to 1-colour monochrome",
+        "Exact 60°/45° geometry (15 anchors, 536 bytes) stays razor-sharp down to 16 px menu bar icons"
+      ]
+    }
+  ],
+  "recommendation": "Velocity Bolt — approved final direction. Clean, instant, zero bloat, and purpose-built for macOS Dock, Windows Taskbar, 16 px tray icons, and developer documentation.",
+  "next_steps": [
+    "Integrated directly into macOS AppKit & Windows Win32 native UIs",
+    "Bundled as BoltDL.icns (macOS), boltdl.ico (Windows) and web/PWA icon set",
+    "Ready for GitHub Release and Homebrew / Winget distribution"
+  ]
+}

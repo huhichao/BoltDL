@@ -1,0 +1,9 @@
+<svg fill="#0f6fff" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title"><title>BoltDL Logo</title>
+  <title id="title">BoltDL Logo — Velocity Bolt</title>
+  <g id="symbol">
+    <!-- Upper 60° impulse streak (Mach Cyan) -->
+    <path fill="#0f6fff" d="M 143.4 20 H 195.4 L 172.3 60 H 120.3 Z"/>
+    <!-- Main kinetic bolt-arrow plunging straight down (Bolt Electric Blue) -->
+    <path fill="#0f6fff" d="M 109.9 78 H 161.9 L 138.8 118 H 197 L 127 239.2 L 59 171.2 H 105 L 123.5 139.2 H 74.5 Z"/>
+  </g>
+</svg>

@@ -19,27 +19,43 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043.svg" alt="MIT License"></a>
 </p>
 
-**BoltDL** 是一款极速、超轻量的 **macOS & Windows 原生下载器与命令行工具**。
+**BoltDL** is a fast, ultra-lightweight, **100% pure-Rust native download manager & CLI** for **macOS and Windows** (~1.5 MB installer, ~8 ms CLI/engine startup, native AppKit & Win32 UI).
 
-不到 **2 MB** 安装包、**~8 ms** 引擎与 CLI 毫秒级启动、纯正系统原生质感——免费开源、无广告、无 Electron 臃肿内核的 **IDM / Motrix / FDM** 轻量替代方案。
+**BoltDL** 是一款**纯 Rust 原生实现**的极速超轻量跨平台下载器与命令行工具（支持 **macOS & Windows**，不到 **2 MB** 安装包、**~8 ms** 引擎与 CLI 启动、纯正原生系统质感，免费开源）。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/macos-dark-zh.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/macos-light-zh.png">
+    <img alt="BoltDL 桌面端截图" src="assets/screenshots/macos-dark-zh.png" width="840">
+  </picture>
+</p>
 
 ---
 
 ## 为什么选 BoltDL？
 
-- **不到 2 MB 的超小体积**：macOS 安装包仅 **1.45 MB**（`.dmg`），Windows 单文件仅 **1.63 MB**（`.exe`），比常见套壳下载器小 50 倍以上。
-- **毫秒级引擎 & CLI（`~8 ms`）**：核心下载引擎初始化仅 **~5–13 ms**，命令行版 `boltdl-cli` 冷启动仅 **~8 ms**；桌面版直调系统原生窗口，不内嵌浏览器内核。
+- **不到 2 MB 的超小体积**：macOS 安装包仅 **1.45 MB**（`.dmg`），Windows 单文件仅 **1.63 MB**（`.exe`），轻巧干净、随下随用。
+- **毫秒级引擎 & CLI（`~8 ms`）**：核心下载引擎初始化仅 **~5–13 ms**，命令行版 `boltdl-cli` 冷启动仅 **~8 ms**；桌面版基于纯 Rust 直调系统原生 AppKit 与 Win32。
 - **纯正原生质感**：macOS 配备原生毛玻璃侧边栏、顶部菜单栏实时网速和明暗主题；Windows 原生深浅标题栏、清晰字体与系统托盘常驻。
 - **日常下载超顺手**：多线程跑满宽带、随时暂停与断点续传、**下载过程中就能点「位置」打开文件所在目录**、自动跟随系统代理、全局限速、内置 **简体中文 / English** 双语。
 
-| 实测指标 | **BoltDL（纯原生）** | 常见 Electron / WebView 下载器 |
+| 实测指标 | **BoltDL（纯 Rust 原生）** | 常见套壳下载器 |
 | :--- | :--- | :--- |
 | **安装包 / 体积** | **1.45 MB**（macOS `.dmg`）· **1.63 MB**（Windows `.exe`） | 80 – 150+ MB |
 | **引擎 / CLI 启动** | **~8 ms**（`boltdl-cli` 与下载核心） | 1,000 – 3,000 ms |
-| **桌面窗口就绪** | **~0.5 s**（取决于 macOS 系统原生窗口加载） | 1.5 – 4+ s |
+| **桌面窗口就绪** | **~0.3 – 0.6 s**（macOS `.app` 原生窗口加载） | 1.5 – 4+ s |
 | **空闲内存占用** | **~32 MB**（macOS Retina 窗口）· **< 15 MB**（Windows） | 150 – 400+ MB |
 
-> 说明：macOS 上 ~32 MB 内存与 ~0.5 s 开窗耗时主要来自苹果 AppKit 与 Retina 显存自身开销，BoltDL 的 Rust 核心引擎本身只占约 **2–3 MB**。
+> 说明：macOS 上 ~32 MB 内存与 ~0.3–0.6 s 开窗耗时主要来自苹果 AppKit 与 Retina 显存自身开销，BoltDL 的 Rust 核心引擎本身只占约 **2–3 MB**。
+
+---
+
+## 界面预览（深色 / 浅色原生主题）
+
+| 深色模式 | 浅色模式 |
+| :---: | :---: |
+| <img src="assets/screenshots/macos-dark-zh.png" alt="BoltDL 深色模式" width="440"> | <img src="assets/screenshots/macos-light-zh.png" alt="BoltDL 浅色模式" width="440"> |
 
 ---
 

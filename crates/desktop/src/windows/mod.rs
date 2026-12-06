@@ -39,31 +39,22 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, VK_CONTROL};
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, Shell_NotifyIconW, FOS_PICKFOLDERS, NIF_ICON, NIF_MESSAGE,
-    NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowTextLengthW,
-    GetWindowTextW, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu,
-    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetMessageW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowTextW,
+    ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
     BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_MULTILINE,
-    ES_WANTRETURN, HMENU, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
-    SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    ES_WANTRETURN, HMENU, IDC_ARROW, IDI_APPLICATION, MSG, SW_MINIMIZE, SW_SHOW, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
-const WM_APP_TRAY: u32 = WM_APP + 2;
-
-const TRAY_CMD_SHOW: usize = 4001;
-const TRAY_CMD_NEW: usize = 4002;
-const TRAY_CMD_PAUSE_ALL: usize = 4003;
-const TRAY_CMD_QUIT: usize = 4004;
 
 const ID_ADD_URL: usize = 1001;
 const ID_ADD_DIR: usize = 1002;
@@ -86,6 +77,8 @@ const ID_SET_CANCEL: usize = 2010;
 const ID_SET_THEME_SYSTEM: usize = 2011;
 const ID_SET_THEME_LIGHT: usize = 2012;
 const ID_SET_THEME_DARK: usize = 2013;
+const ID_SET_CLOSE_MIN: usize = 2014;
+const ID_SET_CLOSE_QUIT: usize = 2015;
 
 const SIDEBAR_W: i32 = 204;
 const TOOLBAR_H: i32 = 56;
@@ -406,41 +399,6 @@ unsafe fn draw_text_rect(
 
 fn pt_in_rect(x: i32, y: i32, r: RECT) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
-}
-
-fn add_or_update_tray(hwnd: HWND, speed_bps: u64, add: bool) {
-    unsafe {
-        let mut nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: WM_APP_TRAY,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
-            ..Default::default()
-        };
-        let tip = if speed_bps > 0 {
-            format!("BoltDL - {}", format_speed(speed_bps))
-        } else {
-            "BoltDL".to_string()
-        };
-        let tip_w = to_wide(&tip);
-        let n = tip_w.len().min(nid.szTip.len());
-        nid.szTip[..n].copy_from_slice(&tip_w[..n]);
-        let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid);
-    }
-}
-
-fn remove_tray(hwnd: HWND) {
-    unsafe {
-        let nid = NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: 1,
-            ..Default::default()
-        };
-        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-    }
 }
 
 unsafe fn paint_main_window(hwnd: HWND) {
@@ -1196,7 +1154,7 @@ unsafe fn open_settings_modal(parent: HWND) {
     let hinst = GetModuleHandleW(None).unwrap_or_default();
     let dpi = GetDpiForWindow(parent).max(96);
     let w_px = scale(480, dpi);
-    let h_px = scale(430, dpi);
+    let h_px = scale(490, dpi);
     let title_w = to_wide(s.modal_settings_title);
 
     let Ok(hwnd) = CreateWindowExW(
@@ -1353,13 +1311,43 @@ unsafe fn open_settings_modal(parent: HWND) {
         }
     }
 
-    mk(w!("STATIC"), s.label_language, Default::default(), 18, 314, 120, 18, 0);
+    mk(w!("STATIC"), s.label_close_action, Default::default(), 18, 314, 430, 18, 0);
+    if let Some(c_min) = mk(
+        w!("BUTTON"),
+        s.close_minimize,
+        WS_GROUP | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+        18,
+        338,
+        230,
+        22,
+        ID_SET_CLOSE_MIN,
+    ) {
+        if cfg.minimize_to_tray {
+            SendMessageW(c_min, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
+        }
+    }
+    if let Some(c_quit) = mk(
+        w!("BUTTON"),
+        s.close_quit,
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+        254,
+        338,
+        150,
+        22,
+        ID_SET_CLOSE_QUIT,
+    ) {
+        if !cfg.minimize_to_tray {
+            SendMessageW(c_quit, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
+        }
+    }
+
+    mk(w!("STATIC"), s.label_language, Default::default(), 18, 372, 120, 18, 0);
     if let Some(zh) = mk(
         w!("BUTTON"),
         "简体中文",
         WS_GROUP | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
         18,
-        338,
+        396,
         100,
         22,
         ID_SET_ZH,
@@ -1373,7 +1361,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         "English",
         WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
         126,
-        338,
+        396,
         90,
         22,
         ID_SET_EN,
@@ -1388,7 +1376,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         s.btn_close,
         WS_GROUP | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
         270,
-        342,
+        400,
         84,
         30,
         ID_SET_CANCEL,
@@ -1398,7 +1386,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         s.btn_save,
         WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
         362,
-        342,
+        400,
         86,
         30,
         ID_SET_OK,
@@ -1448,17 +1436,11 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_APP_REFRESH => {
-            let speed = APP_STATE.with(|c| {
+            APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     st.snapshot = st.manager.snapshot();
-                    Some(st.snapshot.total_speed_bps)
-                } else {
-                    None
                 }
             });
-            if let Some(bps) = speed {
-                add_or_update_tray(hwnd, bps, false);
-            }
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
@@ -1567,73 +1549,20 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_APP_TRAY => {
-            let ev = (lparam.0 & 0xFFFF) as u32;
-            if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
-            } else if ev == WM_RBUTTONUP {
-                let lang = APP_STATE.with(|c| {
-                    c.borrow()
-                        .as_ref()
-                        .map(|s| s.snapshot.config.language)
-                        .unwrap_or(Language::ZhCn)
-                });
-                let s = tr(lang);
-                if let Ok(menu) = CreatePopupMenu() {
-                    let w_show = to_wide(s.tray_show);
-                    let w_new = to_wide(s.btn_new_download);
-                    let w_pause = to_wide(s.btn_pause_all);
-                    let w_quit = to_wide(s.tray_quit);
-                    let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_SHOW, PCWSTR(w_show.as_ptr()));
-                    let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_NEW, PCWSTR(w_new.as_ptr()));
-                    let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_PAUSE_ALL, PCWSTR(w_pause.as_ptr()));
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-                    let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUIT, PCWSTR(w_quit.as_ptr()));
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, Some(0), hwnd, None);
-                    let _ = DestroyMenu(menu);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_COMMAND => {
-            match wparam.0 & 0xFFFF {
-                TRAY_CMD_SHOW => {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                }
-                TRAY_CMD_NEW => {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                    open_add_modal(hwnd, None);
-                }
-                TRAY_CMD_PAUSE_ALL => {
-                    APP_STATE.with(|c| {
-                        if let Some(st) = c.borrow_mut().as_mut() {
-                            st.manager.pause_all();
-                            st.snapshot = st.manager.snapshot();
-                        }
-                    });
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-                TRAY_CMD_QUIT => {
-                    remove_tray(hwnd);
-                    let _ = DestroyWindow(hwnd);
-                }
-                _ => {}
-            }
-            LRESULT(0)
-        }
         WM_CLOSE => {
-            // Hide to system tray to keep RAM ~2MB while downloads continue!
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            let should_minimize = APP_STATE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .is_some_and(|st| st.manager.should_minimize_on_close())
+            });
+            if should_minimize {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            } else {
+                let _ = DestroyWindow(hwnd);
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
-            remove_tray(hwnd);
             APP_STATE.with(|c| {
                 if let Some(st) = c.borrow().as_ref() {
                     st.manager.shutdown();
@@ -1764,6 +1693,12 @@ unsafe extern "system" fn settings_modal_proc(
                     )
                     .map(|ch| SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1)
                     .unwrap_or(false);
+                    let is_close_min = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
+                        Some(hwnd),
+                        ID_SET_CLOSE_MIN as i32,
+                    )
+                    .map(|ch| SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1)
+                    .unwrap_or(true);
                     let is_en = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
                         Some(hwnd),
                         ID_SET_EN as i32,
@@ -1798,6 +1733,7 @@ unsafe extern "system" fn settings_modal_proc(
                             } else {
                                 ThemeMode::System
                             };
+                            cfg.minimize_to_tray = is_close_min;
                             cfg.language = if is_en { Language::EnUs } else { Language::ZhCn };
                             st.dark_mode = resolve_dark_mode(cfg.theme);
                             apply_window_theme(st.hwnd, st.dark_mode);
@@ -1912,7 +1848,6 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
             });
         });
 
-        add_or_update_tray(hwnd, 0, true);
         let _ = ShowWindow(hwnd, SW_SHOW);
 
         // Zero-polling push updates: post WM_APP_REFRESH straight to HWND when engine emits events.

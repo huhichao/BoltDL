@@ -272,6 +272,23 @@ impl DownloadManager {
         self.set_theme(ThemeMode::toggle_from_effective_dark(is_effective_dark))
     }
 
+    pub fn has_active_tasks(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .tasks
+            .iter()
+            .any(|t| t.status.is_active())
+    }
+
+    /// Returns `true` when closing the main window should minimize instead of quitting
+    /// (only when `minimize_to_tray` is enabled AND at least one download task is active).
+    pub fn should_minimize_on_close(&self) -> bool {
+        let st = self.inner.state.lock().unwrap();
+        st.config.minimize_to_tray && st.tasks.iter().any(|t| t.status.is_active())
+    }
+
     pub fn snapshot(&self) -> EngineSnapshot {
         let st = self.inner.state.lock().unwrap();
         let mut total_speed_bps = 0u64;
@@ -1508,6 +1525,48 @@ mod tests {
         let task = mgr.get_task(id).unwrap();
         assert_eq!(task.filename, "resumable.bin");
         assert_eq!(mgr.verify_sha256(id).unwrap(), expected_hash);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_should_minimize_on_close_requires_setting_and_active_task() {
+        let uniq = now_unix_secs();
+        let tmp_dir = std::env::temp_dir().join(format!("boltdl_test_close_policy_{uniq}"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mgr = DownloadManager::with_runtime(tmp_dir.clone(), tokio::runtime::Handle::current())
+            .unwrap();
+
+        // Default config has minimize_to_tray = true, but no tasks -> quit directly.
+        assert!(!mgr.has_active_tasks());
+        assert!(!mgr.should_minimize_on_close());
+
+        // Add a task that stays active, then pause it.
+        let id = mgr
+            .add_download(DownloadRequest {
+                url: "http://127.0.0.1:9/unreachable.bin".to_string(),
+                save_dir: Some(tmp_dir.clone()),
+                filename: Some("pending.bin".into()),
+                connections: Some(1),
+            })
+            .unwrap();
+        assert!(mgr.has_active_tasks());
+        assert!(mgr.should_minimize_on_close());
+
+        // Switching minimize_to_tray off forces direct quit even with active tasks.
+        let mut cfg = mgr.config();
+        cfg.minimize_to_tray = false;
+        mgr.update_config(cfg.clone()).unwrap();
+        assert!(!mgr.should_minimize_on_close());
+
+        // Re-enable setting, then pause task -> no active tasks -> quit directly.
+        cfg.minimize_to_tray = true;
+        mgr.update_config(cfg).unwrap();
+        mgr.pause(id).unwrap();
+        assert!(!mgr.has_active_tasks());
+        assert!(!mgr.should_minimize_on_close());
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

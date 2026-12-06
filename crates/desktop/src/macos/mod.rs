@@ -15,10 +15,9 @@ use objc2_app_kit::{
     NSBezierPath, NSBezelStyle, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn,
     NSEvent, NSEventModifierFlags, NSFont, NSFontWeightMedium, NSFontWeightRegular,
     NSFontWeightSemibold, NSForegroundColorAttributeName, NSFontAttributeName, NSMenu, NSMenuItem,
-    NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeString, NSScrollView, NSStatusBar,
-    NSStatusItem, NSStringDrawing, NSTextField, NSVariableStatusItemLength, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeString, NSScrollView, NSStringDrawing,
+    NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -1026,7 +1025,6 @@ struct AppDelegateIvars {
     toolbar: OnceCell<Retained<ToolbarView>>,
     scroll: OnceCell<Retained<NSScrollView>>,
     task_list: OnceCell<Retained<TaskListView>>,
-    status_item: OnceCell<Retained<NSStatusItem>>,
     timer: OnceCell<Retained<NSTimer>>,
     // Active modal panels & fields
     add_panel: RefCell<Option<AddModalHandles>>,
@@ -1051,6 +1049,8 @@ struct SettingsModalHandles {
     theme_system_btn: Retained<NSButton>,
     theme_light_btn: Retained<NSButton>,
     theme_dark_btn: Retained<NSButton>,
+    close_min_btn: Retained<NSButton>,
+    close_quit_btn: Retained<NSButton>,
     lang_zh_btn: Retained<NSButton>,
     lang_en_btn: Retained<NSButton>,
 }
@@ -1067,7 +1067,6 @@ impl Default for AppDelegateIvars {
             toolbar: OnceCell::new(),
             scroll: OnceCell::new(),
             task_list: OnceCell::new(),
-            status_item: OnceCell::new(),
             timer: OnceCell::new(),
             add_panel: RefCell::new(None),
             settings_panel: RefCell::new(None),
@@ -1093,7 +1092,6 @@ define_class!(
             }
             self.setup_menus(mtm);
             self.setup_main_window(mtm);
-            self.setup_status_item(mtm);
             self.setup_timer(mtm);
 
             if let (Some(t0), Some(shared)) = (self.ivars().start_instant.get(), self.ivars().shared.get()) {
@@ -1107,9 +1105,17 @@ define_class!(
         fn should_handle_reopen(&self, _sender: &NSApplication, has_visible: bool) -> bool {
             if !has_visible {
                 if let Some(win) = self.ivars().window.get() {
+                    if win.isMiniaturized() {
+                        win.deminiaturize(None);
+                    }
                     win.makeKeyAndOrderFront(None);
                 }
             }
+            true
+        }
+
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
             true
         }
 
@@ -1128,12 +1134,24 @@ define_class!(
         }
 
         #[unsafe(method(windowShouldClose:))]
-        fn window_should_close(&self, _sender: &NSWindow) -> bool {
-            // Hide to macOS menu bar for instant reopen & minimal idle footprint.
-            if let Some(win) = self.ivars().window.get() {
-                win.orderOut(None);
+        fn window_should_close(&self, sender: &NSWindow) -> bool {
+            let should_minimize = self
+                .ivars()
+                .shared
+                .get()
+                .is_some_and(|s| s.manager.should_minimize_on_close());
+            if should_minimize {
+                sender.miniaturize(None);
+                false
+            } else {
+                if let Some(h) = self.ivars().add_panel.borrow_mut().take() {
+                    h.panel.close();
+                }
+                if let Some(h) = self.ivars().settings_panel.borrow_mut().take() {
+                    h.panel.close();
+                }
+                true
             }
-            false
         }
     }
 
@@ -1306,6 +1324,22 @@ define_class!(
             }
         }
 
+        #[unsafe(method(onSettingsCloseMin:))]
+        fn on_settings_close_min(&self, _sender: Option<&AnyObject>) {
+            if let Some(h) = self.ivars().settings_panel.borrow().as_ref() {
+                h.close_min_btn.setState(NSControlStateValueOn);
+                h.close_quit_btn.setState(NSControlStateValueOff);
+            }
+        }
+
+        #[unsafe(method(onSettingsCloseQuit:))]
+        fn on_settings_close_quit(&self, _sender: Option<&AnyObject>) {
+            if let Some(h) = self.ivars().settings_panel.borrow().as_ref() {
+                h.close_min_btn.setState(NSControlStateValueOff);
+                h.close_quit_btn.setState(NSControlStateValueOn);
+            }
+        }
+
         #[unsafe(method(onSettingsSave:))]
         fn on_settings_save(&self, _sender: Option<&AnyObject>) {
             if let (Some(h), Some(shared)) =
@@ -1338,6 +1372,7 @@ define_class!(
                 } else {
                     ThemeMode::System
                 };
+                cfg.minimize_to_tray = h.close_min_btn.state() == NSControlStateValueOn;
                 cfg.language = if h.lang_en_btn.state() == NSControlStateValueOn {
                     Language::EnUs
                 } else {
@@ -1447,7 +1482,7 @@ impl AppDelegate {
 
             let close_item = NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
-                &ns_str("Hide Window / 隐藏到菜单栏"),
+                &ns_str("Close Window / 关闭窗口"),
                 Some(sel!(performClose:)),
                 &ns_str("w"),
             );
@@ -1595,56 +1630,6 @@ impl AppDelegate {
         }
     }
 
-    fn setup_status_item(&self, mtm: MainThreadMarker) {
-        let bar = NSStatusBar::systemStatusBar();
-        let item = bar.statusItemWithLength(NSVariableStatusItemLength);
-        if let Some(btn) = item.button(mtm) {
-            btn.setTitle(&ns_str("⚡"));
-        }
-
-        let menu = NSMenu::new(mtm);
-        unsafe {
-            let show_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                mtm.alloc(),
-                &ns_str("Show BoltDL / 显示主窗口"),
-                Some(sel!(onShowWindow:)),
-                &ns_str(""),
-            );
-            show_item.setTarget(Some(self));
-            menu.addItem(&show_item);
-
-            let new_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                mtm.alloc(),
-                &ns_str("New Download / 新建下载"),
-                Some(sel!(onNewDownload:)),
-                &ns_str(""),
-            );
-            new_item.setTarget(Some(self));
-            menu.addItem(&new_item);
-
-            let pause_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                mtm.alloc(),
-                &ns_str("Pause All / 全部暂停"),
-                Some(sel!(onPauseAll:)),
-                &ns_str(""),
-            );
-            pause_item.setTarget(Some(self));
-            menu.addItem(&pause_item);
-
-            menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-            let quit_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-                mtm.alloc(),
-                &ns_str("Quit BoltDL / 退出"),
-                Some(sel!(terminate:)),
-                &ns_str(""),
-            );
-            menu.addItem(&quit_item);
-        }
-        item.setMenu(Some(&menu));
-        let _ = self.ivars().status_item.set(item);
-    }
-
     fn setup_timer(&self, _mtm: MainThreadMarker) {
         let self_ptr = self as *const Self as usize;
         let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| unsafe {
@@ -1708,19 +1693,6 @@ impl AppDelegate {
         }
         if let Some(tl) = self.ivars().task_list.get() {
             tl.setNeedsDisplay(true);
-        }
-
-        // Update menu bar status speed badge
-        let mtm = MainThreadMarker::from(self);
-        if let (Some(item), Some(shared)) = (self.ivars().status_item.get(), self.ivars().shared.get()) {
-            let snap = shared.cached_snapshot.borrow();
-            if let Some(btn) = item.button(mtm) {
-                if snap.total_speed_bps > 0 {
-                    btn.setTitle(&ns_str(&format!("⚡ {}", format_speed(snap.total_speed_bps))));
-                } else {
-                    btn.setTitle(&ns_str("⚡"));
-                }
-            }
         }
     }
 
@@ -1872,7 +1844,7 @@ impl AppDelegate {
         let s = tr(cfg.language);
 
         let panel_w = 460.0;
-        let panel_h = 400.0;
+        let panel_h = 456.0;
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
@@ -1894,10 +1866,10 @@ impl AppDelegate {
             content.addSubview(&lbl);
         };
 
-        add_label(s.label_save_dir, 20.0, 360.0, panel_w - 40.0);
+        add_label(s.label_save_dir, 20.0, 416.0, panel_w - 40.0);
         let dir_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 330.0), CGSize::new(panel_w - 130.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 386.0), CGSize::new(panel_w - 130.0, 24.0)),
         );
         dir_field.setStringValue(&ns_str(&cfg.default_dir.to_string_lossy()));
         content.addSubview(&dir_field);
@@ -1910,38 +1882,38 @@ impl AppDelegate {
                 mtm,
             )
         };
-        browse_btn.setFrame(CGRect::new(CGPoint::new(panel_w - 102.0, 326.0), CGSize::new(82.0, 32.0)));
+        browse_btn.setFrame(CGRect::new(CGPoint::new(panel_w - 102.0, 382.0), CGSize::new(82.0, 32.0)));
         browse_btn.setBezelStyle(NSBezelStyle::Push);
         content.addSubview(&browse_btn);
 
-        add_label(s.label_threads, 20.0, 298.0, 200.0);
+        add_label(s.label_threads, 20.0, 354.0, 200.0);
         let threads_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 268.0), CGSize::new(195.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 324.0), CGSize::new(195.0, 24.0)),
         );
         threads_field.setStringValue(&ns_str(&cfg.default_connections.to_string()));
         content.addSubview(&threads_field);
 
-        add_label(s.label_max_concurrent, 235.0, 298.0, 205.0);
+        add_label(s.label_max_concurrent, 235.0, 354.0, 205.0);
         let concurrent_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(235.0, 268.0), CGSize::new(205.0, 24.0)),
+            CGRect::new(CGPoint::new(235.0, 324.0), CGSize::new(205.0, 24.0)),
         );
         concurrent_field.setStringValue(&ns_str(&cfg.max_concurrent_tasks.to_string()));
         content.addSubview(&concurrent_field);
 
-        add_label(s.label_speed_limit, 20.0, 236.0, panel_w - 40.0);
+        add_label(s.label_speed_limit, 20.0, 292.0, panel_w - 40.0);
         let speed_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 206.0), CGSize::new(panel_w - 40.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 262.0), CGSize::new(panel_w - 40.0, 24.0)),
         );
         speed_field.setStringValue(&ns_str(&(cfg.speed_limit_bps / 1024).to_string()));
         content.addSubview(&speed_field);
 
-        add_label(s.label_proxy, 20.0, 176.0, panel_w - 40.0);
+        add_label(s.label_proxy, 20.0, 232.0, panel_w - 40.0);
         let proxy_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 146.0), CGSize::new(panel_w - 40.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 202.0), CGSize::new(panel_w - 40.0, 24.0)),
         );
         proxy_field.setPlaceholderString(Some(&ns_str(s.placeholder_proxy)));
         if let Some(p) = &cfg.proxy_url {
@@ -1950,7 +1922,7 @@ impl AppDelegate {
         content.addSubview(&proxy_field);
 
         // Theme selector
-        add_label(s.label_theme, 20.0, 116.0, panel_w - 40.0);
+        add_label(s.label_theme, 20.0, 172.0, panel_w - 40.0);
         let theme_system_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
                 &ns_str(s.theme_system),
@@ -1959,7 +1931,7 @@ impl AppDelegate {
                 mtm,
             )
         };
-        theme_system_btn.setFrame(CGRect::new(CGPoint::new(20.0, 88.0), CGSize::new(112.0, 22.0)));
+        theme_system_btn.setFrame(CGRect::new(CGPoint::new(20.0, 144.0), CGSize::new(112.0, 22.0)));
         theme_system_btn.setState(if cfg.theme == ThemeMode::System {
             NSControlStateValueOn
         } else {
@@ -1975,7 +1947,7 @@ impl AppDelegate {
                 mtm,
             )
         };
-        theme_light_btn.setFrame(CGRect::new(CGPoint::new(138.0, 88.0), CGSize::new(88.0, 22.0)));
+        theme_light_btn.setFrame(CGRect::new(CGPoint::new(138.0, 144.0), CGSize::new(88.0, 22.0)));
         theme_light_btn.setState(if cfg.theme == ThemeMode::Light {
             NSControlStateValueOn
         } else {
@@ -1991,13 +1963,47 @@ impl AppDelegate {
                 mtm,
             )
         };
-        theme_dark_btn.setFrame(CGRect::new(CGPoint::new(232.0, 88.0), CGSize::new(88.0, 22.0)));
+        theme_dark_btn.setFrame(CGRect::new(CGPoint::new(232.0, 144.0), CGSize::new(88.0, 22.0)));
         theme_dark_btn.setState(if cfg.theme == ThemeMode::Dark {
             NSControlStateValueOn
         } else {
             NSControlStateValueOff
         });
         content.addSubview(&theme_dark_btn);
+
+        // Close button behavior selector
+        add_label(s.label_close_action, 20.0, 112.0, panel_w - 40.0);
+        let close_min_btn = unsafe {
+            NSButton::radioButtonWithTitle_target_action(
+                &ns_str(s.close_minimize),
+                Some(self),
+                Some(sel!(onSettingsCloseMin:)),
+                mtm,
+            )
+        };
+        close_min_btn.setFrame(CGRect::new(CGPoint::new(20.0, 84.0), CGSize::new(230.0, 22.0)));
+        close_min_btn.setState(if cfg.minimize_to_tray {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        content.addSubview(&close_min_btn);
+
+        let close_quit_btn = unsafe {
+            NSButton::radioButtonWithTitle_target_action(
+                &ns_str(s.close_quit),
+                Some(self),
+                Some(sel!(onSettingsCloseQuit:)),
+                mtm,
+            )
+        };
+        close_quit_btn.setFrame(CGRect::new(CGPoint::new(256.0, 84.0), CGSize::new(150.0, 22.0)));
+        close_quit_btn.setState(if !cfg.minimize_to_tray {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        content.addSubview(&close_quit_btn);
 
         // Language selector
         add_label(s.label_language, 20.0, 56.0, 140.0);
@@ -2072,6 +2078,8 @@ impl AppDelegate {
             theme_system_btn,
             theme_light_btn,
             theme_dark_btn,
+            close_min_btn,
+            close_quit_btn,
             lang_zh_btn,
             lang_en_btn,
         });

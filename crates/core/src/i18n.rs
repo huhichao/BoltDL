@@ -1,3 +1,4 @@
+use crate::model::ThemeMode;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +108,11 @@ pub struct Strings {
     pub label_proxy: &'static str,
     pub placeholder_proxy: &'static str,
     pub label_language: &'static str,
+    pub label_theme: &'static str,
+    pub theme_system: &'static str,
+    pub theme_auto_short: &'static str,
+    pub theme_light: &'static str,
+    pub theme_dark: &'static str,
     pub tray_show: &'static str,
     pub tray_quit: &'static str,
     pub unit_threads: &'static str,
@@ -162,6 +168,11 @@ pub const ZH_CN: Strings = Strings {
     label_proxy: "自定义代理（留空自动跟随系统代理）",
     placeholder_proxy: "http://127.0.0.1:7890 或 socks5://...",
     label_language: "界面语言",
+    label_theme: "外观主题",
+    theme_system: "跟随系统",
+    theme_auto_short: "自动",
+    theme_light: "浅色",
+    theme_dark: "深色",
     tray_show: "显示主窗口",
     tray_quit: "退出 BoltDL",
     unit_threads: "线程",
@@ -217,6 +228,11 @@ pub const EN_US: Strings = Strings {
     label_proxy: "Custom proxy (blank = system proxy)",
     placeholder_proxy: "http://127.0.0.1:7890 or socks5://...",
     label_language: "Language",
+    label_theme: "Appearance",
+    theme_system: "System",
+    theme_auto_short: "Auto",
+    theme_light: "Light",
+    theme_dark: "Dark",
     tray_show: "Show Window",
     tray_quit: "Quit BoltDL",
     unit_threads: "threads",
@@ -231,6 +247,17 @@ pub fn tr(lang: Language) -> &'static Strings {
         Language::ZhCn => &ZH_CN,
         Language::EnUs => &EN_US,
     }
+}
+
+pub fn theme_button_label(theme: ThemeMode, is_effective_dark: bool, lang: Language) -> String {
+    let s = tr(lang);
+    let icon = if is_effective_dark { "☾" } else { "☀" };
+    let text = match theme {
+        ThemeMode::System => s.theme_auto_short,
+        ThemeMode::Light => s.theme_light,
+        ThemeMode::Dark => s.theme_dark,
+    };
+    format!("{icon} {text}")
 }
 
 pub fn format_bytes(bytes: u64) -> String {

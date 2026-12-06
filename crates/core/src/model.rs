@@ -147,6 +147,27 @@ impl DownloadTask {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    /// Switches to the opposite explicit theme based on the current effective appearance,
+    /// so every click on a quick light/dark toggle gives immediate visual feedback.
+    pub fn toggle_from_effective_dark(is_effective_dark: bool) -> Self {
+        if is_effective_dark {
+            Self::Light
+        } else {
+            Self::Dark
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub default_dir: PathBuf,
@@ -156,6 +177,8 @@ pub struct AppConfig {
     pub speed_limit_bps: u64,
     pub proxy_url: Option<String>,
     pub language: Language,
+    #[serde(default)]
+    pub theme: ThemeMode,
     pub minimize_to_tray: bool,
     /// Minimum remaining bytes required to split an active segment in half.
     #[serde(default = "default_min_split_bytes")]
@@ -175,6 +198,7 @@ impl Default for AppConfig {
             speed_limit_bps: 0,
             proxy_url: None,
             language: Language::detect_system(),
+            theme: ThemeMode::System,
             minimize_to_tray: true,
             min_split_bytes: default_min_split_bytes(),
         }
@@ -222,4 +246,28 @@ pub fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_theme_mode_toggle_and_backward_compat_deser() {
+        assert_eq!(ThemeMode::toggle_from_effective_dark(false), ThemeMode::Dark);
+        assert_eq!(ThemeMode::toggle_from_effective_dark(true), ThemeMode::Light);
+
+        // Older state.json without `theme` should default cleanly to ThemeMode::System.
+        let legacy_json = r#"{
+            "default_dir": "/tmp",
+            "default_connections": 16,
+            "max_concurrent_tasks": 3,
+            "speed_limit_bps": 0,
+            "proxy_url": null,
+            "language": "zh-cn",
+            "minimize_to_tray": true
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(legacy_json).expect("deserialize legacy config");
+        assert_eq!(cfg.theme, ThemeMode::System);
+    }
 }

@@ -1,9 +1,11 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use crate::platform::{extract_http_urls, open_file, reveal_in_folder, truncate_middle, FilterTab};
+use crate::platform::{
+    extract_http_urls, open_file, reveal_task_in_folder, truncate_middle, FilterTab,
+};
 use boltdl_core::{
-    format_bytes, format_eta, format_speed, tr, DownloadManager, DownloadTask, EngineEvent,
-    EngineSnapshot, Language, TaskId, TaskStatus,
+    format_bytes, format_eta, format_speed, theme_button_label, tr, DownloadManager, DownloadTask,
+    EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus, ThemeMode,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -15,10 +17,10 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject,
     InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_NOPREFIX,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBRUSH,
-    HDC, HFONT, HGDIOBJ, HPEN, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    TRANSPARENT,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
+    HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -50,9 +52,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ES_WANTRETURN, HMENU, IDC_ARROW, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
     SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CLOSE, WM_COMMAND,
     WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
@@ -81,6 +83,9 @@ const ID_SET_ZH: usize = 2007;
 const ID_SET_EN: usize = 2008;
 const ID_SET_OK: usize = 2009;
 const ID_SET_CANCEL: usize = 2010;
+const ID_SET_THEME_SYSTEM: usize = 2011;
+const ID_SET_THEME_LIGHT: usize = 2012;
+const ID_SET_THEME_DARK: usize = 2013;
 
 const SIDEBAR_W: i32 = 204;
 const TOOLBAR_H: i32 = 56;
@@ -94,6 +99,7 @@ const CF_UNICODETEXT_ID: u32 = 13;
 #[derive(Clone, Copy)]
 enum HitAction {
     Tab(FilterTab),
+    ToggleTheme,
     ToggleLang,
     OpenSettings,
     NewDownload,
@@ -219,6 +225,24 @@ fn detect_dark_mode() -> bool {
         )
     };
     res.is_ok() && val == 0
+}
+
+fn resolve_dark_mode(theme: ThemeMode) -> bool {
+    match theme {
+        ThemeMode::System => detect_dark_mode(),
+        ThemeMode::Light => false,
+        ThemeMode::Dark => true,
+    }
+}
+
+unsafe fn apply_window_theme(hwnd: HWND, dark_mode: bool) {
+    let dark_val: i32 = if dark_mode { 1 } else { 0 };
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark_val as *const i32 as *const std::ffi::c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
 }
 
 fn read_clipboard_text(hwnd: HWND) -> Option<String> {
@@ -532,7 +556,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
         }
 
         // Sidebar bottom footer
-        let footer_y = (height - scale(96, dpi)).max(ny + scale(16, dpi));
+        let footer_y = (height - scale(122, dpi)).max(ny + scale(16, dpi));
         let speed_col = if snap.total_speed_bps > 0 {
             pal.accent
         } else {
@@ -552,15 +576,37 @@ unsafe fn paint_main_window(hwnd: HWND) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        let pill_y = footer_y + scale(36, dpi);
-        let pill_h = scale(30, dpi);
-        let half_w = (sw - scale(32, dpi)) / 2 - scale(4, dpi);
+        let pill_h = scale(28, dpi);
+        let row1_y = footer_y + scale(34, dpi);
+        let row2_y = row1_y + pill_h + scale(8, dpi);
+        let half_w = (sw - scale(36, dpi)) / 2;
+
+        let theme_r = RECT {
+            left: scale(14, dpi),
+            top: row1_y,
+            right: scale(14, dpi) + half_w,
+            bottom: row1_y + pill_h,
+        };
+        draw_round_box(mem_dc, theme_r, scale(8, dpi), pal.pill_bg, Some(pal.border));
+        let theme_label = theme_button_label(snap.config.theme, st.dark_mode, lang);
+        draw_text_rect(
+            mem_dc,
+            &theme_label,
+            theme_r,
+            f_meta,
+            pal.text,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        hits.push(HitZone {
+            rect: theme_r,
+            action: HitAction::ToggleTheme,
+        });
 
         let lang_r = RECT {
-            left: scale(14, dpi),
-            top: pill_y,
-            right: scale(14, dpi) + half_w,
-            bottom: pill_y + pill_h,
+            left: theme_r.right + scale(8, dpi),
+            top: row1_y,
+            right: sw - scale(14, dpi),
+            bottom: row1_y + pill_h,
         };
         draw_round_box(mem_dc, lang_r, scale(8, dpi), pal.pill_bg, Some(pal.border));
         draw_text_rect(
@@ -577,10 +623,10 @@ unsafe fn paint_main_window(hwnd: HWND) {
         });
 
         let set_r = RECT {
-            left: lang_r.right + scale(8, dpi),
-            top: pill_y,
+            left: scale(14, dpi),
+            top: row2_y,
             right: sw - scale(14, dpi),
-            bottom: pill_y + pill_h,
+            bottom: row2_y + pill_h,
         };
         draw_round_box(mem_dc, set_r, scale(8, dpi), pal.pill_bg, Some(pal.border));
         draw_text_rect(
@@ -880,30 +926,23 @@ unsafe fn paint_main_window(hwnd: HWND) {
                             }
                         }
                     };
-                    draw_text_rect(
-                        mem_dc,
-                        &meta_str,
-                        RECT {
-                            left: cx,
-                            top: meta_y,
-                            right: cright - scale(180, dpi),
-                            bottom: meta_y + scale(22, dpi),
-                        },
-                        f_meta,
-                        pal.text_muted,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                    );
-
                     let actions: Vec<(&str, HitAction)> = match task.status {
                         TaskStatus::Downloading | TaskStatus::Probing | TaskStatus::Queued => vec![
                             (s.btn_cancel, HitAction::Cancel(task.id)),
+                            (s.btn_reveal, HitAction::Reveal(task.id)),
                             (s.btn_pause, HitAction::Pause(task.id)),
                         ],
                         TaskStatus::Paused => vec![
                             (s.btn_delete, HitAction::Delete(task.id)),
+                            (s.btn_reveal, HitAction::Reveal(task.id)),
                             (s.btn_resume, HitAction::Resume(task.id)),
                         ],
-                        TaskStatus::Failed(_) | TaskStatus::Canceled => vec![
+                        TaskStatus::Failed(_) => vec![
+                            (s.btn_delete, HitAction::Delete(task.id)),
+                            (s.btn_reveal, HitAction::Reveal(task.id)),
+                            (s.btn_retry, HitAction::Resume(task.id)),
+                        ],
+                        TaskStatus::Canceled => vec![
                             (s.btn_delete, HitAction::Delete(task.id)),
                             (s.btn_retry, HitAction::Resume(task.id)),
                         ],
@@ -939,6 +978,20 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         });
                         rx_cur -= scale(6, dpi);
                     }
+
+                    draw_text_rect(
+                        mem_dc,
+                        &meta_str,
+                        RECT {
+                            left: cx,
+                            top: meta_y,
+                            right: (rx_cur - scale(4, dpi)).max(cx + scale(60, dpi)),
+                            bottom: meta_y + scale(22, dpi),
+                        },
+                        f_meta,
+                        pal.text_muted,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
                 }
 
                 y += card_h + gap_y;
@@ -962,14 +1015,14 @@ unsafe fn paint_main_window(hwnd: HWND) {
 }
 
 unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
-    let (cfg, lang) = APP_STATE.with(|c| {
+    let (cfg, lang, dark_mode) = APP_STATE.with(|c| {
         let mut b = c.borrow_mut();
         let st = b.as_mut().unwrap();
         if let Some(old) = st.add_hwnd.take() {
             let _ = DestroyWindow(old);
         }
         let cfg = st.manager.config();
-        (cfg.clone(), cfg.language)
+        (cfg.clone(), cfg.language, st.dark_mode)
     });
     let s = tr(lang);
     let initial_url = prefill.or_else(|| read_clipboard_text(parent).and_then(|r| extract_http_urls(&r)));
@@ -996,6 +1049,7 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
     ) else {
         return;
     };
+    apply_window_theme(hwnd, dark_mode);
 
     let font = create_ui_font(9, FW_NORMAL.0 as i32, dpi);
     let mk = |class: PCWSTR, text: &str, style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE, x: i32, y: i32, w: i32, h: i32, id: usize| {
@@ -1106,21 +1160,21 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
 }
 
 unsafe fn open_settings_modal(parent: HWND) {
-    let (cfg, lang) = APP_STATE.with(|c| {
+    let (cfg, lang, dark_mode) = APP_STATE.with(|c| {
         let mut b = c.borrow_mut();
         let st = b.as_mut().unwrap();
         if let Some(old) = st.settings_hwnd.take() {
             let _ = DestroyWindow(old);
         }
         let cfg = st.manager.config();
-        (cfg.clone(), cfg.language)
+        (cfg.clone(), cfg.language, st.dark_mode)
     });
     let s = tr(lang);
 
     let hinst = GetModuleHandleW(None).unwrap_or_default();
     let dpi = GetDpiForWindow(parent).max(96);
     let w_px = scale(480, dpi);
-    let h_px = scale(370, dpi);
+    let h_px = scale(430, dpi);
     let title_w = to_wide(s.modal_settings_title);
 
     let Ok(hwnd) = CreateWindowExW(
@@ -1139,6 +1193,7 @@ unsafe fn open_settings_modal(parent: HWND) {
     ) else {
         return;
     };
+    apply_window_theme(hwnd, dark_mode);
 
     let font = create_ui_font(9, FW_NORMAL.0 as i32, dpi);
     let mk = |class: PCWSTR, text: &str, style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE, x: i32, y: i32, w: i32, h: i32, id: usize| -> Option<HWND> {
@@ -1232,13 +1287,57 @@ unsafe fn open_settings_modal(parent: HWND) {
         ID_SET_PROXY,
     );
 
-    mk(w!("STATIC"), s.label_language, Default::default(), 18, 254, 120, 18, 0);
+    mk(w!("STATIC"), s.label_theme, Default::default(), 18, 254, 430, 18, 0);
+    if let Some(sys_btn) = mk(
+        w!("BUTTON"),
+        s.theme_system,
+        WS_GROUP | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+        18,
+        278,
+        112,
+        22,
+        ID_SET_THEME_SYSTEM,
+    ) {
+        if cfg.theme == ThemeMode::System {
+            SendMessageW(sys_btn, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
+        }
+    }
+    if let Some(light_btn) = mk(
+        w!("BUTTON"),
+        s.theme_light,
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+        136,
+        278,
+        90,
+        22,
+        ID_SET_THEME_LIGHT,
+    ) {
+        if cfg.theme == ThemeMode::Light {
+            SendMessageW(light_btn, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
+        }
+    }
+    if let Some(dark_btn) = mk(
+        w!("BUTTON"),
+        s.theme_dark,
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+        232,
+        278,
+        90,
+        22,
+        ID_SET_THEME_DARK,
+    ) {
+        if cfg.theme == ThemeMode::Dark {
+            SendMessageW(dark_btn, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
+        }
+    }
+
+    mk(w!("STATIC"), s.label_language, Default::default(), 18, 314, 120, 18, 0);
     if let Some(zh) = mk(
         w!("BUTTON"),
         "简体中文",
         WS_GROUP | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
         18,
-        278,
+        338,
         100,
         22,
         ID_SET_ZH,
@@ -1252,7 +1351,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         "English",
         WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
         126,
-        278,
+        338,
         90,
         22,
         ID_SET_EN,
@@ -1265,9 +1364,9 @@ unsafe fn open_settings_modal(parent: HWND) {
     mk(
         w!("BUTTON"),
         s.btn_close,
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        WS_GROUP | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
         270,
-        282,
+        342,
         84,
         30,
         ID_SET_CANCEL,
@@ -1277,7 +1376,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         s.btn_save,
         WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
         362,
-        282,
+        342,
         86,
         30,
         ID_SET_OK,
@@ -1305,6 +1404,25 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_SIZE => {
             let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            let changed = APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    if st.snapshot.config.theme == ThemeMode::System {
+                        let next_dark = resolve_dark_mode(ThemeMode::System);
+                        if next_dark != st.dark_mode {
+                            st.dark_mode = next_dark;
+                            return Some(next_dark);
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(dark) = changed {
+                apply_window_theme(hwnd, dark);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             LRESULT(0)
         }
         WM_APP_REFRESH => {
@@ -1352,6 +1470,11 @@ unsafe extern "system" fn main_wnd_proc(
                                         st.filter = t;
                                         st.scroll_y = 0;
                                     }
+                                    HitAction::ToggleTheme => {
+                                        let next = st.manager.toggle_theme(st.dark_mode);
+                                        st.dark_mode = resolve_dark_mode(next);
+                                        apply_window_theme(hwnd, st.dark_mode);
+                                    }
                                     HitAction::ToggleLang => {
                                         st.manager.toggle_language();
                                     }
@@ -1377,7 +1500,7 @@ unsafe extern "system" fn main_wnd_proc(
                                     }
                                     HitAction::Reveal(id) => {
                                         if let Some(t) = st.manager.get_task(id) {
-                                            reveal_in_folder(&t.final_path);
+                                            reveal_task_in_folder(&t);
                                         }
                                     }
                                     HitAction::NewDownload | HitAction::OpenSettings => {}
@@ -1404,6 +1527,17 @@ unsafe extern "system" fn main_wnd_proc(
                         APP_STATE.with(|c| {
                             if let Some(st) = c.borrow_mut().as_mut() {
                                 st.manager.toggle_language();
+                                st.snapshot = st.manager.snapshot();
+                            }
+                        });
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    'T' => {
+                        APP_STATE.with(|c| {
+                            if let Some(st) = c.borrow_mut().as_mut() {
+                                let next = st.manager.toggle_theme(st.dark_mode);
+                                st.dark_mode = resolve_dark_mode(next);
+                                apply_window_theme(hwnd, st.dark_mode);
                                 st.snapshot = st.manager.snapshot();
                             }
                         });
@@ -1599,6 +1733,18 @@ unsafe extern "system" fn settings_modal_proc(
                     let conc = get_control_text(hwnd, ID_SET_CONCURRENT).trim().parse::<usize>().ok();
                     let speed_kb = get_control_text(hwnd, ID_SET_SPEED).trim().parse::<u64>().ok();
                     let proxy = get_control_text(hwnd, ID_SET_PROXY);
+                    let is_theme_light = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
+                        Some(hwnd),
+                        ID_SET_THEME_LIGHT as i32,
+                    )
+                    .map(|ch| SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1)
+                    .unwrap_or(false);
+                    let is_theme_dark = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
+                        Some(hwnd),
+                        ID_SET_THEME_DARK as i32,
+                    )
+                    .map(|ch| SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1)
+                    .unwrap_or(false);
                     let is_en = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
                         Some(hwnd),
                         ID_SET_EN as i32,
@@ -1626,7 +1772,16 @@ unsafe extern "system" fn settings_modal_proc(
                             } else {
                                 Some(proxy.trim().to_string())
                             };
+                            cfg.theme = if is_theme_light {
+                                ThemeMode::Light
+                            } else if is_theme_dark {
+                                ThemeMode::Dark
+                            } else {
+                                ThemeMode::System
+                            };
                             cfg.language = if is_en { Language::EnUs } else { Language::ZhCn };
+                            st.dark_mode = resolve_dark_mode(cfg.theme);
+                            apply_window_theme(st.hwnd, st.dark_mode);
                             let _ = st.manager.update_config(cfg);
                             st.snapshot = st.manager.snapshot();
                         }
@@ -1717,16 +1872,10 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         )
         .expect("Failed to create Win32 main window");
 
-        let dark_mode = detect_dark_mode();
-        let dark_val: i32 = if dark_mode { 1 } else { 0 };
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_val as *const i32 as *const std::ffi::c_void,
-            std::mem::size_of::<i32>() as u32,
-        );
-
         let snap = manager.snapshot();
+        let dark_mode = resolve_dark_mode(snap.config.theme);
+        apply_window_theme(hwnd, dark_mode);
+
         let startup_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
         APP_STATE.with(|c| {
             *c.borrow_mut() = Some(WinAppState {

@@ -1,6 +1,6 @@
 use crate::model::{
     now_unix_secs, AppConfig, CoreError, CoreResult, DownloadRequest, DownloadTask, EngineEvent,
-    EngineSnapshot, SegmentProgress, TaskId, TaskStatus,
+    EngineSnapshot, SegmentProgress, TaskId, TaskStatus, ThemeMode,
 };
 use crate::probe::{probe_url, sanitize_filename};
 use crate::scheduler::DynamicScheduler;
@@ -259,6 +259,17 @@ impl DownloadManager {
         let lang = cfg.language;
         let _ = self.update_config(cfg);
         lang
+    }
+
+    pub fn set_theme(&self, theme: ThemeMode) -> ThemeMode {
+        let mut cfg = self.config();
+        cfg.theme = theme;
+        let _ = self.update_config(cfg);
+        theme
+    }
+
+    pub fn toggle_theme(&self, is_effective_dark: bool) -> ThemeMode {
+        self.set_theme(ThemeMode::toggle_from_effective_dark(is_effective_dark))
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {

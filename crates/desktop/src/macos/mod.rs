@@ -1,13 +1,16 @@
-use crate::platform::{extract_http_urls, open_file, reveal_in_folder, truncate_middle, FilterTab};
+use crate::platform::{
+    extract_http_urls, open_file, reveal_task_in_folder, truncate_middle, FilterTab,
+};
 use block2::RcBlock;
 use boltdl_core::{
-    format_bytes, format_eta, format_speed, tr, DownloadManager, DownloadTask, EngineEvent,
-    EngineSnapshot, Language, TaskId, TaskStatus,
+    format_bytes, format_eta, format_speed, theme_button_label, tr, DownloadManager, DownloadTask,
+    EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus, ThemeMode,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType,
     NSBezierPath, NSBezelStyle, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn,
     NSEvent, NSEventModifierFlags, NSFont, NSFontWeightMedium, NSFontWeightRegular,
@@ -19,7 +22,7 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    MainThreadMarker, NSDictionary, NSNotification, NSObjectProtocol, NSString, NSTimer,
+    MainThreadMarker, NSArray, NSDictionary, NSNotification, NSObjectProtocol, NSString, NSTimer,
 };
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
@@ -53,6 +56,7 @@ struct HitButton {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SidebarAction {
     Tab(FilterTab),
+    ToggleTheme,
     ToggleLang,
     OpenSettings,
 }
@@ -169,6 +173,25 @@ fn accent_blue() -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.48, 0.98, 1.0)
 }
 
+fn apply_app_theme(mtm: MainThreadMarker, theme: ThemeMode) {
+    let app = NSApplication::sharedApplication(mtm);
+    let appearance = match theme {
+        ThemeMode::System => None,
+        ThemeMode::Light => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }),
+        ThemeMode::Dark => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }),
+    };
+    app.setAppearance(appearance.as_deref());
+}
+
+fn is_effective_dark(mtm: MainThreadMarker) -> bool {
+    let app = NSApplication::sharedApplication(mtm);
+    let eff = app.effectiveAppearance();
+    let names = unsafe { NSArray::from_slice(&[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]) };
+    eff.bestMatchFromAppearancesWithNames(&names)
+        .map(|matched| matched.to_string().contains("Dark"))
+        .unwrap_or(false)
+}
+
 fn badge_color(ext: &str) -> Retained<NSColor> {
     match ext {
         "ZIP" | "RAR" | "7Z" | "GZ" | "TAR" | "XZ" => {
@@ -189,18 +212,10 @@ fn badge_color(ext: &str) -> Retained<NSColor> {
 
 fn badge_text_color(ext: &str) -> Retained<NSColor> {
     match ext {
-        "ZIP" | "RAR" | "7Z" | "GZ" | "TAR" | "XZ" => {
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.82, 0.48, 0.08, 1.0)
-        }
-        "DMG" | "PKG" | "ISO" | "EXE" | "MSI" => {
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.12, 0.46, 0.92, 1.0)
-        }
-        "MP4" | "MKV" | "MOV" | "AVI" | "MP3" | "FLAC" => {
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.56, 0.28, 0.88, 1.0)
-        }
-        "PDF" | "DOC" | "DOCX" | "EPUB" => {
-            NSColor::colorWithSRGBRed_green_blue_alpha(0.82, 0.22, 0.26, 1.0)
-        }
+        "ZIP" | "RAR" | "7Z" | "GZ" | "TAR" | "XZ" => NSColor::systemOrangeColor(),
+        "DMG" | "PKG" | "ISO" | "EXE" | "MSI" => NSColor::systemBlueColor(),
+        "MP4" | "MKV" | "MOV" | "AVI" | "MP3" | "FLAC" => NSColor::systemPurpleColor(),
+        "PDF" | "DOC" | "DOCX" | "EPUB" => NSColor::systemRedColor(),
         _ => NSColor::secondaryLabelColor(),
     }
 }
@@ -298,8 +313,8 @@ define_class!(
                 y += 40.0;
             }
 
-            // Bottom footer: speed + language toggle + settings
-            let footer_top = (bounds.size.height - 116.0).max(y + 20.0);
+            // Bottom footer: speed + theme/language pills + settings
+            let footer_top = (bounds.size.height - 122.0).max(y + 20.0);
             let sep = CGRect::new(CGPoint::new(16.0, footer_top), CGSize::new(bounds.size.width - 32.0, 1.0));
             draw_rounded_rect(sep, 0.0, Some(&NSColor::separatorColor()), None);
 
@@ -310,25 +325,54 @@ define_class!(
             } else {
                 NSColor::secondaryLabelColor()
             };
-            draw_text(&speed_str, CGPoint::new(18.0, footer_top + 14.0), &speed_font, &speed_col);
+            draw_text(&speed_str, CGPoint::new(18.0, footer_top + 12.0), &speed_font, &speed_col);
 
-            // Language toggle pill
-            let pill_y = footer_top + 46.0;
+            let mtm = MainThreadMarker::from(self);
             let pill_h = 28.0;
-            let half_w = (bounds.size.width - 32.0) / 2.0 - 4.0;
-
-            let lang_rect = CGRect::new(CGPoint::new(14.0, pill_y), CGSize::new(half_w, pill_h));
+            let row1_y = footer_top + 42.0;
+            let row2_y = row1_y + pill_h + 8.0;
+            let full_w = bounds.size.width - 28.0;
+            let half_w = (full_w - 8.0) / 2.0;
             let pill_bg = NSColor::labelColor().colorWithAlphaComponent(0.06);
             let pill_border = NSColor::separatorColor();
-            draw_rounded_rect(lang_rect, 7.0, Some(&pill_bg), Some(&pill_border));
             let btn_font = NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium });
+
+            // Theme toggle pill
+            let theme_rect = CGRect::new(CGPoint::new(14.0, row1_y), CGSize::new(half_w, pill_h));
+            draw_rounded_rect(theme_rect, 7.0, Some(&pill_bg), Some(&pill_border));
+            let theme_label = theme_button_label(
+                snap.config.theme,
+                is_effective_dark(mtm),
+                snap.config.language,
+            );
+            let tsz = measure_text(&theme_label, &btn_font);
+            draw_text(
+                &theme_label,
+                CGPoint::new(
+                    theme_rect.origin.x + (theme_rect.size.width - tsz.width) / 2.0,
+                    row1_y + 6.0,
+                ),
+                &btn_font,
+                &NSColor::labelColor(),
+            );
+            hits.push(SidebarHit {
+                rect: theme_rect,
+                action: SidebarAction::ToggleTheme,
+            });
+
+            // Language toggle pill
+            let lang_rect = CGRect::new(
+                CGPoint::new(14.0 + half_w + 8.0, row1_y),
+                CGSize::new(half_w, pill_h),
+            );
+            draw_rounded_rect(lang_rect, 7.0, Some(&pill_bg), Some(&pill_border));
             let lang_label = snap.config.language.short_label();
             let lsz = measure_text(lang_label, &btn_font);
             draw_text(
                 lang_label,
                 CGPoint::new(
                     lang_rect.origin.x + (lang_rect.size.width - lsz.width) / 2.0,
-                    pill_y + 6.0,
+                    row1_y + 6.0,
                 ),
                 &btn_font,
                 &NSColor::labelColor(),
@@ -339,10 +383,7 @@ define_class!(
             });
 
             // Settings pill
-            let set_rect = CGRect::new(
-                CGPoint::new(14.0 + half_w + 8.0, pill_y),
-                CGSize::new(half_w, pill_h),
-            );
+            let set_rect = CGRect::new(CGPoint::new(14.0, row2_y), CGSize::new(full_w, pill_h));
             draw_rounded_rect(set_rect, 7.0, Some(&pill_bg), Some(&pill_border));
             let set_label = format!("⚙ {}", s.btn_settings);
             let ssz = measure_text(&set_label, &btn_font);
@@ -350,7 +391,7 @@ define_class!(
                 &set_label,
                 CGPoint::new(
                     set_rect.origin.x + (set_rect.size.width - ssz.width) / 2.0,
-                    pill_y + 6.0,
+                    row2_y + 6.0,
                 ),
                 &btn_font,
                 &NSColor::labelColor(),
@@ -383,6 +424,15 @@ define_class!(
                     match action {
                         SidebarAction::Tab(tab) => {
                             *shared.filter.borrow_mut() = tab;
+                            shared.bump();
+                            if let Some(cb) = self.ivars().on_refresh.get() {
+                                cb();
+                            }
+                        }
+                        SidebarAction::ToggleTheme => {
+                            let mtm = MainThreadMarker::from(self);
+                            let next = shared.manager.toggle_theme(is_effective_dark(mtm));
+                            apply_app_theme(mtm, next);
                             shared.bump();
                             if let Some(cb) = self.ivars().on_refresh.get() {
                                 cb();
@@ -808,19 +858,24 @@ define_class!(
                         }
                     }
                 };
-                draw_text(&meta_str, CGPoint::new(content_x, meta_y + 3.0), &meta_font, &NSColor::secondaryLabelColor());
-
                 // Right-aligned inline action pills
                 let actions: Vec<(&str, CardAction)> = match task.status {
                     TaskStatus::Downloading | TaskStatus::Probing | TaskStatus::Queued => vec![
                         (s.btn_cancel, CardAction::Cancel(task.id)),
+                        (s.btn_reveal, CardAction::Reveal(task.id)),
                         (s.btn_pause, CardAction::Pause(task.id)),
                     ],
                     TaskStatus::Paused => vec![
                         (s.btn_delete, CardAction::Delete(task.id)),
+                        (s.btn_reveal, CardAction::Reveal(task.id)),
                         (s.btn_resume, CardAction::Resume(task.id)),
                     ],
-                    TaskStatus::Failed(_) | TaskStatus::Canceled => vec![
+                    TaskStatus::Failed(_) => vec![
+                        (s.btn_delete, CardAction::Delete(task.id)),
+                        (s.btn_reveal, CardAction::Reveal(task.id)),
+                        (s.btn_retry, CardAction::Resume(task.id)),
+                    ],
+                    TaskStatus::Canceled => vec![
                         (s.btn_delete, CardAction::Delete(task.id)),
                         (s.btn_retry, CardAction::Resume(task.id)),
                     ],
@@ -849,6 +904,20 @@ define_class!(
                     hits.push(HitButton { rect: prect, action: act });
                     rx_cursor -= 6.0;
                 }
+
+                let meta_avail_w = (rx_cursor - content_x - 6.0).max(80.0);
+                let display_meta = if measure_text(&meta_str, &meta_font).width > meta_avail_w {
+                    let max_meta_chars = (meta_avail_w / 6.8).max(12.0) as usize;
+                    truncate_middle(&meta_str, max_meta_chars)
+                } else {
+                    meta_str
+                };
+                draw_text(
+                    &display_meta,
+                    CGPoint::new(content_x, meta_y + 3.0),
+                    &meta_font,
+                    &NSColor::secondaryLabelColor(),
+                );
 
                 y += card_h + CARD_GAP_Y;
             }
@@ -889,7 +958,7 @@ define_class!(
                         }
                         CardAction::Reveal(id) => {
                             if let Some(t) = shared.manager.get_task(id) {
-                                reveal_in_folder(&t.final_path);
+                                reveal_task_in_folder(&t);
                             }
                         }
                     }
@@ -967,6 +1036,9 @@ struct SettingsModalHandles {
     concurrent_field: Retained<NSTextField>,
     speed_field: Retained<NSTextField>,
     proxy_field: Retained<NSTextField>,
+    theme_system_btn: Retained<NSButton>,
+    theme_light_btn: Retained<NSButton>,
+    theme_dark_btn: Retained<NSButton>,
     lang_zh_btn: Retained<NSButton>,
     lang_en_btn: Retained<NSButton>,
 }
@@ -1004,6 +1076,9 @@ define_class!(
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
             let mtm = MainThreadMarker::from(self);
+            if let Some(shared) = self.ivars().shared.get() {
+                apply_app_theme(mtm, shared.manager.config().theme);
+            }
             self.setup_menus(mtm);
             self.setup_main_window(mtm);
             self.setup_status_item(mtm);
@@ -1079,6 +1154,17 @@ define_class!(
         fn on_toggle_language(&self, _sender: Option<&AnyObject>) {
             if let Some(shared) = self.ivars().shared.get() {
                 shared.manager.toggle_language();
+                shared.bump();
+                self.redraw_all();
+            }
+        }
+
+        #[unsafe(method(onToggleTheme:))]
+        fn on_toggle_theme(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            if let Some(shared) = self.ivars().shared.get() {
+                let next = shared.manager.toggle_theme(is_effective_dark(mtm));
+                apply_app_theme(mtm, next);
                 shared.bump();
                 self.redraw_all();
             }
@@ -1165,6 +1251,33 @@ define_class!(
             }
         }
 
+        #[unsafe(method(onSettingsThemeSystem:))]
+        fn on_settings_theme_system(&self, _sender: Option<&AnyObject>) {
+            if let Some(h) = self.ivars().settings_panel.borrow().as_ref() {
+                h.theme_system_btn.setState(NSControlStateValueOn);
+                h.theme_light_btn.setState(NSControlStateValueOff);
+                h.theme_dark_btn.setState(NSControlStateValueOff);
+            }
+        }
+
+        #[unsafe(method(onSettingsThemeLight:))]
+        fn on_settings_theme_light(&self, _sender: Option<&AnyObject>) {
+            if let Some(h) = self.ivars().settings_panel.borrow().as_ref() {
+                h.theme_system_btn.setState(NSControlStateValueOff);
+                h.theme_light_btn.setState(NSControlStateValueOn);
+                h.theme_dark_btn.setState(NSControlStateValueOff);
+            }
+        }
+
+        #[unsafe(method(onSettingsThemeDark:))]
+        fn on_settings_theme_dark(&self, _sender: Option<&AnyObject>) {
+            if let Some(h) = self.ivars().settings_panel.borrow().as_ref() {
+                h.theme_system_btn.setState(NSControlStateValueOff);
+                h.theme_light_btn.setState(NSControlStateValueOff);
+                h.theme_dark_btn.setState(NSControlStateValueOn);
+            }
+        }
+
         #[unsafe(method(onSettingsLangZh:))]
         fn on_settings_lang_zh(&self, _sender: Option<&AnyObject>) {
             if let Some(h) = self.ivars().settings_panel.borrow().as_ref() {
@@ -1206,13 +1319,23 @@ define_class!(
                 } else {
                     Some(proxy.trim().to_string())
                 };
+                cfg.theme = if h.theme_light_btn.state() == NSControlStateValueOn {
+                    ThemeMode::Light
+                } else if h.theme_dark_btn.state() == NSControlStateValueOn {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::System
+                };
                 cfg.language = if h.lang_en_btn.state() == NSControlStateValueOn {
                     Language::EnUs
                 } else {
                     Language::ZhCn
                 };
+                let applied_theme = cfg.theme;
                 let _ = shared.manager.update_config(cfg);
                 h.panel.close();
+                let mtm = MainThreadMarker::from(self);
+                apply_app_theme(mtm, applied_theme);
                 shared.bump();
                 self.redraw_all();
             }
@@ -1262,6 +1385,15 @@ impl AppDelegate {
             );
             lang_item.setTarget(Some(self));
             app_menu.addItem(&lang_item);
+
+            let theme_item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &ns_str("Switch Theme / 切换明暗主题"),
+                Some(sel!(onToggleTheme:)),
+                &ns_str("t"),
+            );
+            theme_item.setTarget(Some(self));
+            app_menu.addItem(&theme_item);
 
             app_menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -1550,11 +1682,17 @@ impl AppDelegate {
 
     fn redraw_all(&self) {
         self.layout_views();
+        if let Some(se) = self.ivars().sidebar_effect.get() {
+            se.setNeedsDisplay(true);
+        }
         if let Some(sb) = self.ivars().sidebar.get() {
             sb.setNeedsDisplay(true);
         }
         if let Some(tb) = self.ivars().toolbar.get() {
             tb.setNeedsDisplay(true);
+        }
+        if let Some(sc) = self.ivars().scroll.get() {
+            sc.setNeedsDisplay(true);
         }
         if let Some(tl) = self.ivars().task_list.get() {
             tl.setNeedsDisplay(true);
@@ -1722,7 +1860,7 @@ impl AppDelegate {
         let s = tr(cfg.language);
 
         let panel_w = 460.0;
-        let panel_h = 340.0;
+        let panel_h = 400.0;
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
@@ -1744,10 +1882,10 @@ impl AppDelegate {
             content.addSubview(&lbl);
         };
 
-        add_label(s.label_save_dir, 20.0, 300.0, panel_w - 40.0);
+        add_label(s.label_save_dir, 20.0, 360.0, panel_w - 40.0);
         let dir_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 270.0), CGSize::new(panel_w - 130.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 330.0), CGSize::new(panel_w - 130.0, 24.0)),
         );
         dir_field.setStringValue(&ns_str(&cfg.default_dir.to_string_lossy()));
         content.addSubview(&dir_field);
@@ -1760,44 +1898,94 @@ impl AppDelegate {
                 mtm,
             )
         };
-        browse_btn.setFrame(CGRect::new(CGPoint::new(panel_w - 102.0, 266.0), CGSize::new(82.0, 32.0)));
+        browse_btn.setFrame(CGRect::new(CGPoint::new(panel_w - 102.0, 326.0), CGSize::new(82.0, 32.0)));
         browse_btn.setBezelStyle(NSBezelStyle::Push);
         content.addSubview(&browse_btn);
 
-        add_label(s.label_threads, 20.0, 238.0, 200.0);
+        add_label(s.label_threads, 20.0, 298.0, 200.0);
         let threads_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 208.0), CGSize::new(195.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 268.0), CGSize::new(195.0, 24.0)),
         );
         threads_field.setStringValue(&ns_str(&cfg.default_connections.to_string()));
         content.addSubview(&threads_field);
 
-        add_label(s.label_max_concurrent, 235.0, 238.0, 205.0);
+        add_label(s.label_max_concurrent, 235.0, 298.0, 205.0);
         let concurrent_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(235.0, 208.0), CGSize::new(205.0, 24.0)),
+            CGRect::new(CGPoint::new(235.0, 268.0), CGSize::new(205.0, 24.0)),
         );
         concurrent_field.setStringValue(&ns_str(&cfg.max_concurrent_tasks.to_string()));
         content.addSubview(&concurrent_field);
 
-        add_label(s.label_speed_limit, 20.0, 176.0, panel_w - 40.0);
+        add_label(s.label_speed_limit, 20.0, 236.0, panel_w - 40.0);
         let speed_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 146.0), CGSize::new(panel_w - 40.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 206.0), CGSize::new(panel_w - 40.0, 24.0)),
         );
         speed_field.setStringValue(&ns_str(&(cfg.speed_limit_bps / 1024).to_string()));
         content.addSubview(&speed_field);
 
-        add_label(s.label_proxy, 20.0, 116.0, panel_w - 40.0);
+        add_label(s.label_proxy, 20.0, 176.0, panel_w - 40.0);
         let proxy_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 86.0), CGSize::new(panel_w - 40.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 146.0), CGSize::new(panel_w - 40.0, 24.0)),
         );
         proxy_field.setPlaceholderString(Some(&ns_str(s.placeholder_proxy)));
         if let Some(p) = &cfg.proxy_url {
             proxy_field.setStringValue(&ns_str(p));
         }
         content.addSubview(&proxy_field);
+
+        // Theme selector
+        add_label(s.label_theme, 20.0, 116.0, panel_w - 40.0);
+        let theme_system_btn = unsafe {
+            NSButton::radioButtonWithTitle_target_action(
+                &ns_str(s.theme_system),
+                Some(self),
+                Some(sel!(onSettingsThemeSystem:)),
+                mtm,
+            )
+        };
+        theme_system_btn.setFrame(CGRect::new(CGPoint::new(20.0, 88.0), CGSize::new(112.0, 22.0)));
+        theme_system_btn.setState(if cfg.theme == ThemeMode::System {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        content.addSubview(&theme_system_btn);
+
+        let theme_light_btn = unsafe {
+            NSButton::radioButtonWithTitle_target_action(
+                &ns_str(s.theme_light),
+                Some(self),
+                Some(sel!(onSettingsThemeLight:)),
+                mtm,
+            )
+        };
+        theme_light_btn.setFrame(CGRect::new(CGPoint::new(138.0, 88.0), CGSize::new(88.0, 22.0)));
+        theme_light_btn.setState(if cfg.theme == ThemeMode::Light {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        content.addSubview(&theme_light_btn);
+
+        let theme_dark_btn = unsafe {
+            NSButton::radioButtonWithTitle_target_action(
+                &ns_str(s.theme_dark),
+                Some(self),
+                Some(sel!(onSettingsThemeDark:)),
+                mtm,
+            )
+        };
+        theme_dark_btn.setFrame(CGRect::new(CGPoint::new(232.0, 88.0), CGSize::new(88.0, 22.0)));
+        theme_dark_btn.setState(if cfg.theme == ThemeMode::Dark {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        content.addSubview(&theme_dark_btn);
 
         // Language selector
         add_label(s.label_language, 20.0, 56.0, 140.0);
@@ -1869,6 +2057,9 @@ impl AppDelegate {
             concurrent_field,
             speed_field,
             proxy_field,
+            theme_system_btn,
+            theme_light_btn,
+            theme_dark_btn,
             lang_zh_btn,
             lang_en_btn,
         });

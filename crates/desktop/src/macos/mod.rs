@@ -57,7 +57,6 @@ struct HitButton {
 enum SidebarAction {
     Tab(FilterTab),
     ToggleTheme,
-    ToggleLang,
     OpenSettings,
 }
 
@@ -313,8 +312,8 @@ define_class!(
                 y += 40.0;
             }
 
-            // Bottom footer: speed + theme/language pills + settings
-            let footer_top = (bounds.size.height - 122.0).max(y + 20.0);
+            // Bottom footer: speed + theme toggle + settings
+            let footer_top = (bounds.size.height - 116.0).max(y + 20.0);
             let sep = CGRect::new(CGPoint::new(16.0, footer_top), CGSize::new(bounds.size.width - 32.0, 1.0));
             draw_rounded_rect(sep, 0.0, Some(&NSColor::separatorColor()), None);
 
@@ -325,20 +324,18 @@ define_class!(
             } else {
                 NSColor::secondaryLabelColor()
             };
-            draw_text(&speed_str, CGPoint::new(18.0, footer_top + 12.0), &speed_font, &speed_col);
+            draw_text(&speed_str, CGPoint::new(18.0, footer_top + 14.0), &speed_font, &speed_col);
 
             let mtm = MainThreadMarker::from(self);
+            let pill_y = footer_top + 46.0;
             let pill_h = 28.0;
-            let row1_y = footer_top + 42.0;
-            let row2_y = row1_y + pill_h + 8.0;
-            let full_w = bounds.size.width - 28.0;
-            let half_w = (full_w - 8.0) / 2.0;
+            let half_w = (bounds.size.width - 32.0) / 2.0 - 4.0;
             let pill_bg = NSColor::labelColor().colorWithAlphaComponent(0.06);
             let pill_border = NSColor::separatorColor();
             let btn_font = NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium });
 
             // Theme toggle pill
-            let theme_rect = CGRect::new(CGPoint::new(14.0, row1_y), CGSize::new(half_w, pill_h));
+            let theme_rect = CGRect::new(CGPoint::new(14.0, pill_y), CGSize::new(half_w, pill_h));
             draw_rounded_rect(theme_rect, 7.0, Some(&pill_bg), Some(&pill_border));
             let theme_label = theme_button_label(
                 snap.config.theme,
@@ -350,7 +347,7 @@ define_class!(
                 &theme_label,
                 CGPoint::new(
                     theme_rect.origin.x + (theme_rect.size.width - tsz.width) / 2.0,
-                    row1_y + 6.0,
+                    pill_y + 6.0,
                 ),
                 &btn_font,
                 &NSColor::labelColor(),
@@ -360,30 +357,11 @@ define_class!(
                 action: SidebarAction::ToggleTheme,
             });
 
-            // Language toggle pill
-            let lang_rect = CGRect::new(
-                CGPoint::new(14.0 + half_w + 8.0, row1_y),
+            // Settings pill
+            let set_rect = CGRect::new(
+                CGPoint::new(14.0 + half_w + 8.0, pill_y),
                 CGSize::new(half_w, pill_h),
             );
-            draw_rounded_rect(lang_rect, 7.0, Some(&pill_bg), Some(&pill_border));
-            let lang_label = snap.config.language.short_label();
-            let lsz = measure_text(lang_label, &btn_font);
-            draw_text(
-                lang_label,
-                CGPoint::new(
-                    lang_rect.origin.x + (lang_rect.size.width - lsz.width) / 2.0,
-                    row1_y + 6.0,
-                ),
-                &btn_font,
-                &NSColor::labelColor(),
-            );
-            hits.push(SidebarHit {
-                rect: lang_rect,
-                action: SidebarAction::ToggleLang,
-            });
-
-            // Settings pill
-            let set_rect = CGRect::new(CGPoint::new(14.0, row2_y), CGSize::new(full_w, pill_h));
             draw_rounded_rect(set_rect, 7.0, Some(&pill_bg), Some(&pill_border));
             let set_label = format!("⚙ {}", s.btn_settings);
             let ssz = measure_text(&set_label, &btn_font);
@@ -391,7 +369,7 @@ define_class!(
                 &set_label,
                 CGPoint::new(
                     set_rect.origin.x + (set_rect.size.width - ssz.width) / 2.0,
-                    row2_y + 6.0,
+                    pill_y + 6.0,
                 ),
                 &btn_font,
                 &NSColor::labelColor(),
@@ -433,13 +411,6 @@ define_class!(
                             let mtm = MainThreadMarker::from(self);
                             let next = shared.manager.toggle_theme(is_effective_dark(mtm));
                             apply_app_theme(mtm, next);
-                            shared.bump();
-                            if let Some(cb) = self.ivars().on_refresh.get() {
-                                cb();
-                            }
-                        }
-                        SidebarAction::ToggleLang => {
-                            shared.manager.toggle_language();
                             shared.bump();
                             if let Some(cb) = self.ivars().on_refresh.get() {
                                 cb();

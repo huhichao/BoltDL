@@ -100,7 +100,6 @@ const CF_UNICODETEXT_ID: u32 = 13;
 enum HitAction {
     Tab(FilterTab),
     ToggleTheme,
-    ToggleLang,
     OpenSettings,
     NewDownload,
     PauseAll,
@@ -556,7 +555,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
         }
 
         // Sidebar bottom footer
-        let footer_y = (height - scale(122, dpi)).max(ny + scale(16, dpi));
+        let footer_y = (height - scale(96, dpi)).max(ny + scale(16, dpi));
         let speed_col = if snap.total_speed_bps > 0 {
             pal.accent
         } else {
@@ -576,16 +575,15 @@ unsafe fn paint_main_window(hwnd: HWND) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        let pill_h = scale(28, dpi);
-        let row1_y = footer_y + scale(34, dpi);
-        let row2_y = row1_y + pill_h + scale(8, dpi);
-        let half_w = (sw - scale(36, dpi)) / 2;
+        let pill_y = footer_y + scale(36, dpi);
+        let pill_h = scale(30, dpi);
+        let half_w = (sw - scale(32, dpi)) / 2 - scale(4, dpi);
 
         let theme_r = RECT {
             left: scale(14, dpi),
-            top: row1_y,
+            top: pill_y,
             right: scale(14, dpi) + half_w,
-            bottom: row1_y + pill_h,
+            bottom: pill_y + pill_h,
         };
         draw_round_box(mem_dc, theme_r, scale(8, dpi), pal.pill_bg, Some(pal.border));
         let theme_label = theme_button_label(snap.config.theme, st.dark_mode, lang);
@@ -602,31 +600,11 @@ unsafe fn paint_main_window(hwnd: HWND) {
             action: HitAction::ToggleTheme,
         });
 
-        let lang_r = RECT {
-            left: theme_r.right + scale(8, dpi),
-            top: row1_y,
-            right: sw - scale(14, dpi),
-            bottom: row1_y + pill_h,
-        };
-        draw_round_box(mem_dc, lang_r, scale(8, dpi), pal.pill_bg, Some(pal.border));
-        draw_text_rect(
-            mem_dc,
-            lang.short_label(),
-            lang_r,
-            f_meta,
-            pal.text,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-        hits.push(HitZone {
-            rect: lang_r,
-            action: HitAction::ToggleLang,
-        });
-
         let set_r = RECT {
-            left: scale(14, dpi),
-            top: row2_y,
+            left: theme_r.right + scale(8, dpi),
+            top: pill_y,
             right: sw - scale(14, dpi),
-            bottom: row2_y + pill_h,
+            bottom: pill_y + pill_h,
         };
         draw_round_box(mem_dc, set_r, scale(8, dpi), pal.pill_bg, Some(pal.border));
         draw_text_rect(
@@ -1474,9 +1452,6 @@ unsafe extern "system" fn main_wnd_proc(
                                         let next = st.manager.toggle_theme(st.dark_mode);
                                         st.dark_mode = resolve_dark_mode(next);
                                         apply_window_theme(hwnd, st.dark_mode);
-                                    }
-                                    HitAction::ToggleLang => {
-                                        st.manager.toggle_language();
                                     }
                                     HitAction::PauseAll => st.manager.pause_all(),
                                     HitAction::ResumeAll => st.manager.resume_all(),

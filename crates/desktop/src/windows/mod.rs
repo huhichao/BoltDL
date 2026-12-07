@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
-    POINT, RECT, WPARAM,
+    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM,
+    LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
@@ -50,19 +50,20 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetWindowTextLengthW,
-    GetWindowTextW, IsIconic, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowTextW,
-    ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON,
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN, HICON, HMENU, HTCLIENT, IDC_ARROW, IDC_HAND,
-    IDI_APPLICATION, IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING,
-    MB_OK, MB_YESNO, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowTextLengthW, GetWindowTextW, IsIconic, LoadCursorW, LoadIconW, LoadImageW,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK,
+    BM_SETCHECK, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_DBLCLKS, CS_HREDRAW,
+    CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN, HICON, HMENU, HTCLIENT,
+    IDC_ARROW, IDC_HAND, IDI_APPLICATION, IDYES, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
+    MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO,
+    MF_SEPARATOR, MF_STRING, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE,
+    SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
+    WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_GROUP, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
@@ -71,6 +72,8 @@ const WM_APP_SHOW: u32 = WM_APP + 3;
 const WM_APP_TOAST: u32 = WM_APP + 4;
 
 const TRAY_ICON_ID: u32 = 1;
+/// Embedded `.ico` resource ID matching `set_icon_with_id(..., "1")` in `crates/desktop/build.rs`.
+const APP_ICON_RES_ID: PCWSTR = PCWSTR(1usize as *const u16);
 const COPYDATA_ADD_URLS: usize = 0x424F_4C54;
 
 const ID_ADD_URL: usize = 1001;
@@ -2772,25 +2775,53 @@ unsafe extern "system" fn settings_modal_proc(
     }
 }
 
+unsafe fn load_app_icon(hinst: HINSTANCE, cx: i32, cy: i32) -> HICON {
+    if let Ok(handle) = LoadImageW(
+        Some(hinst),
+        APP_ICON_RES_ID,
+        IMAGE_ICON,
+        cx,
+        cy,
+        LR_DEFAULTSIZE | LR_SHARED,
+    ) {
+        return HICON(handle.0);
+    }
+    LoadIconW(Some(hinst), APP_ICON_RES_ID)
+        .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+        .unwrap_or_default()
+}
+
 pub fn run(manager: DownloadManager, start_instant: Instant) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
         let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let hinstance: HINSTANCE = hinst.into();
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+        let icon_big = load_app_icon(
+            hinstance,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+        );
+        let icon_small = load_app_icon(
+            hinstance,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+        );
 
-        let main_cls = WNDCLASSW {
+        let main_cls = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(main_wnd_proc),
-            hInstance: hinst.into(),
+            hInstance: hinstance,
             hCursor: cursor,
-            hIcon: icon,
+            hIcon: icon_big,
+            hIconSm: icon_small,
             lpszClassName: w!("BoltDLMainWindow"),
             ..Default::default()
         };
-        RegisterClassW(&main_cls);
+        RegisterClassExW(&main_cls);
 
         let bg_btnface = HBRUSH(
             (windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as *mut std::ffi::c_void,
@@ -2803,15 +2834,18 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
             (w!("BoltSettingsModalClass"), settings_modal_proc),
             (w!("BoltUpdateUrlModalClass"), update_url_modal_proc),
         ] {
-            let cls = WNDCLASSW {
+            let cls = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(proc_fn),
-                hInstance: hinst.into(),
+                hInstance: hinstance,
                 hCursor: cursor,
+                hIcon: icon_big,
+                hIconSm: icon_small,
                 hbrBackground: bg_btnface,
                 lpszClassName: cls_name,
                 ..Default::default()
             };
-            RegisterClassW(&cls);
+            RegisterClassExW(&cls);
         }
 
         let hwnd = CreateWindowExW(
@@ -2825,7 +2859,7 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
             600,
             None,
             None,
-            Some(hinst.into()),
+            Some(hinstance),
             None,
         )
         .expect("Failed to create Win32 main window");
@@ -2833,14 +2867,14 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         let snap = manager.snapshot();
         let dark_mode = resolve_dark_mode(snap.config.theme);
         apply_window_theme(hwnd, dark_mode);
-        setup_tray_icon(hwnd, icon, "BoltDL");
+        setup_tray_icon(hwnd, icon_small, "BoltDL");
 
         let startup_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
         APP_STATE.with(|c| {
             *c.borrow_mut() = Some(WinAppState {
                 manager: manager.clone(),
                 hwnd,
-                app_icon: icon,
+                app_icon: icon_small,
                 filter: FilterTab::All,
                 scroll_y: 0,
                 max_scroll_y: 0,

@@ -26,6 +26,7 @@ $Shortcuts = @(
 foreach ($LinkPath in $Shortcuts) {
     $Shortcut = $WshShell.CreateShortcut($LinkPath)
     $Shortcut.TargetPath = $ExePath
+    $Shortcut.IconLocation = "$ExePath,0"
     $Shortcut.WorkingDirectory = $InstallDir
     $Shortcut.Description = "BoltDL - Fast Native Rust Downloader"
     $Shortcut.Save()

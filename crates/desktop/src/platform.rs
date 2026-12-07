@@ -1,4 +1,4 @@
-use boltdl_core::{DownloadTask, TaskStatus};
+use boltdl_core::{extract_clipboard_download_text, DownloadTask, TaskStatus};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,16 +19,7 @@ impl FilterTab {
 }
 
 pub fn extract_http_urls(raw: &str) -> Option<String> {
-    let valid: Vec<&str> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("http://") || l.starts_with("https://"))
-        .collect();
-    if valid.is_empty() {
-        None
-    } else {
-        Some(valid.join("\n"))
-    }
+    extract_clipboard_download_text(raw)
 }
 
 pub fn open_file(path: &Path) {
@@ -38,9 +29,26 @@ pub fn open_file(path: &Path) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", &path.to_string_lossy()])
-            .spawn();
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
 }
 
@@ -54,9 +62,28 @@ pub fn reveal_in_folder(path: &Path) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
-            .spawn();
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+            if !pidl.is_null() {
+                let ok = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
+                ILFree(Some(pidl));
+                if ok {
+                    return;
+                }
+            }
+        }
+        if let Some(parent) = path.parent() {
+            open_folder(parent);
+        }
     }
 }
 
@@ -67,7 +94,26 @@ pub fn open_folder(dir: &Path) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("explore"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
 }
 
@@ -136,6 +182,7 @@ mod tests {
             final_url: None,
             filename: filename.to_string(),
             custom_filename: false,
+            headers: Vec::new(),
             save_dir,
             final_path,
             part_path,
@@ -166,28 +213,24 @@ mod tests {
         let nested = root.join("nested_not_created_yet");
         fs::create_dir_all(&root).unwrap();
 
-        // 1. Neither file nor nested save_dir exists -> falls back to existing ancestor
         let task_missing_dir = make_task(nested.clone(), "demo.bin");
         assert_eq!(
             resolve_reveal_target(&task_missing_dir),
             Some(RevealTarget::OpenFolder(root.clone()))
         );
 
-        // 2. save_dir exists, no part/final file yet -> opens save_dir
         let task = make_task(root.clone(), "demo.bin");
         assert_eq!(
             resolve_reveal_target(&task),
             Some(RevealTarget::OpenFolder(root.clone()))
         );
 
-        // 3. In-progress .part file exists -> highlights .part file
         fs::write(&task.part_path, b"partial").unwrap();
         assert_eq!(
             resolve_reveal_target(&task),
             Some(RevealTarget::SelectFile(task.part_path.clone()))
         );
 
-        // 4. Final file exists -> highlights final file
         fs::write(&task.final_path, b"done").unwrap();
         assert_eq!(
             resolve_reveal_target(&task),
@@ -195,5 +238,11 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_extract_clipboard_supports_curl_and_urls() {
+        let curl_text = "curl 'https://example.com/a.zip' -H 'Referer: https://example.com'";
+        assert!(extract_http_urls(curl_text).is_some());
     }
 }

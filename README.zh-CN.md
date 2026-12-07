@@ -15,13 +15,14 @@
   <a href="https://github.com/huhichao/BoltDL/actions"><img src="https://img.shields.io/github/actions/workflow/status/huhichao/BoltDL/ci.yml?branch=main&label=CI" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-222222" alt="macOS and Windows">
   <img src="https://img.shields.io/badge/Size-~1.5%20MB-0F6FFF" alt="1.5 MB">
-  <img src="https://img.shields.io/badge/CLI%20Startup-~8%20ms-2EA043" alt="8 ms CLI Startup">
+  <img src="https://img.shields.io/badge/Startup-~5%20ms-2EA043" alt="5 ms Startup">
+  <img src="https://img.shields.io/badge/RAM-4.1%20MB%20(Win)-0F6FFF" alt="4.1 MB RAM">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043.svg" alt="MIT License"></a>
 </p>
 
-**BoltDL** is a fast, ultra-lightweight, **100% pure-Rust native download manager & CLI** for **macOS and Windows** (~1.5 MB installer, ~8 ms CLI/engine startup, native AppKit & Win32 UI).
+**BoltDL** is a fast, ultra-lightweight, **100% pure-Rust native download manager & CLI** for **macOS and Windows** (~1.5 MB installer, ~5 ms startup, ~4.1 MB RAM on Windows, native AppKit & Win32 UI).
 
-**BoltDL** 是一款**纯 Rust 原生实现**的极速超轻量跨平台下载器与命令行工具（支持 **macOS & Windows**，不到 **2 MB** 安装包、**~8 ms** 引擎与 CLI 启动、纯正原生系统质感，免费开源）。
+**BoltDL** 是一款**纯 Rust 原生实现**的极速超轻量跨平台下载器与命令行工具（支持 **macOS & Windows**，不到 **2 MB** 安装包、**~5 ms** 极速启动、Windows 实测仅 **4.1 MB** 内存、纯正原生系统质感，免费开源）。
 
 <p align="center">
   <picture>
@@ -36,16 +37,16 @@
 ## 为什么选 BoltDL？
 
 - **不到 2 MB 的超小体积**：macOS 安装包仅 **1.45 MB**（`.dmg`），Windows 单文件仅 **1.63 MB**（`.exe`），轻巧干净、随下随用。
-- **毫秒级引擎 & CLI（`~8 ms`）**：核心下载引擎初始化仅 **~5–13 ms**，命令行版 `boltdl-cli` 冷启动仅 **~8 ms**；桌面版基于纯 Rust 直调系统原生 AppKit 与 Win32。
-- **纯正原生质感**：macOS 配备原生毛玻璃侧边栏、顶部菜单栏实时网速和明暗主题；Windows 原生深浅标题栏、清晰字体与系统托盘常驻。
-- **日常下载超顺手**：多线程跑满宽带、随时暂停与断点续传、**下载过程中就能点「位置」打开文件所在目录**、自动跟随系统代理、全局限速、内置 **简体中文 / English** 双语。
+- **毫秒级启动（`~5 ms`）**：Windows 桌面端实测 **~5 ms** 启动、**4.1 MB** 内存占用；独立命令行版 `boltdl-cli` 同样毫秒级瞬启。
+- **纯正原生质感 & 零空闲 CPU**：macOS 配备原生毛玻璃侧边栏、`NSStatusItem` 顶部菜单栏实时网速与零轮询事件推送（0% 空闲 CPU）；Windows 原生深浅标题栏、清晰字体与系统托盘常驻。
+- **日常与鉴权下载超顺手**：多线程跑满宽带、**直接粘贴浏览器 `curl` 命令自动带齐 Cookie / Referer 防盗链请求头**、右键支持刷新过期直链续传与 SHA-256 校验、**下载过程中随时打开所在目录**，内置 **简体中文 / English** 双语。
 
 | 实测指标 | **BoltDL（纯 Rust 原生）** | 常见套壳下载器 |
 | :--- | :--- | :--- |
 | **安装包 / 体积** | **1.45 MB**（macOS `.dmg`）· **1.63 MB**（Windows `.exe`） | 80 – 150+ MB |
-| **引擎 / CLI 启动** | **~8 ms**（`boltdl-cli` 与下载核心） | 1,000 – 3,000 ms |
-| **桌面窗口就绪** | **~0.3 – 0.6 s**（macOS `.app` 原生窗口加载） | 1.5 – 4+ s |
-| **空闲内存占用** | **~32 MB**（macOS Retina 窗口）· **< 15 MB**（Windows） | 150 – 400+ MB |
+| **引擎 / Windows 启动** | **~5 ms**（Windows 桌面端实测）· **~5–8 ms**（`boltdl-cli`） | 1,000 – 3,000 ms |
+| **桌面窗口就绪** | **~5 ms**（Windows Win32）· **~0.3 – 0.6 s**（macOS `.app`） | 1.5 – 4+ s |
+| **空闲内存占用** | **4.1 MB**（Windows 实测）· **~32 MB**（macOS Retina 窗口） | 150 – 400+ MB |
 
 > 说明：macOS 上 ~32 MB 内存与 ~0.3–0.6 s 开窗耗时主要来自苹果 AppKit 与 Retina 显存自身开销，BoltDL 的 Rust 核心引擎本身只占约 **2–3 MB**。
 
@@ -102,11 +103,11 @@ irm https://raw.githubusercontent.com/huhichao/BoltDL/main/scripts/install.ps1 |
 | **Windows（64 位）** | `boltdl-cli-windows-x64.exe`（也已包含在 `BoltDL-windows-x64.zip` 中） |
 
 ```bash
-# 16 线程高速下载
-boltdl-cli https://example.com/large-file.zip -c 16
+# 16 线程高速下载并指定保存目录
+boltdl-cli https://example.com/large-file.zip -c 16 -d ~/Downloads
 
-# 指定保存目录
-boltdl-cli https://example.com/large-file.zip -d ~/Downloads
+# 携带 Referer / Cookie 请求头并自动校验 SHA-256
+boltdl-cli https://example.com/private.tar.gz -e https://example.com -b "sid=xxx" --sha256
 ```
 
 ---
@@ -114,8 +115,8 @@ boltdl-cli https://example.com/large-file.zip -d ~/Downloads
 ## 日常使用与快捷键
 
 - **明暗主题切换**：点左下角按钮（`☀ 自动 / 浅色 / ☾ 深色`）或按 `⌘T` / `Ctrl+T` 即时反转；也可在「⚙ 设置」里选择 **跟随系统 / 浅色 / 深色**。
-- **下载中随时打开位置**：任务卡片右下角的 **「位置」** 按钮在下载中、暂停、失败、完成后都可用，直接高亮定位 `.part` 或最终文件。
-- **剪贴板极速粘贴**：复制单个或多行链接后，在窗口内直接按 `⌘V` / `Ctrl+V` 即可批量创建下载。
+- **粘贴 `curl` 或多行链接即下**：从浏览器 DevTools「复制为 cURL」或多选链接后按 `⌘V` / `Ctrl+V`（macOS 也支持直接拖入链接），自动提取 Cookie、Referer、Authorization 等全部请求头。
+- **右键全能菜单 & 下载中定位**：右键任意卡片可**刷新过期签名直链继续续传**、计算并复制 SHA-256、查看完整报错或连同本地文件彻底删除；双击已完成卡片直接打开文件。
 
 | 功能 | macOS | Windows |
 | :--- | :--- | :--- |
@@ -136,14 +137,12 @@ boltdl-cli https://example.com/large-file.zip -d ~/Downloads
   - **macOS**：基于 `objc2-app-kit` 直调原生 AppKit（`NSVisualEffectView` 毛玻璃、Retina 自绘分片进度条、`NSStatusItem` 菜单栏），无 Electron、无 WebView、无 Qt。
   - **Windows**：基于 `windows-rs` 直调原生 Win32 + 双缓冲 ClearType 绘制 + DWM 原生深浅标题栏 + 系统托盘。
   - **零 C 依赖**：状态持久化使用原子写入 JSON（不捆绑 SQLite C 库），TLS 直接复用系统原生 `Security.framework` / `SChannel`。
-- **IDM 式动态二分窃取调度（`boltdl-core`）**
-  - HTTP/2/1.1 探测元数据后开启多连接 HTTP/1.1 并发 Range 下载，绕开单连接 TCP 拥塞瓶颈。
-  - 空闲线程自动接管并二分切分最慢活跃分片的剩余区间，彻底消除末尾长尾拖尾。
-  - 对小文件或不支持 `Range` 的服务端自动无缝降级单流下载。
-- **预分配无锁定位写入（告别 99% 合并卡顿）**
-  - 预先创建 `.boltdl.part` 文件，多线程直接按偏移位置无锁落盘（macOS `pwrite` / Windows `seek_write`）。
-  - 下载完成瞬间原子 `rename` 成为最终文件，零合并等待。
-  - 支持 RFC 5987 UTF-8 文件名识别、同名智能重命名、令牌桶全局限速、系统与自定义 HTTP/SOCKS5 代理、SHA-256 校验。
+- **单 RTT 首流复用 + IDM 式动态二分窃取调度（`boltdl-core`）**
+  - 首包直接发起 `Range: bytes=0-` 探测并把存活响应流无缝移交首个分片线程，省去额外 `HEAD` 握手延迟，同时并发拉起多条 HTTP/1.1 连接跑满带宽。
+  - 空闲线程自动二分切分最慢分片（收尾阶段自适应下探至 128 KiB + 慢连接自动重连 + `429/503` 动态降并发），彻底消除 99% 长尾卡顿。
+- **双水位防坏块续传 + 双缓冲无锁定位写盘（告别 99% 合并卡顿）**
+  - 严格分离网络 `claimed` 与磁盘 `flushed` 双游标，配合 512 KiB Ping-Pong 双缓冲流水线定位落盘（macOS `pwrite` + 连续空间预留 / Windows `seek_write` + NTFS 稀疏文件），断网、强杀或 `Ctrl+C` 绝不产生全零坏块。
+  - 下载前自动预检磁盘剩余空间，完成瞬间原子 `rename` 零合并等待。
 
 ### 从源码构建
 

@@ -15,5 +15,8 @@ serde_json.workspace = true
 sha2.workspace = true
 url.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }

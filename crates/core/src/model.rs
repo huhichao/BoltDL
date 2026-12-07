@@ -1,5 +1,5 @@
 use crate::i18n::Language;
-use crate::storage::default_downloads_dir;
+use crate::storage::{default_downloads_dir, format_bytes_raw};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::PathBuf;
@@ -12,9 +12,52 @@ pub enum CoreError {
     InvalidUrl(String),
     Io(std::io::Error),
     Http(reqwest::Error),
+    HttpStatus {
+        status: u16,
+        url: String,
+        retry_after_secs: Option<u64>,
+    },
+    DiskFull {
+        available: u64,
+        required: u64,
+    },
     Protocol(String),
     NotFound(TaskId),
     State(String),
+}
+
+impl CoreError {
+    /// Fatal client errors where blind multi-retry only wastes time (except 408/429).
+    pub fn is_fatal_http(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus {
+                status: 400 | 401 | 403 | 404 | 405 | 407 | 410 | 451,
+                ..
+            } | Self::DiskFull { .. }
+                | Self::InvalidUrl(_)
+        )
+    }
+
+    /// Server rate-limiting or temporary overload where concurrency should step down.
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus {
+                status: 429 | 503,
+                ..
+            }
+        )
+    }
+
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::HttpStatus {
+                retry_after_secs, ..
+            } => *retry_after_secs,
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for CoreError {
@@ -23,6 +66,18 @@ impl fmt::Display for CoreError {
             Self::InvalidUrl(msg) => write!(f, "Invalid URL: {msg}"),
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::Http(err) => write!(f, "HTTP error: {err}"),
+            Self::HttpStatus { status, url, .. } => {
+                write!(f, "HTTP {status} ({url})")
+            }
+            Self::DiskFull {
+                available,
+                required,
+            } => write!(
+                f,
+                "Insufficient disk space: need {}, available {}",
+                format_bytes_raw(*required),
+                format_bytes_raw(*available)
+            ),
             Self::Protocol(msg) => write!(f, "Protocol error: {msg}"),
             Self::NotFound(id) => write!(f, "Task #{id} not found"),
             Self::State(msg) => write!(f, "State error: {msg}"),
@@ -68,7 +123,7 @@ impl TaskStatus {
     }
 }
 
-/// Half-open byte range `[start, end)` with progress offset `downloaded` relative to `start`.
+/// Half-open byte range `[start, end)` with disk-flushed offset `downloaded` relative to `start`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentProgress {
     pub id: usize,
@@ -100,6 +155,8 @@ pub struct DownloadTask {
     pub filename: String,
     #[serde(default)]
     pub custom_filename: bool,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
     pub save_dir: PathBuf,
     pub final_path: PathBuf,
     pub part_path: PathBuf,
@@ -205,12 +262,13 @@ impl Default for AppConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadRequest {
     pub url: String,
     pub save_dir: Option<PathBuf>,
     pub filename: Option<String>,
     pub connections: Option<usize>,
+    pub headers: Vec<(String, String)>,
 }
 
 impl DownloadRequest {
@@ -220,6 +278,7 @@ impl DownloadRequest {
             save_dir: None,
             filename: None,
             connections: None,
+            headers: Vec::new(),
         }
     }
 }

@@ -2,24 +2,32 @@ use crate::model::{
     now_unix_secs, AppConfig, CoreError, CoreResult, DownloadRequest, DownloadTask, EngineEvent,
     EngineSnapshot, SegmentProgress, TaskId, TaskStatus, ThemeMode,
 };
-use crate::probe::{probe_url, sanitize_filename};
-use crate::scheduler::DynamicScheduler;
-use crate::storage::{compute_sha256, deduplicate_path, default_data_dir, PositionalFile};
-use crate::store::{PersistedState, StateStore};
+use crate::probe::{
+    apply_custom_headers, open_initial_stream, parse_curl_command, parse_download_inputs,
+    sanitize_filename, status_error, validate_http_url,
+};
+use crate::scheduler::{DynamicScheduler, SegmentHandle};
+use crate::storage::{
+    check_disk_space, compute_sha256, deduplicate_path_with_reserved, default_data_dir,
+    part_path_for, PositionalFile,
+};
+use crate::store::{PartResumeMeta, PersistedState, StateStore};
 use reqwest::header::{IF_RANGE, RANGE};
-use reqwest::{Client, Proxy, StatusCode};
-use std::collections::HashMap;
+use reqwest::{Client, Proxy, Response, StatusCode};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, Notify};
-use url::Url;
 
-const USER_AGENT: &str = "BoltDL/0.1 (Fast Native Rust Downloader)";
-const WRITE_BUFFER_BYTES: usize = 256 * 1024; // 256 KiB per worker
-const MAX_SEGMENT_RETRIES: usize = 5;
+const USER_AGENT: &str = "BoltDL/0.2 (Fast Native Rust Downloader)";
+const WRITE_BUFFER_BYTES: usize = 512 * 1024; // 512 KiB per-buffer ping-pong double buffering
+const MAX_SEGMENT_RETRIES: usize = 8;
+const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+const STALL_CHECK_WINDOW: Duration = Duration::from_secs(8);
+const STALL_MIN_BPS: f64 = 4096.0; // < 4 KiB/s unthrottled for 8s triggers fresh reconnect
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseDecision {
@@ -38,6 +46,8 @@ struct TaskControl {
     stop_flag: AtomicBool,
     stop_reason: Mutex<Option<StopReason>>,
     notify: Notify,
+    done_notify: Notify,
+    finished: AtomicBool,
     bytes_counter: AtomicU64,
     scheduler: Mutex<Option<Arc<DynamicScheduler>>>,
 }
@@ -48,6 +58,8 @@ impl TaskControl {
             stop_flag: AtomicBool::new(false),
             stop_reason: Mutex::new(None),
             notify: Notify::new(),
+            done_notify: Notify::new(),
+            finished: AtomicBool::new(false),
             bytes_counter: AtomicU64::new(initial_bytes),
             scheduler: Mutex::new(None),
         }
@@ -66,11 +78,17 @@ impl TaskControl {
     fn reason(&self) -> Option<StopReason> {
         *self.stop_reason.lock().unwrap()
     }
+
+    fn mark_finished(&self) {
+        self.finished.store(true, Ordering::Release);
+        self.done_notify.notify_waiters();
+    }
 }
 
 struct RateLimiter {
     limit_bps: AtomicU64,
     state: Mutex<(Instant, f64)>,
+    changed: Notify,
 }
 
 impl RateLimiter {
@@ -78,38 +96,55 @@ impl RateLimiter {
         Self {
             limit_bps: AtomicU64::new(limit_bps),
             state: Mutex::new((Instant::now(), limit_bps as f64)),
+            changed: Notify::new(),
         }
+    }
+
+    fn is_limited(&self) -> bool {
+        self.limit_bps.load(Ordering::Acquire) > 0
     }
 
     fn set_limit(&self, bps: u64) {
         self.limit_bps.store(bps, Ordering::Release);
-        let mut st = self.state.lock().unwrap();
-        *st = (Instant::now(), (bps / 4) as f64);
+        {
+            let mut st = self.state.lock().unwrap();
+            *st = (Instant::now(), (bps / 4) as f64);
+        }
+        self.changed.notify_waiters();
     }
 
-    async fn acquire(&self, bytes: usize, ctrl: &TaskControl) {
-        let limit = self.limit_bps.load(Ordering::Acquire);
-        if limit == 0 || bytes == 0 {
-            return;
-        }
-        let wait = {
-            let mut st = self.state.lock().unwrap();
-            let now = Instant::now();
-            let elapsed = now.duration_since(st.0).as_secs_f64();
-            st.0 = now;
-            let cap = (limit as f64 * 0.5).max(bytes as f64);
-            st.1 = (st.1 + elapsed * limit as f64).min(cap);
-            st.1 -= bytes as f64;
-            if st.1 < 0.0 {
-                Duration::from_secs_f64((-st.1) / limit as f64)
-            } else {
-                Duration::ZERO
+    async fn acquire(&self, mut remaining_bytes: usize, ctrl: &TaskControl) {
+        while remaining_bytes > 0 && !ctrl.is_stopped() {
+            let limit = self.limit_bps.load(Ordering::Acquire);
+            if limit == 0 {
+                return;
             }
-        };
-        if !wait.is_zero() {
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = ctrl.notify.notified() => {}
+            // Acquire in bounded slices so low limits never stall a socket past TCP read_timeout.
+            let step_max = ((limit / 2) as usize).clamp(4096, 64 * 1024);
+            let chunk = remaining_bytes.min(step_max);
+            remaining_bytes -= chunk;
+
+            let wait = {
+                let mut st = self.state.lock().unwrap();
+                let now = Instant::now();
+                let elapsed = now.duration_since(st.0).as_secs_f64();
+                st.0 = now;
+                let cap = (limit as f64 * 0.5).max(chunk as f64);
+                st.1 = (st.1 + elapsed * limit as f64).min(cap);
+                st.1 -= chunk as f64;
+                if st.1 < 0.0 {
+                    Duration::from_secs_f64((-st.1) / limit as f64).min(Duration::from_secs(2))
+                } else {
+                    Duration::ZERO
+                }
+            };
+
+            if !wait.is_zero() {
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = self.changed.notified() => {}
+                    _ = ctrl.notify.notified() => return,
+                }
             }
         }
     }
@@ -118,7 +153,7 @@ impl RateLimiter {
 struct HttpClients {
     /// Dedicated HTTP/1.1 client for multi-segment parallel TCP Range downloads.
     h1: Client,
-    /// HTTP/2 + HTTP/1.1 client for probing and single-stream downloads.
+    /// HTTP/2 + HTTP/1.1 client for single-stream fallback downloads.
     auto: Client,
 }
 
@@ -148,6 +183,109 @@ impl HttpClients {
     }
 }
 
+// ---------- Ping-Pong Double-Buffered Disk Writer ----------
+
+struct InFlightWrite {
+    len: u64,
+    handle: tokio::task::JoinHandle<std::io::Result<Vec<u8>>>,
+}
+
+struct DoubleBufferWriter {
+    file: PositionalFile,
+    fill_buf: Vec<u8>,
+    spare_buf: Vec<u8>,
+    fill_offset: u64,
+    in_flight: Option<InFlightWrite>,
+}
+
+impl DoubleBufferWriter {
+    fn new(file: PositionalFile) -> Self {
+        Self {
+            file,
+            fill_buf: Vec::with_capacity(WRITE_BUFFER_BYTES),
+            spare_buf: Vec::with_capacity(WRITE_BUFFER_BYTES),
+            fill_offset: 0,
+            in_flight: None,
+        }
+    }
+
+    async fn push(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        mut on_flushed: impl FnMut(u64),
+    ) -> CoreResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if !self.fill_buf.is_empty() && self.fill_offset + self.fill_buf.len() as u64 != offset {
+            self.flush_current(&mut on_flushed).await?;
+        }
+        if self.fill_buf.is_empty() {
+            self.fill_offset = offset;
+        }
+        self.fill_buf.extend_from_slice(data);
+        if self.fill_buf.len() >= WRITE_BUFFER_BYTES {
+            self.flush_current(&mut on_flushed).await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_current(&mut self, on_flushed: &mut impl FnMut(u64)) -> CoreResult<()> {
+        if self.fill_buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(prev) = self.in_flight.take() {
+            let mut recycled = prev
+                .handle
+                .await
+                .map_err(|e| CoreError::State(e.to_string()))??;
+            on_flushed(prev.len);
+            recycled.clear();
+            self.spare_buf = recycled;
+        }
+
+        let mut next_fill = std::mem::take(&mut self.spare_buf);
+        if next_fill.capacity() < WRITE_BUFFER_BYTES {
+            next_fill.reserve(WRITE_BUFFER_BYTES - next_fill.capacity());
+        }
+        let to_write = std::mem::replace(&mut self.fill_buf, next_fill);
+        let len = to_write.len() as u64;
+        let off = self.fill_offset;
+        let f = self.file.clone();
+
+        let handle = tokio::task::spawn_blocking(move || {
+            f.write_all_at(off, &to_write)?;
+            Ok(to_write)
+        });
+        self.in_flight = Some(InFlightWrite { len, handle });
+        Ok(())
+    }
+
+    async fn finish(&mut self, mut on_flushed: impl FnMut(u64)) -> CoreResult<()> {
+        self.flush_current(&mut on_flushed).await?;
+        if let Some(prev) = self.in_flight.take() {
+            let mut recycled = prev
+                .handle
+                .await
+                .map_err(|e| CoreError::State(e.to_string()))??;
+            on_flushed(prev.len);
+            recycled.clear();
+            self.spare_buf = recycled;
+        }
+        Ok(())
+    }
+
+    /// Discards unwritten buffer immediately on Cancel while awaiting any already-spawned write
+    /// so every `Arc<File>` handle is closed before deleting `.boltdl.part`.
+    async fn abort_and_release(&mut self) {
+        self.fill_buf.clear();
+        if let Some(prev) = self.in_flight.take() {
+            let _ = prev.handle.await;
+        }
+    }
+}
+
 struct ManagerInner {
     store: StateStore,
     state: Mutex<PersistedState>,
@@ -156,6 +294,8 @@ struct ManagerInner {
     limiter: Arc<RateLimiter>,
     events: broadcast::Sender<EngineEvent>,
     wake_ticker: Notify,
+    save_notify: Notify,
+    dirty_seq: AtomicU64,
     rt_handle: tokio::runtime::Handle,
     _owned_rt: Option<tokio::runtime::Runtime>,
 }
@@ -166,41 +306,58 @@ pub struct DownloadManager {
 }
 
 impl DownloadManager {
-    /// Creates a manager backed by a lean 2-thread Tokio runtime (minimal RAM overhead).
+    /// Creates a persistent manager for the desktop app backed by an adaptive Tokio runtime.
     pub fn new() -> CoreResult<Self> {
         Self::with_data_dir(default_data_dir())
     }
 
-    pub fn with_data_dir(data_dir: PathBuf) -> CoreResult<Self> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(8)
-            .thread_name("boltdl-io")
-            .enable_all()
-            .build()
-            .map_err(CoreError::Io)?;
+    /// Creates an isolated ephemeral manager for `boltdl-cli` (never touches Desktop `state.json`,
+    /// while persisting per-file `.boltdl.part.meta` sidecars for seamless `Ctrl+C` resume).
+    pub fn new_ephemeral() -> CoreResult<Self> {
+        let rt = Self::build_default_runtime()?;
         let handle = rt.handle().clone();
-        Self::init_internal(data_dir, handle, Some(rt))
+        Self::init_internal(StateStore::ephemeral(), handle, Some(rt))
+    }
+
+    pub fn with_data_dir(data_dir: PathBuf) -> CoreResult<Self> {
+        let rt = Self::build_default_runtime()?;
+        let handle = rt.handle().clone();
+        Self::init_internal(StateStore::new(&data_dir), handle, Some(rt))
     }
 
     /// Creates a manager attached to an existing Tokio runtime (useful in async CLI/tests).
     pub fn with_runtime(data_dir: PathBuf, rt_handle: tokio::runtime::Handle) -> CoreResult<Self> {
-        Self::init_internal(data_dir, rt_handle, None)
+        Self::init_internal(StateStore::new(&data_dir), rt_handle, None)
+    }
+
+    pub fn with_ephemeral_runtime(rt_handle: tokio::runtime::Handle) -> CoreResult<Self> {
+        Self::init_internal(StateStore::ephemeral(), rt_handle, None)
+    }
+
+    fn build_default_runtime() -> CoreResult<tokio::runtime::Runtime> {
+        // Keep 2 lean I/O threads to preserve ~4.1 MB RAM & ~5 ms cold startup;
+        // blocking disk writes scale lazily on demand via `spawn_blocking`.
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(32)
+            .thread_name("boltdl-io")
+            .enable_all()
+            .build()
+            .map_err(CoreError::Io)
     }
 
     fn init_internal(
-        data_dir: PathBuf,
+        store: StateStore,
         rt_handle: tokio::runtime::Handle,
         owned_rt: Option<tokio::runtime::Runtime>,
     ) -> CoreResult<Self> {
-        let store = StateStore::new(&data_dir);
         let persisted = store.load();
         let clients = Arc::new(
             HttpClients::build(persisted.config.proxy_url.as_deref())
                 .or_else(|_| HttpClients::build(None))?,
         );
         let limiter = Arc::new(RateLimiter::new(persisted.config.speed_limit_bps));
-        let (events, _) = broadcast::channel(128);
+        let (events, _) = broadcast::channel(256);
 
         let inner = Arc::new(ManagerInner {
             store,
@@ -210,13 +367,48 @@ impl DownloadManager {
             limiter,
             events,
             wake_ticker: Notify::new(),
-            rt_handle: rt_handle.clone(),
+            save_notify: Notify::new(),
+            dirty_seq: AtomicU64::new(0),
+            rt_handle,
             _owned_rt: owned_rt,
         });
 
         let mgr = Self { inner };
+        mgr.spawn_persistence_worker();
         mgr.spawn_telemetry_loop();
         Ok(mgr)
+    }
+
+    /// Marks state dirty so the background persistence worker writes `state.json` off-lock.
+    fn schedule_persist(&self) {
+        if self.inner.store.is_persistent() {
+            self.inner.dirty_seq.fetch_add(1, Ordering::Release);
+            self.inner.save_notify.notify_one();
+        }
+    }
+
+    fn spawn_persistence_worker(&self) {
+        if !self.inner.store.is_persistent() {
+            return;
+        }
+        let inner = self.inner.clone();
+        let rt = inner.rt_handle.clone();
+        rt.spawn(async move {
+            let mut saved_seq = 0u64;
+            loop {
+                let cur = inner.dirty_seq.load(Ordering::Acquire);
+                if cur == saved_seq {
+                    inner.save_notify.notified().await;
+                    // Coalesce burst mutations within a 25ms window into a single atomic disk write.
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+                saved_seq = inner.dirty_seq.load(Ordering::Acquire);
+                let snapshot_clone = inner.state.lock().unwrap().clone();
+                let store = inner.store.clone();
+                let _ = tokio::task::spawn_blocking(move || store.save(&snapshot_clone)).await;
+            }
+        });
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
@@ -251,8 +443,8 @@ impl DownloadManager {
         {
             let mut st = self.inner.state.lock().unwrap();
             st.config = new_cfg;
-            let _ = self.inner.store.save(&st);
         }
+        self.schedule_persist();
 
         let _ = self.inner.events.send(EngineEvent::ConfigUpdated);
         let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
@@ -335,14 +527,22 @@ impl DownloadManager {
             .cloned()
     }
 
-    pub fn add_download(&self, req: DownloadRequest) -> CoreResult<TaskId> {
-        let trimmed = req.url.trim();
-        let parsed = Url::parse(trimmed).map_err(|e| CoreError::InvalidUrl(e.to_string()))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(CoreError::InvalidUrl(
-                "Only http:// and https:// URLs are supported".to_string(),
-            ));
+    pub fn add_download(&self, mut req: DownloadRequest) -> CoreResult<TaskId> {
+        // Transparently unpack if caller passed a `curl ...` command string in `req.url`.
+        if let Some(parsed_curl) = parse_curl_command(&req.url) {
+            req.url = parsed_curl.url;
+            if req.filename.is_none() {
+                req.filename = parsed_curl.filename;
+            }
+            let mut merged = parsed_curl.headers;
+            for (k, v) in req.headers {
+                crate::probe::upsert_header(&mut merged, k, v);
+            }
+            req.headers = merged;
         }
+
+        let trimmed = req.url.trim().to_string();
+        let parsed = validate_http_url(&trimmed)?;
 
         let id = {
             let mut st = self.inner.state.lock().unwrap();
@@ -374,41 +574,96 @@ impl DownloadManager {
                 .unwrap_or(st.config.default_connections)
                 .clamp(1, 32);
 
-            let (final_path, part_path) = deduplicate_path(&save_dir, &initial_name);
-            let final_name = final_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or(initial_name);
+            let reserved = collect_reserved_paths(&st.tasks, None);
 
-            let task = DownloadTask {
-                id,
-                url: trimmed.to_string(),
-                final_url: None,
-                filename: final_name,
-                custom_filename: has_custom_name,
-                save_dir,
-                final_path,
-                part_path,
-                total_size: None,
-                downloaded_bytes: 0,
-                supports_range: false,
-                etag: None,
-                last_modified: None,
-                connections,
-                active_workers: 0,
-                status: TaskStatus::Queued,
-                segments: Vec::new(),
-                speed_bps: 0,
-                eta_secs: None,
-                created_at: now_unix_secs(),
-                completed_at: None,
-                sha256: None,
+            // In ephemeral CLI mode, check if an interrupted `.boltdl.part` + `.meta` for this URL
+            // already exists on disk so re-running the same CLI command seamlessly resumes!
+            let direct_final = save_dir.join(&initial_name);
+            let direct_part = part_path_for(&direct_final);
+            let resumed_sidecar = if !self.inner.store.is_persistent()
+                && !reserved.contains(&direct_part)
+                && direct_part.exists()
+            {
+                PartResumeMeta::load(&direct_part).filter(|m| {
+                    m.url == trimmed
+                        || m.final_url.as_deref() == Some(trimmed.as_str())
+                        || has_custom_name
+                })
+            } else {
+                None
             };
+
+            let task = if let Some(meta) = resumed_sidecar {
+                let downloaded: u64 = meta.segments.iter().map(|s| s.downloaded).sum();
+                let mut merged_headers = meta.headers;
+                for (k, v) in req.headers {
+                    crate::probe::upsert_header(&mut merged_headers, k, v);
+                }
+                DownloadTask {
+                    id,
+                    url: trimmed,
+                    final_url: meta.final_url,
+                    filename: initial_name,
+                    custom_filename: has_custom_name,
+                    headers: merged_headers,
+                    save_dir,
+                    final_path: direct_final,
+                    part_path: direct_part,
+                    total_size: meta.total_size,
+                    downloaded_bytes: downloaded,
+                    supports_range: meta.supports_range,
+                    etag: meta.etag,
+                    last_modified: meta.last_modified,
+                    connections,
+                    active_workers: 0,
+                    status: TaskStatus::Queued,
+                    segments: meta.segments,
+                    speed_bps: 0,
+                    eta_secs: None,
+                    created_at: now_unix_secs(),
+                    completed_at: None,
+                    sha256: None,
+                }
+            } else {
+                let (final_path, part_path) =
+                    deduplicate_path_with_reserved(&save_dir, &initial_name, &reserved);
+                let final_name = final_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or(initial_name);
+
+                DownloadTask {
+                    id,
+                    url: trimmed,
+                    final_url: None,
+                    filename: final_name,
+                    custom_filename: has_custom_name,
+                    headers: req.headers,
+                    save_dir,
+                    final_path,
+                    part_path,
+                    total_size: None,
+                    downloaded_bytes: 0,
+                    supports_range: false,
+                    etag: None,
+                    last_modified: None,
+                    connections,
+                    active_workers: 0,
+                    status: TaskStatus::Queued,
+                    segments: Vec::new(),
+                    speed_bps: 0,
+                    eta_secs: None,
+                    created_at: now_unix_secs(),
+                    completed_at: None,
+                    sha256: None,
+                }
+            };
+
             st.tasks.insert(0, task);
-            let _ = self.inner.store.save(&st);
             id
         };
 
+        self.schedule_persist();
         let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
         self.pump_queue();
         Ok(id)
@@ -421,26 +676,69 @@ impl DownloadManager {
         filename_if_single: Option<String>,
         connections: Option<usize>,
     ) -> Vec<CoreResult<TaskId>> {
-        let urls: Vec<&str> = raw_text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        let is_single = urls.len() == 1;
-        urls.into_iter()
-            .map(|u| {
-                self.add_download(DownloadRequest {
-                    url: u.to_string(),
-                    save_dir: save_dir.clone(),
-                    filename: if is_single {
-                        filename_if_single.clone()
-                    } else {
-                        None
-                    },
-                    connections,
-                })
-            })
+        self.add_batch_with_headers(raw_text, &[], save_dir, filename_if_single, connections)
+    }
+
+    pub fn add_batch_with_headers(
+        &self,
+        raw_text: &str,
+        extra_headers: &[(String, String)],
+        save_dir: Option<PathBuf>,
+        filename_if_single: Option<String>,
+        connections: Option<usize>,
+    ) -> Vec<CoreResult<TaskId>> {
+        let requests = parse_download_inputs(
+            raw_text,
+            extra_headers,
+            save_dir,
+            filename_if_single,
+            connections,
+        );
+        requests
+            .into_iter()
+            .map(|req| self.add_download(req))
             .collect()
+    }
+
+    /// Updates a paused/failed task's URL (and optional cURL headers) so expired signed links
+    /// can seamlessly resume without losing already downloaded `.boltdl.part` segments!
+    pub fn update_task_url(&self, id: TaskId, raw_input: &str) -> CoreResult<()> {
+        let (new_url, curl_headers) = if let Some(c) = parse_curl_command(raw_input) {
+            (c.url, c.headers)
+        } else {
+            (raw_input.trim().to_string(), Vec::new())
+        };
+        validate_http_url(&new_url)?;
+
+        if let Some(ctrl) = self.inner.controls.lock().unwrap().get(&id).cloned() {
+            ctrl.request_stop(StopReason::Pause);
+        }
+
+        let should_resume = {
+            let mut st = self.inner.state.lock().unwrap();
+            let task = st
+                .tasks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .ok_or(CoreError::NotFound(id))?;
+            task.url = new_url.clone();
+            task.final_url = Some(new_url);
+            for (k, v) in curl_headers {
+                crate::probe::upsert_header(&mut task.headers, k, v);
+            }
+            let auto_resume = !matches!(task.status, TaskStatus::Completed | TaskStatus::Canceled);
+            if auto_resume {
+                task.status = TaskStatus::Queued;
+            }
+            auto_resume
+        };
+
+        self.schedule_persist();
+        let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+        if should_resume {
+            self.pump_queue();
+        }
+        Ok(())
     }
 
     pub fn pause(&self, id: TaskId) -> CoreResult<()> {
@@ -459,9 +757,9 @@ impl DownloadManager {
                 task.speed_bps = 0;
                 task.eta_secs = None;
                 task.active_workers = 0;
-                let _ = self.inner.store.save(&st);
             }
         }
+        self.schedule_persist();
         let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
         self.pump_queue();
         Ok(())
@@ -480,18 +778,23 @@ impl DownloadManager {
                 TaskStatus::Paused | TaskStatus::Failed(_) | TaskStatus::Canceled
             ) {
                 task.status = TaskStatus::Queued;
-                let _ = self.inner.store.save(&st);
             }
         }
+        self.schedule_persist();
         let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
         self.pump_queue();
         Ok(())
     }
 
     pub fn cancel(&self, id: TaskId) -> CoreResult<()> {
-        if let Some(ctrl) = self.inner.controls.lock().unwrap().get(&id).cloned() {
+        let was_running = if let Some(ctrl) = self.inner.controls.lock().unwrap().get(&id).cloned()
+        {
             ctrl.request_stop(StopReason::Cancel);
-        }
+            true
+        } else {
+            false
+        };
+
         let part_to_remove = {
             let mut st = self.inner.state.lock().unwrap();
             let task = st
@@ -505,20 +808,28 @@ impl DownloadManager {
             task.active_workers = 0;
             task.downloaded_bytes = 0;
             task.segments.clear();
-            let part = task.part_path.clone();
-            let _ = self.inner.store.save(&st);
-            part
+            task.part_path.clone()
         };
-        let _ = fs::remove_file(part_to_remove);
+        self.schedule_persist();
+
+        PartResumeMeta::remove(&part_to_remove);
+        if !was_running {
+            let _ = fs::remove_file(&part_to_remove);
+        }
         let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
         self.pump_queue();
         Ok(())
     }
 
     pub fn remove(&self, id: TaskId, delete_file: bool) -> CoreResult<()> {
-        if let Some(ctrl) = self.inner.controls.lock().unwrap().remove(&id) {
-            ctrl.request_stop(StopReason::Cancel);
-        }
+        let was_running =
+            if let Some(ctrl) = self.inner.controls.lock().unwrap().get(&id).cloned() {
+                ctrl.request_stop(StopReason::Cancel);
+                true
+            } else {
+                false
+            };
+
         let removed = {
             let mut st = self.inner.state.lock().unwrap();
             let pos = st
@@ -526,12 +837,15 @@ impl DownloadManager {
                 .iter()
                 .position(|t| t.id == id)
                 .ok_or(CoreError::NotFound(id))?;
-            let task = st.tasks.remove(pos);
-            let _ = self.inner.store.save(&st);
-            task
+            st.tasks.remove(pos)
         };
+        self.schedule_persist();
+
+        PartResumeMeta::remove(&removed.part_path);
         if !matches!(removed.status, TaskStatus::Completed) {
-            let _ = fs::remove_file(&removed.part_path);
+            if !was_running {
+                let _ = fs::remove_file(&removed.part_path);
+            }
         } else if delete_file {
             let _ = fs::remove_file(&removed.final_path);
         }
@@ -573,34 +887,51 @@ impl DownloadManager {
             let mut st = self.inner.state.lock().unwrap();
             st.tasks
                 .retain(|t| !matches!(t.status, TaskStatus::Completed | TaskStatus::Canceled));
-            let _ = self.inner.store.save(&st);
         }
+        self.schedule_persist();
         let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
     }
 
     pub fn verify_sha256(&self, id: TaskId) -> CoreResult<String> {
-        let path = {
-            let st = self.inner.state.lock().unwrap();
-            let t = st
-                .tasks
-                .iter()
-                .find(|t| t.id == id)
-                .ok_or(CoreError::NotFound(id))?;
-            t.final_path.clone()
-        };
+        let path = self.task_final_path(id)?;
         let hash = compute_sha256(&path)?;
-        {
-            let mut st = self.inner.state.lock().unwrap();
-            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
-                t.sha256 = Some(hash.clone());
-                let _ = self.inner.store.save(&st);
-            }
-        }
-        let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+        self.record_sha256(id, &hash);
         Ok(hash)
     }
 
-    pub fn shutdown(&self) {
+    /// Off-main-thread SHA-256 verification so multi-GB files never freeze Desktop UI.
+    pub async fn verify_sha256_async(&self, id: TaskId) -> CoreResult<String> {
+        let path = self.task_final_path(id)?;
+        let hash = tokio::task::spawn_blocking(move || compute_sha256(&path))
+            .await
+            .map_err(|e| CoreError::State(e.to_string()))??;
+        self.record_sha256(id, &hash);
+        Ok(hash)
+    }
+
+    fn task_final_path(&self, id: TaskId) -> CoreResult<PathBuf> {
+        let st = self.inner.state.lock().unwrap();
+        let t = st
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or(CoreError::NotFound(id))?;
+        Ok(t.final_path.clone())
+    }
+
+    fn record_sha256(&self, id: TaskId, hash: &str) {
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                t.sha256 = Some(hash.to_string());
+            }
+        }
+        self.schedule_persist();
+        let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+    }
+
+    /// Gracefully stops active workers, awaits disk buffer flushes, and saves final state.
+    pub async fn shutdown_async(&self) {
         let ctrls: Vec<Arc<TaskControl>> = self
             .inner
             .controls
@@ -609,25 +940,91 @@ impl DownloadManager {
             .values()
             .cloned()
             .collect();
-        for c in ctrls {
+
+        for c in &ctrls {
             c.request_stop(StopReason::Pause);
         }
-        // Brief pause so workers flush their in-memory buffers before saving final state.
-        std::thread::sleep(Duration::from_millis(80));
-        let mut st = self.inner.state.lock().unwrap();
-        for t in &mut st.tasks {
-            if t.status.is_active() {
-                t.status = TaskStatus::Paused;
-                t.speed_bps = 0;
-                t.eta_secs = None;
-                t.active_workers = 0;
+
+        let wait_all = async {
+            for c in &ctrls {
+                while !c.finished.load(Ordering::Acquire) {
+                    c.done_notify.notified().await;
+                }
             }
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(1500), wait_all).await;
+
+        let snapshot_to_save = {
+            let mut st = self.inner.state.lock().unwrap();
+            for t in &mut st.tasks {
+                if t.status.is_active() {
+                    t.status = TaskStatus::Paused;
+                    t.speed_bps = 0;
+                    t.eta_secs = None;
+                    t.active_workers = 0;
+                }
+                if !self.inner.store.is_persistent()
+                    && matches!(t.status, TaskStatus::Paused)
+                    && !t.segments.is_empty()
+                {
+                    let _ = PartResumeMeta::from_task(t).save(&t.part_path);
+                }
+            }
+            st.clone()
+        };
+        let _ = self.inner.store.save(&snapshot_to_save);
+    }
+
+    pub fn shutdown(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            let handle = self.inner.rt_handle.clone();
+            handle.block_on(self.shutdown_async());
+        } else {
+            tokio::task::block_in_place(|| {
+                let ctrls: Vec<Arc<TaskControl>> = self
+                    .inner
+                    .controls
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .cloned()
+                    .collect();
+                for c in &ctrls {
+                    c.request_stop(StopReason::Pause);
+                }
+                let deadline = Instant::now() + Duration::from_millis(1200);
+                while Instant::now() < deadline
+                    && ctrls.iter().any(|c| !c.finished.load(Ordering::Acquire))
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let snapshot_to_save = {
+                    let mut st = self.inner.state.lock().unwrap();
+                    for t in &mut st.tasks {
+                        if t.status.is_active() {
+                            t.status = TaskStatus::Paused;
+                            t.speed_bps = 0;
+                            t.eta_secs = None;
+                            t.active_workers = 0;
+                        }
+                    }
+                    st.clone()
+                };
+                let _ = self.inner.store.save(&snapshot_to_save);
+            });
         }
-        let _ = self.inner.store.save(&st);
     }
 
     fn pump_queue(&self) {
         let to_start: Vec<TaskId> = {
+            let running_ctrls: HashSet<TaskId> = self
+                .inner
+                .controls
+                .lock()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect();
             let mut st = self.inner.state.lock().unwrap();
             let max_concurrent = st.config.max_concurrent_tasks.max(1);
             let running = st
@@ -641,11 +1038,13 @@ impl DownloadManager {
             }
             let mut ids = Vec::new();
             // Start oldest queued tasks first (tasks are stored newest-first).
+            // Skip any task whose previous control handle is still flushing/stopping (`running_ctrls`);
+            // its cleanup block will call `pump_queue()` as soon as the handle exits!
             for t in st.tasks.iter_mut().rev() {
                 if ids.len() >= available {
                     break;
                 }
-                if matches!(t.status, TaskStatus::Queued) {
+                if matches!(t.status, TaskStatus::Queued) && !running_ctrls.contains(&t.id) {
                     t.status = TaskStatus::Probing;
                     ids.push(t.id);
                 }
@@ -673,30 +1072,33 @@ impl DownloadManager {
 
         self.inner.rt_handle.spawn(async move {
             let outcome = mgr.run_task(id, ctrl.clone()).await;
-            mgr.inner.controls.lock().unwrap().remove(&id);
+            {
+                let mut ctrls = mgr.inner.controls.lock().unwrap();
+                if ctrls.get(&id).is_some_and(|c| Arc::ptr_eq(c, &ctrl)) {
+                    ctrls.remove(&id);
+                }
+            }
+            ctrl.mark_finished();
 
-            match outcome {
-                Ok(()) => {}
-                Err(err) => {
-                    if !ctrl.is_stopped() {
-                        let msg = err.to_string();
-                        {
-                            let mut st = mgr.inner.state.lock().unwrap();
-                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
-                                if !matches!(t.status, TaskStatus::Paused | TaskStatus::Canceled) {
-                                    t.status = TaskStatus::Failed(msg.clone());
-                                    t.speed_bps = 0;
-                                    t.eta_secs = None;
-                                    t.active_workers = 0;
-                                }
+            if let Err(err) = outcome {
+                if !ctrl.is_stopped() {
+                    let msg = err.to_string();
+                    {
+                        let mut st = mgr.inner.state.lock().unwrap();
+                        if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                            if !matches!(t.status, TaskStatus::Paused | TaskStatus::Canceled) {
+                                t.status = TaskStatus::Failed(msg.clone());
+                                t.speed_bps = 0;
+                                t.eta_secs = None;
+                                t.active_workers = 0;
                             }
-                            let _ = mgr.inner.store.save(&st);
                         }
-                        let _ = mgr
-                            .inner
-                            .events
-                            .send(EngineEvent::TaskFailed { id, error: msg });
                     }
+                    mgr.schedule_persist();
+                    let _ = mgr
+                        .inner
+                        .events
+                        .send(EngineEvent::TaskFailed { id, error: msg });
                 }
             }
 
@@ -719,87 +1121,125 @@ impl DownloadManager {
 
         let clients = self.inner.clients.lock().unwrap().clone();
 
-        // Check if we can seamlessly resume existing multi-segment state.
+        // Check if we can seamlessly resume existing multi-segment state without an extra probe RTT.
         let can_resume_segments = task.supports_range
             && task.total_size.is_some()
             && !task.segments.is_empty()
             && task.part_path.exists();
 
-        let (final_url, total_size, supports_range, etag, last_modified, part_path, final_path, saved_segments) =
-            if can_resume_segments {
-                (
-                    task.final_url.clone().unwrap_or_else(|| task.url.clone()),
-                    task.total_size,
-                    true,
-                    task.etag.clone(),
-                    task.last_modified.clone(),
-                    task.part_path.clone(),
-                    task.final_path.clone(),
-                    Some(task.segments.clone()),
-                )
-            } else {
-                // Probe metadata.
-                let probe = tokio::select! {
-                    res = probe_url(&clients.auto, &task.url) => res?,
-                    _ = ctrl.notify.notified() => return Ok(()),
-                };
-
-                if ctrl.is_stopped() {
-                    return Ok(());
-                }
-
-                // Refine filename if server provided a better one via Content-Disposition or redirect.
-                let (new_final_path, new_part_path, new_filename) = {
-                    let existing_dir = task.save_dir.clone();
-                    let target_name = if task.custom_filename || probe.filename.is_empty() {
-                        task.filename.clone()
-                    } else {
-                        probe.filename.clone()
-                    };
-                    let (fp, pp) = deduplicate_path(&existing_dir, &target_name);
-                    let fname = fp
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or(target_name);
-                    (fp, pp, fname)
-                };
-
-                {
-                    let mut st = self.inner.state.lock().unwrap();
-                    if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
-                        t.final_url = Some(probe.final_url.clone());
-                        t.total_size = probe.total_size;
-                        t.supports_range = probe.supports_range;
-                        t.etag = probe.etag.clone();
-                        t.last_modified = probe.last_modified.clone();
-                        t.filename = new_filename;
-                        t.final_path = new_final_path.clone();
-                        t.part_path = new_part_path.clone();
-                        t.downloaded_bytes = 0;
-                        t.segments.clear();
-                        let _ = self.inner.store.save(&st);
-                    }
-                }
-                ctrl.bytes_counter.store(0, Ordering::Release);
-                let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
-
-                (
-                    probe.final_url,
-                    probe.total_size,
-                    probe.supports_range,
-                    probe.etag,
-                    probe.last_modified,
-                    new_part_path,
-                    new_final_path,
-                    None,
-                )
+        let (
+            final_url,
+            total_size,
+            supports_range,
+            etag,
+            last_modified,
+            part_path,
+            final_path,
+            saved_segments,
+            initial_resp,
+        ) = if can_resume_segments {
+            if let Some(total) = task.total_size {
+                let remaining = total.saturating_sub(task.downloaded_bytes);
+                check_disk_space(&task.save_dir, remaining)?;
+            }
+            (
+                task.final_url.clone().unwrap_or_else(|| task.url.clone()),
+                task.total_size,
+                true,
+                task.etag.clone(),
+                task.last_modified.clone(),
+                task.part_path.clone(),
+                task.final_path.clone(),
+                Some(task.segments.clone()),
+                None,
+            )
+        } else {
+            // Single-RTT stream open: discovers metadata AND yields live byte-0 response stream!
+            let init = tokio::select! {
+                res = open_initial_stream(&clients.h1, &clients.auto, &task.url, &task.headers) => res?,
+                _ = ctrl.notify.notified() => return Ok(()),
             };
+
+            if ctrl.is_stopped() {
+                if ctrl.reason() == Some(StopReason::Cancel) {
+                    let _ = fs::remove_file(&task.part_path);
+                    PartResumeMeta::remove(&task.part_path);
+                }
+                return Ok(());
+            }
+
+            let probe = init.probe;
+            if let Some(total) = probe.total_size {
+                check_disk_space(&task.save_dir, total)?;
+            }
+
+            let (new_final_path, new_part_path, new_filename) = {
+                let mut st = self.inner.state.lock().unwrap();
+                let reserved = collect_reserved_paths(&st.tasks, Some(id));
+                let existing_dir = task.save_dir.clone();
+                let target_name = if task.custom_filename || probe.filename.is_empty() {
+                    task.filename.clone()
+                } else {
+                    probe.filename.clone()
+                };
+                let (fp, pp) = if target_name == task.filename
+                    && !task.final_path.exists()
+                    && !reserved.contains(&task.final_path)
+                    && !reserved.contains(&task.part_path)
+                {
+                    (task.final_path.clone(), task.part_path.clone())
+                } else {
+                    if task.part_path.exists() && !reserved.contains(&task.part_path) {
+                        let _ = fs::remove_file(&task.part_path);
+                    }
+                    deduplicate_path_with_reserved(&existing_dir, &target_name, &reserved)
+                };
+                let fname = fp
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or(target_name);
+
+                if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                    t.final_url = Some(probe.final_url.clone());
+                    t.total_size = probe.total_size;
+                    t.supports_range = probe.supports_range;
+                    t.etag = probe.etag.clone();
+                    t.last_modified = probe.last_modified.clone();
+                    t.filename = fname.clone();
+                    t.final_path = fp.clone();
+                    t.part_path = pp.clone();
+                    t.downloaded_bytes = 0;
+                    t.segments.clear();
+                }
+                (fp, pp, fname)
+            };
+            let _ = new_filename;
+            self.schedule_persist();
+            ctrl.bytes_counter.store(0, Ordering::Release);
+            let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+
+            (
+                probe.final_url,
+                probe.total_size,
+                probe.supports_range,
+                probe.etag,
+                probe.last_modified,
+                new_part_path,
+                new_final_path,
+                None,
+                init.response,
+            )
+        };
 
         // Transition status to Downloading.
         {
             let mut st = self.inner.state.lock().unwrap();
             if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
                 if ctrl.is_stopped() {
+                    if ctrl.reason() == Some(StopReason::Cancel) {
+                        let _ = fs::remove_file(&part_path);
+                        PartResumeMeta::remove(&part_path);
+                    }
                     return Ok(());
                 }
                 t.status = TaskStatus::Downloading;
@@ -807,109 +1247,178 @@ impl DownloadManager {
         }
         let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
 
-        // Decide multi-segment vs single-stream.
-        let use_multi = supports_range
-            && total_size.map(|s| s >= min_split_bytes).unwrap_or(false)
-            && task.connections > 1;
-
-        if use_multi {
-            let total = total_size.unwrap();
-            let file = PositionalFile::open_or_create(&part_path, Some(total))?;
-            let scheduler = Arc::new(match saved_segments {
-                Some(ref segs) => DynamicScheduler::from_saved(segs, min_split_bytes),
-                None => DynamicScheduler::new(total, task.connections, min_split_bytes),
-            });
-            ctrl.bytes_counter
-                .store(scheduler.downloaded_bytes(), Ordering::Release);
-            *ctrl.scheduler.lock().unwrap() = Some(scheduler.clone());
-
-            let worker_count = task.connections.clamp(1, 32);
-            let mut join_set = tokio::task::JoinSet::new();
-            let fallback_single = Arc::new(AtomicBool::new(false));
-            let if_range = etag.or(last_modified);
-
-            for _ in 0..worker_count {
-                let client = clients.h1.clone();
-                let url = final_url.clone();
-                let sched = scheduler.clone();
-                let file = file.clone();
-                let ctrl = ctrl.clone();
-                let limiter = self.inner.limiter.clone();
-                let fallback = fallback_single.clone();
-                let if_range = if_range.clone();
-
-                join_set.spawn(async move {
-                    run_segment_worker(client, url, if_range, sched, file, ctrl, limiter, fallback)
-                        .await
-                });
-            }
-
-            let mut first_err: Option<CoreError> = None;
-            while let Some(res) = join_set.join_next().await {
-                match res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                    Err(join_err) => {
-                        if first_err.is_none() {
-                            first_err = Some(CoreError::State(join_err.to_string()));
-                        }
-                    }
-                }
-            }
-
-            // Persist latest segment state before checking stop/error.
-            let final_segs = scheduler.snapshot();
-            let final_downloaded = scheduler.downloaded_bytes();
-            {
-                let mut st = self.inner.state.lock().unwrap();
-                if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
-                    t.segments = final_segs;
-                    t.downloaded_bytes = final_downloaded;
-                    t.active_workers = 0;
-                }
-                let _ = self.inner.store.save(&st);
-            }
-
-            if ctrl.is_stopped() {
-                if ctrl.reason() == Some(StopReason::Cancel) {
-                    let _ = fs::remove_file(&part_path);
-                }
-                return Ok(());
-            }
-
-            // If server rejected Range mid-flight with 200 OK, cleanly fall back to single-stream!
-            if fallback_single.load(Ordering::Acquire) {
-                ctrl.bytes_counter.store(0, Ordering::Release);
-                *ctrl.scheduler.lock().unwrap() = None;
-                self.run_single_stream(id, &clients.auto, &final_url, &part_path, &ctrl)
-                    .await?;
-            } else if !scheduler.is_all_done() {
-                return Err(first_err.unwrap_or_else(|| {
-                    CoreError::Protocol("Download stopped before all segments completed".into())
-                }));
-            } else {
-                let file_sync = file.clone();
-                tokio::task::spawn_blocking(move || file_sync.sync_data())
-                    .await
-                    .map_err(|e| CoreError::State(e.to_string()))??;
-            }
+        if total_size == Some(0) {
+            drop(initial_resp);
+            let _ = PositionalFile::open_or_create(&part_path, Some(0), true)?;
         } else {
-            // Single-stream path (small files or servers without Range support).
-            self.run_single_stream(id, &clients.auto, &final_url, &part_path, &ctrl)
-                .await?;
-            if ctrl.is_stopped() {
-                if ctrl.reason() == Some(StopReason::Cancel) {
-                    let _ = fs::remove_file(&part_path);
+            let use_multi = supports_range
+                && total_size.map(|s| s >= min_split_bytes).unwrap_or(false)
+                && task.connections > 1;
+
+            if use_multi {
+                let total = total_size.unwrap();
+                let file = PositionalFile::open_or_create(&part_path, Some(total), false)?;
+                let scheduler = Arc::new(match saved_segments {
+                    Some(ref segs) => DynamicScheduler::from_saved(segs, min_split_bytes),
+                    None => DynamicScheduler::new(total, task.connections, min_split_bytes),
+                });
+                ctrl.bytes_counter
+                    .store(scheduler.downloaded_bytes(), Ordering::Release);
+                *ctrl.scheduler.lock().unwrap() = Some(scheduler.clone());
+
+                // Hand off the already-open byte-0 stream straight to Worker 0 (zero extra RTT!).
+                let mut seed_worker0: Option<(Arc<SegmentHandle>, Response)> = None;
+                if let Some(resp0) = initial_resp {
+                    if let Some(seg0) = scheduler.acquire_work() {
+                        if seg0.current_range().0 == 0 {
+                            seed_worker0 = Some((seg0, resp0));
+                        } else {
+                            scheduler.release_work(&seg0, true);
+                        }
+                    }
                 }
-                return Ok(());
+
+                let worker_count = task.connections.clamp(1, 32);
+                let alive_workers = Arc::new(AtomicUsize::new(worker_count));
+                let fallback_single = Arc::new(AtomicBool::new(false));
+                let fatal_abort = Arc::new(AtomicBool::new(false));
+                let if_range = etag.or(last_modified);
+                let headers = task.headers.clone();
+
+                let mut join_set = tokio::task::JoinSet::new();
+                for idx in 0..worker_count {
+                    let seed = if idx == 0 { seed_worker0.take() } else { None };
+                    let client = clients.h1.clone();
+                    let url = final_url.clone();
+                    let if_range = if_range.clone();
+                    let hdrs = headers.clone();
+                    let sched = scheduler.clone();
+                    let file = file.clone();
+                    let ctrl = ctrl.clone();
+                    let limiter = self.inner.limiter.clone();
+                    let fallback = fallback_single.clone();
+                    let fatal = fatal_abort.clone();
+                    let alive = alive_workers.clone();
+
+                    join_set.spawn(async move {
+                        run_segment_worker(
+                            client, url, if_range, hdrs, seed, sched, file, ctrl, limiter,
+                            fallback, fatal, alive,
+                        )
+                        .await
+                    });
+                }
+                // Drop run_task's own `PositionalFile` handle only after syncing or before unlink!
+                let mut first_err: Option<CoreError> = None;
+                while let Some(res) = join_set.join_next().await {
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                        Err(join_err) => {
+                            if first_err.is_none() {
+                                first_err = Some(CoreError::State(join_err.to_string()));
+                            }
+                        }
+                    }
+                }
+
+                // Persist confirmed disk-flushed segment state.
+                let final_segs = scheduler.snapshot();
+                let final_downloaded = scheduler.downloaded_bytes();
+                {
+                    let mut st = self.inner.state.lock().unwrap();
+                    if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                        if ctrl.reason() != Some(StopReason::Cancel) {
+                            t.segments = final_segs;
+                            t.downloaded_bytes = final_downloaded;
+                        }
+                        t.active_workers = 0;
+                        if !self.inner.store.is_persistent()
+                            && !scheduler.is_all_done()
+                            && ctrl.reason() != Some(StopReason::Cancel)
+                        {
+                            let _ = PartResumeMeta::from_task(t).save(&part_path);
+                        }
+                    }
+                }
+                self.schedule_persist();
+
+                if ctrl.is_stopped() {
+                    drop(file);
+                    if ctrl.reason() == Some(StopReason::Cancel) {
+                        PartResumeMeta::remove(&part_path);
+                        let _ = fs::remove_file(&part_path);
+                    }
+                    return Ok(());
+                }
+
+                if fallback_single.load(Ordering::Acquire) {
+                    drop(file);
+                    ctrl.bytes_counter.store(0, Ordering::Release);
+                    *ctrl.scheduler.lock().unwrap() = None;
+                    {
+                        let mut st = self.inner.state.lock().unwrap();
+                        if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                            t.supports_range = false;
+                            t.segments.clear();
+                            t.downloaded_bytes = 0;
+                        }
+                    }
+                    self.run_single_stream(
+                        id,
+                        &clients.auto,
+                        &final_url,
+                        &task.headers,
+                        None,
+                        &part_path,
+                        &ctrl,
+                    )
+                    .await?;
+                    if ctrl.is_stopped() {
+                        if ctrl.reason() == Some(StopReason::Cancel) {
+                            PartResumeMeta::remove(&part_path);
+                            let _ = fs::remove_file(&part_path);
+                        }
+                        return Ok(());
+                    }
+                } else if !scheduler.is_all_done() {
+                    drop(file);
+                    return Err(first_err.unwrap_or_else(|| {
+                        CoreError::Protocol("Download stopped before all segments completed".into())
+                    }));
+                } else {
+                    tokio::task::spawn_blocking(move || file.sync_data())
+                        .await
+                        .map_err(|e| CoreError::State(e.to_string()))??;
+                }
+            } else {
+                // Single-stream path: consumes already-open `initial_resp` without a 2nd GET!
+                self.run_single_stream(
+                    id,
+                    &clients.auto,
+                    &final_url,
+                    &task.headers,
+                    initial_resp,
+                    &part_path,
+                    &ctrl,
+                )
+                .await?;
+                if ctrl.is_stopped() {
+                    if ctrl.reason() == Some(StopReason::Cancel) {
+                        PartResumeMeta::remove(&part_path);
+                        let _ = fs::remove_file(&part_path);
+                    }
+                    return Ok(());
+                }
             }
         }
 
-        // Atomic zero-copy completion: rename `.part` -> final path!
+        // Atomic zero-copy completion: rename `.part` -> final path & clean up `.meta`!
+        PartResumeMeta::remove(&part_path);
         #[cfg(windows)]
         {
             if final_path.exists() {
@@ -922,7 +1431,9 @@ impl DownloadManager {
             let mut st = self.inner.state.lock().unwrap();
             let mut name = String::new();
             if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
-                let actual_len = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(t.downloaded_bytes);
+                let actual_len = fs::metadata(&final_path)
+                    .map(|m| m.len())
+                    .unwrap_or(t.downloaded_bytes);
                 t.total_size = Some(actual_len);
                 t.downloaded_bytes = actual_len;
                 t.status = TaskStatus::Completed;
@@ -932,9 +1443,9 @@ impl DownloadManager {
                 t.completed_at = Some(now_unix_secs());
                 name = t.filename.clone();
             }
-            let _ = self.inner.store.save(&st);
             name
         };
+        self.schedule_persist();
 
         let _ = self.inner.events.send(EngineEvent::TaskCompleted {
             id,
@@ -943,28 +1454,42 @@ impl DownloadManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_single_stream(
         &self,
         id: TaskId,
         client: &Client,
         url: &str,
+        headers: &[(String, String)],
+        initial_resp: Option<Response>,
         part_path: &PathBuf,
         ctrl: &Arc<TaskControl>,
     ) -> CoreResult<()> {
-        let file = PositionalFile::open_or_create(part_path, None)?;
-        let mut resp = tokio::select! {
-            r = client.get(url).send() => r?,
-            _ = ctrl.notify.notified() => return Ok(()),
+        let mut resp = match initial_resp {
+            Some(r) => r,
+            None => {
+                let r = tokio::select! {
+                    res = apply_custom_headers(client.get(url), headers).send() => res?,
+                    _ = ctrl.notify.notified() => return Ok(()),
+                };
+                if !r.status().is_success() {
+                    return Err(status_error(&r));
+                }
+                r
+            }
         };
-        if !resp.status().is_success() {
-            return Err(CoreError::Protocol(format!(
-                "HTTP {} downloading {}",
-                resp.status().as_u16(),
-                url
-            )));
-        }
 
         let content_len = resp.content_length();
+        if let Some(total) = content_len {
+            if let Some(parent) = part_path.parent() {
+                check_disk_space(parent, total)?;
+            }
+        }
+
+        // Always truncate existing `.part` on single-stream start so fallback from a larger old file
+        // never leaves stale trailing bytes!
+        let file = PositionalFile::open_or_create(part_path, content_len, true)?;
+
         {
             let mut st = self.inner.state.lock().unwrap();
             if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
@@ -975,48 +1500,68 @@ impl DownloadManager {
             }
         }
 
+        let mut writer = DoubleBufferWriter::new(file.clone());
         let mut offset = 0u64;
-        let mut buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
-        let mut buf_start = 0u64;
 
         loop {
             if ctrl.is_stopped() {
                 break;
             }
-            let chunk_opt = tokio::select! {
-                c = resp.chunk() => c?,
+            let chunk_res = tokio::select! {
+                c = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, resp.chunk()) => {
+                    match c {
+                        Ok(inner) => inner.map_err(CoreError::Http),
+                        Err(_) => Err(CoreError::Protocol("Single-stream read timed out".into())),
+                    }
+                }
                 _ = ctrl.notify.notified() => break,
+            };
+            let chunk_opt = match chunk_res {
+                Ok(opt) => opt,
+                Err(err) => {
+                    let _ = writer.finish(|_| {}).await;
+                    return Err(err);
+                }
             };
             let Some(chunk) = chunk_opt else {
                 break;
             };
-            self.inner.limiter.acquire(chunk.len(), ctrl).await;
-            if buf.is_empty() {
-                buf_start = offset;
+            if chunk.is_empty() {
+                continue;
             }
-            buf.extend_from_slice(&chunk);
+
+            self.inner.limiter.acquire(chunk.len(), ctrl).await;
+            if ctrl.reason() == Some(StopReason::Cancel) {
+                break;
+            }
+
+            writer.push(offset, &chunk, |_| {}).await?;
             offset += chunk.len() as u64;
             ctrl.bytes_counter.store(offset, Ordering::Release);
+        }
 
-            if buf.len() >= WRITE_BUFFER_BYTES {
-                let data = std::mem::replace(&mut buf, Vec::with_capacity(WRITE_BUFFER_BYTES));
-                let f = file.clone();
-                let write_off = buf_start;
-                tokio::task::spawn_blocking(move || f.write_all_at(write_off, &data))
-                    .await
-                    .map_err(|e| CoreError::State(e.to_string()))??;
+        if ctrl.reason() == Some(StopReason::Cancel) {
+            writer.abort_and_release().await;
+            drop(writer);
+            drop(file);
+            return Ok(());
+        }
+
+        writer.finish(|_| {}).await?;
+        drop(writer);
+
+        if !ctrl.is_stopped() {
+            if let Some(expected) = content_len {
+                if offset != expected {
+                    return Err(CoreError::Protocol(format!(
+                        "Stream ended prematurely at {offset}/{expected} bytes"
+                    )));
+                }
             }
+            file.set_len(offset)?;
         }
 
-        if !buf.is_empty() {
-            let f = file.clone();
-            let write_off = buf_start;
-            tokio::task::spawn_blocking(move || f.write_all_at(write_off, &buf))
-                .await
-                .map_err(|e| CoreError::State(e.to_string()))??;
-        }
-        let f = file.clone();
-        tokio::task::spawn_blocking(move || f.sync_data())
+        tokio::task::spawn_blocking(move || file.sync_data())
             .await
             .map_err(|e| CoreError::State(e.to_string()))??;
 
@@ -1037,6 +1582,7 @@ impl DownloadManager {
     }
 
     fn spawn_telemetry_loop(&self) {
+        let mgr = self.clone();
         let inner = self.inner.clone();
         let rt = inner.rt_handle.clone();
         rt.spawn(async move {
@@ -1071,6 +1617,7 @@ impl DownloadManager {
                     last_save = now;
                 }
 
+                let mut sidecars_to_save: Vec<(PathBuf, PartResumeMeta)> = Vec::new();
                 {
                     let mut st = inner.state.lock().unwrap();
                     for (id, ctrl) in &active_controls {
@@ -1091,10 +1638,13 @@ impl DownloadManager {
                             .map(|s| (s.snapshot(), s.active_worker_count()));
 
                         if let Some(t) = st.tasks.iter_mut().find(|t| t.id == *id) {
-                            t.downloaded_bytes = cur_bytes;
+                            t.downloaded_bytes = match t.total_size {
+                                Some(total) => cur_bytes.min(total),
+                                None => cur_bytes,
+                            };
                             t.speed_bps = speed_bps;
                             t.eta_secs = t.total_size.and_then(|total| {
-                                let rem = total.saturating_sub(cur_bytes);
+                                let rem = total.saturating_sub(t.downloaded_bytes);
                                 if speed_bps > 0 {
                                     Some(rem / speed_bps)
                                 } else {
@@ -1105,11 +1655,24 @@ impl DownloadManager {
                                 t.segments = segs;
                                 t.active_workers = active_w;
                             }
+                            if should_persist
+                                && !inner.store.is_persistent()
+                                && !t.segments.is_empty()
+                            {
+                                sidecars_to_save.push((t.part_path.clone(), PartResumeMeta::from_task(t)));
+                            }
                         }
                     }
+                }
 
-                    if should_persist {
-                        let _ = inner.store.save(&st);
+                if should_persist {
+                    mgr.schedule_persist();
+                    if !sidecars_to_save.is_empty() {
+                        tokio::task::spawn_blocking(move || {
+                            for (part_path, meta) in sidecars_to_save {
+                                let _ = meta.save(&part_path);
+                            }
+                        });
                     }
                 }
 
@@ -1119,60 +1682,185 @@ impl DownloadManager {
     }
 }
 
+fn collect_reserved_paths(tasks: &[DownloadTask], exclude_id: Option<TaskId>) -> HashSet<PathBuf> {
+    let mut set = HashSet::new();
+    for t in tasks {
+        if Some(t.id) == exclude_id || matches!(t.status, TaskStatus::Canceled) {
+            continue;
+        }
+        set.insert(t.final_path.clone());
+        if !matches!(t.status, TaskStatus::Completed) {
+            set.insert(t.part_path.clone());
+        }
+    }
+    set
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_segment_worker(
     client: Client,
     url: String,
     if_range: Option<String>,
+    headers: Vec<(String, String)>,
+    mut seed: Option<(Arc<SegmentHandle>, Response)>,
     scheduler: Arc<DynamicScheduler>,
     file: PositionalFile,
     ctrl: Arc<TaskControl>,
     limiter: Arc<RateLimiter>,
     fallback_single: Arc<AtomicBool>,
+    fatal_abort: Arc<AtomicBool>,
+    alive_workers: Arc<AtomicUsize>,
 ) -> CoreResult<()> {
     let mut retries = 0usize;
+    let mut retired = false;
 
-    while !ctrl.is_stopped() && !fallback_single.load(Ordering::Acquire) {
-        let Some(seg) = scheduler.acquire_work() else {
-            break;
-        };
-
-        let result = download_one_segment(
-            &client,
-            &url,
-            if_range.as_deref(),
-            &seg,
-            &file,
-            &ctrl,
-            &limiter,
-            &fallback_single,
-        )
-        .await;
-
-        match result {
-            Ok(()) => {
-                retries = 0;
-                scheduler.release_work(&seg, false);
+    let res = async {
+        while !ctrl.is_stopped()
+            && !fallback_single.load(Ordering::Acquire)
+            && !fatal_abort.load(Ordering::Acquire)
+        {
+            if scheduler.is_all_done() {
+                break;
             }
-            Err(err) => {
-                let stopped = ctrl.is_stopped() || fallback_single.load(Ordering::Acquire);
-                scheduler.release_work(&seg, !stopped);
-                if stopped {
-                    return Ok(());
+
+            let (seg, preopened_resp) = if let Some((s, r)) = seed.take() {
+                (s, Some(r))
+            } else if let Some(s) = scheduler.acquire_work() {
+                (s, None)
+            } else {
+                // Standby mode: if other workers are finishing tiny tail chunks, wait to assist if any retry/requeue occurs!
+                if alive_workers.load(Ordering::Acquire) <= 1 || scheduler.is_all_done() {
+                    break;
                 }
-                retries += 1;
-                if retries > MAX_SEGMENT_RETRIES {
-                    return Err(err);
-                }
-                let backoff = Duration::from_millis(300 * (1u64 << (retries - 1).min(4)));
                 tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {}
-                    _ = ctrl.notify.notified() => return Ok(()),
+                    _ = scheduler.notify.notified() => continue,
+                    _ = ctrl.notify.notified() => break,
+                }
+            };
+
+            let result = download_one_segment(
+                &client,
+                &url,
+                if_range.as_deref(),
+                &headers,
+                preopened_resp,
+                &seg,
+                &file,
+                &ctrl,
+                &limiter,
+                &fallback_single,
+                &fatal_abort,
+            )
+            .await;
+
+            match result {
+                Ok(()) => {
+                    retries = 0;
+                    let lost = scheduler.release_work(&seg, false);
+                    if lost > 0 {
+                        sub_saturating(&ctrl.bytes_counter, lost);
+                    }
+                }
+                Err(err) => {
+                    let stopped = ctrl.is_stopped()
+                        || fallback_single.load(Ordering::Acquire)
+                        || fatal_abort.load(Ordering::Acquire);
+                    let lost = scheduler.release_work(&seg, !stopped);
+                    if lost > 0 {
+                        sub_saturating(&ctrl.bytes_counter, lost);
+                    }
+                    if stopped {
+                        return Ok(());
+                    }
+
+                    // Fatal HTTP errors (401/403/404) fail fast after 1 retry check.
+                    if err.is_fatal_http() && retries >= 1 {
+                        fatal_abort.store(true, Ordering::Release);
+                        scheduler.notify.notify_waiters();
+                        return Err(err);
+                    }
+
+                    // Adaptive concurrency step-down on HTTP 429 / 503 per-IP rate limiting!
+                    if err.is_rate_limited() {
+                        let mut stepped_down = false;
+                        let mut cur = alive_workers.load(Ordering::Acquire);
+                        while cur > 2 {
+                            match alive_workers.compare_exchange_weak(
+                                cur,
+                                cur - 1,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    stepped_down = true;
+                                    break;
+                                }
+                                Err(actual) => cur = actual,
+                            }
+                        }
+                        if stepped_down {
+                            retired = true;
+                            scheduler.notify.notify_waiters();
+                            return Ok(());
+                        }
+                    }
+
+                    retries += 1;
+                    if retries > MAX_SEGMENT_RETRIES {
+                        // If other healthy workers are still alive, let them pick up the requeued segment!
+                        if alive_workers.load(Ordering::Acquire) > 1 {
+                            retired = true;
+                            alive_workers.fetch_sub(1, Ordering::AcqRel);
+                            scheduler.notify.notify_waiters();
+                            return Ok(());
+                        }
+                        return Err(err);
+                    }
+
+                    // Survival backoff across Wi-Fi drops / proxy switches: 0.5s, 1s, 2s, 4s, 8s, 12s, 16s, 20s (~63.5s total)
+                    let default_ms = match retries {
+                        1 => 500,
+                        2 => 1_000,
+                        3 => 2_000,
+                        4 => 4_000,
+                        5 => 8_000,
+                        6 => 12_000,
+                        7 => 16_000,
+                        _ => 20_000,
+                    };
+                    let backoff = err
+                        .retry_after_secs()
+                        .map(Duration::from_secs)
+                        .unwrap_or_else(|| Duration::from_millis(default_ms));
+
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = ctrl.notify.notified() => return Ok(()),
+                    }
                 }
             }
         }
+        Ok(())
     }
+    .await;
 
-    Ok(())
+    if !retired {
+        alive_workers.fetch_sub(1, Ordering::AcqRel);
+    }
+    scheduler.notify.notify_waiters();
+    res
+}
+
+fn sub_saturating(atom: &AtomicU64, delta: u64) {
+    let mut cur = atom.load(Ordering::Relaxed);
+    while let Err(actual) = atom.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(delta),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        cur = actual;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1180,114 +1868,149 @@ async fn download_one_segment(
     client: &Client,
     url: &str,
     if_range: Option<&str>,
-    seg: &Arc<crate::scheduler::SegmentHandle>,
+    headers: &[(String, String)],
+    preopened_resp: Option<Response>,
+    seg: &Arc<SegmentHandle>,
     file: &PositionalFile,
     ctrl: &Arc<TaskControl>,
     limiter: &Arc<RateLimiter>,
     fallback_single: &Arc<AtomicBool>,
+    fatal_abort: &Arc<AtomicBool>,
 ) -> CoreResult<()> {
-    let (start_cur, end_excl) = seg.current_range();
-    if start_cur >= end_excl {
-        return Ok(());
-    }
+    let mut resp = match preopened_resp {
+        Some(r) => r,
+        None => {
+            let (start_cur, end_excl) = seg.current_range();
+            if start_cur >= end_excl {
+                return Ok(());
+            }
 
-    let range_header = format!("bytes={}-{}", start_cur, end_excl - 1);
-    let mut req = client.get(url).header(RANGE, range_header);
-    if let Some(ir) = if_range {
-        req = req.header(IF_RANGE, ir);
-    }
+            let range_header = format!("bytes={}-{}", start_cur, end_excl - 1);
+            let mut req = apply_custom_headers(client.get(url), headers).header(RANGE, range_header);
+            if let Some(ir) = if_range {
+                req = req.header(IF_RANGE, ir);
+            }
 
-    let mut resp = tokio::select! {
-        r = req.send() => r?,
-        _ = ctrl.notify.notified() => return Ok(()),
+            let r = tokio::select! {
+                res = req.send() => res?,
+                _ = ctrl.notify.notified() => return Ok(()),
+            };
+
+            let status = r.status();
+            if status == StatusCode::OK {
+                // Server rejected Range / If-Range (remote file updated) -> clean fallback to single-stream!
+                fallback_single.store(true, Ordering::Release);
+                return Ok(());
+            }
+            if status != StatusCode::PARTIAL_CONTENT {
+                return Err(status_error(&r));
+            }
+            r
+        }
     };
 
-    let status = resp.status();
-    if status == StatusCode::OK {
-        // Server ignored Range header; signal clean fallback to single-stream.
-        fallback_single.store(true, Ordering::Release);
-        return Ok(());
-    }
-    if status != StatusCode::PARTIAL_CONTENT {
-        return Err(CoreError::Protocol(format!(
-            "Expected 206 Partial Content, got HTTP {}",
-            status.as_u16()
-        )));
-    }
+    let mut writer = DoubleBufferWriter::new(file.clone());
+    let mut window_start = Instant::now();
+    let mut window_bytes = 0u64;
 
-    let mut buf = Vec::with_capacity(WRITE_BUFFER_BYTES);
-    let mut buf_offset = start_cur;
-
-    loop {
-        if ctrl.is_stopped() || fallback_single.load(Ordering::Acquire) {
-            break;
+    let stream_err: Option<CoreError> = loop {
+        if ctrl.is_stopped()
+            || fallback_single.load(Ordering::Acquire)
+            || fatal_abort.load(Ordering::Acquire)
+        {
+            break None;
         }
-        let chunk_opt = tokio::select! {
-            c = resp.chunk() => c?,
-            _ = ctrl.notify.notified() => break,
+
+        let chunk_res = tokio::select! {
+            c = tokio::time::timeout(CHUNK_IDLE_TIMEOUT, resp.chunk()) => {
+                match c {
+                    Ok(inner) => inner.map_err(CoreError::Http),
+                    Err(_) => Err(CoreError::Protocol("Segment socket idle timeout".into())),
+                }
+            }
+            _ = ctrl.notify.notified() => break None,
+        };
+
+        let chunk_opt = match chunk_res {
+            Ok(opt) => opt,
+            Err(e) => break Some(e),
         };
         let Some(chunk) = chunk_opt else {
-            break;
+            break None;
         };
-
         if chunk.is_empty() {
             continue;
         }
 
         let Some((write_off, take)) = seg.claim(chunk.len()) else {
-            // Segment end was dynamically shrunk and reached cleanly!
-            break;
+            // Segment end was dynamically shrunk by work-stealing and reached cleanly!
+            break None;
         };
 
         limiter.acquire(take, ctrl).await;
-
-        if buf.is_empty() {
-            buf_offset = write_off;
+        if ctrl.reason() == Some(StopReason::Cancel) {
+            break None;
         }
-        buf.extend_from_slice(&chunk[..take]);
-        ctrl.bytes_counter.fetch_add(take as u64, Ordering::Relaxed);
 
-        if buf.len() >= WRITE_BUFFER_BYTES {
-            let flush_len = buf.len() as u64;
-            let data = std::mem::replace(&mut buf, Vec::with_capacity(WRITE_BUFFER_BYTES));
-            let f = file.clone();
-            let off = buf_offset;
-            let write_res = tokio::task::spawn_blocking(move || f.write_all_at(off, &data))
-                .await
-                .map_err(|e| CoreError::State(e.to_string()))?;
-            if let Err(io_err) = write_res {
-                seg.rollback(flush_len);
-                ctrl.bytes_counter.fetch_sub(flush_len, Ordering::Relaxed);
-                return Err(CoreError::Io(io_err));
+        if let Err(write_err) = writer
+            .push(write_off, &chunk[..take], |flushed| {
+                seg.commit_flushed(flushed);
+            })
+            .await
+        {
+            break Some(write_err);
+        }
+
+        ctrl.bytes_counter.fetch_add(take as u64, Ordering::Relaxed);
+        window_bytes += take as u64;
+
+        // Detect throttled "zombie" CDN connections (< 4 KiB/s unthrottled for 8s) and reconnect fresh!
+        let win_elapsed = window_start.elapsed();
+        if win_elapsed >= STALL_CHECK_WINDOW {
+            let win_bps = window_bytes as f64 / win_elapsed.as_secs_f64();
+            window_start = Instant::now();
+            window_bytes = 0;
+            if !limiter.is_limited() && win_bps < STALL_MIN_BPS {
+                break Some(CoreError::Protocol(
+                    "Slow straggler connection detected, reconnecting".into(),
+                ));
             }
         }
 
         if take < chunk.len() {
             // Reached the exact dynamically updated boundary!
-            break;
+            break None;
         }
+    };
+
+    if ctrl.reason() == Some(StopReason::Cancel) {
+        writer.abort_and_release().await;
+        return Ok(());
     }
 
-    if !buf.is_empty() {
-        let flush_len = buf.len() as u64;
-        let f = file.clone();
-        let off = buf_offset;
-        let write_res = tokio::task::spawn_blocking(move || f.write_all_at(off, &buf))
-            .await
-            .map_err(|e| CoreError::State(e.to_string()))?;
-        if let Err(io_err) = write_res {
-            seg.rollback(flush_len);
-            ctrl.bytes_counter.fetch_sub(flush_len, Ordering::Relaxed);
-            return Err(CoreError::Io(io_err));
-        }
+    // Always flush any validly received bytes in RAM to disk even when the socket errored mid-stream!
+    let flush_res = writer
+        .finish(|flushed| {
+            seg.commit_flushed(flushed);
+        })
+        .await;
+
+    if let Err(io_err) = flush_res {
+        return Err(io_err);
+    }
+    if let Some(err) = stream_err {
+        return Err(err);
     }
 
-    // Verify we actually finished `[start, current_end)` unless stopped/fallback.
-    if !ctrl.is_stopped() && !fallback_single.load(Ordering::Acquire) {
-        let (cur, end) = seg.current_range();
-        if cur < end {
+    // Verify we actually flushed `[start, current_end)` unless stopped/fallback.
+    if !ctrl.is_stopped()
+        && !fallback_single.load(Ordering::Acquire)
+        && !fatal_abort.load(Ordering::Acquire)
+    {
+        let (flushed, end) = seg.flushed_range();
+        if flushed < end {
             return Err(CoreError::Protocol(format!(
-                "Segment stream ended prematurely at {cur}/{end}"
+                "Segment stream ended prematurely at {flushed}/{end}"
             )));
         }
     }
@@ -1332,7 +2055,11 @@ mod tests {
                                 if let Some(spec) = rng.strip_prefix("bytes=") {
                                     let (s, e) = spec.split_once('-').unwrap();
                                     let start: usize = s.parse().unwrap();
-                                    let end: usize = e.parse::<usize>().unwrap().min(data.len() - 1);
+                                    let end: usize = if e.trim().is_empty() {
+                                        data.len() - 1
+                                    } else {
+                                        e.trim().parse::<usize>().unwrap().min(data.len() - 1)
+                                    };
                                     let slice = &data[start..=end];
                                     let hdr = format!(
                                         "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nContent-Disposition: attachment; filename=\"sample.bin\"\r\nConnection: keep-alive\r\n\r\n",
@@ -1343,10 +2070,11 @@ mod tests {
                                     );
                                     let _ = sock.write_all(hdr.as_bytes()).await;
                                     if !is_head {
-                                        // Simulate uneven thread latency on chunk 0 to exercise dynamic stealing!
                                         if start == 0 && slice.len() > 64 * 1024 {
                                             for piece in slice.chunks(32 * 1024) {
-                                                let _ = sock.write_all(piece).await;
+                                                if sock.write_all(piece).await.is_err() {
+                                                    break;
+                                                }
                                                 tokio::time::sleep(Duration::from_millis(2)).await;
                                             }
                                         } else {
@@ -1361,7 +2089,11 @@ mod tests {
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{}Content-Disposition: attachment; filename=\"sample.bin\"\r\nConnection: keep-alive\r\n\r\n",
                             data.len(),
-                            if allow_range { "Accept-Ranges: bytes\r\n" } else { "" }
+                            if allow_range {
+                                "Accept-Ranges: bytes\r\n"
+                            } else {
+                                ""
+                            }
                         );
                         let _ = sock.write_all(hdr.as_bytes()).await;
                         if !is_head {
@@ -1404,6 +2136,7 @@ mod tests {
                 save_dir: Some(tmp_dir.clone()),
                 filename: None,
                 connections: Some(8),
+                headers: Vec::new(),
             })
             .unwrap();
 
@@ -1421,7 +2154,7 @@ mod tests {
         .await
         .expect("download timed out");
 
-        let actual_hash = mgr.verify_sha256(id).unwrap();
+        let actual_hash = mgr.verify_sha256_async(id).await.unwrap();
         assert_eq!(actual_hash, expected_hash);
 
         let task = mgr.get_task(id).unwrap();
@@ -1432,7 +2165,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_non_range_single_stream_fallback() {
+    async fn test_non_range_single_stream_fallback_truncates_stale_part() {
         let size = 512 * 1024 + 77;
         let payload: Vec<u8> = (0..size).map(|i| ((i * 13) % 256) as u8).collect();
         let expected_hash = {
@@ -1455,6 +2188,7 @@ mod tests {
                 save_dir: Some(tmp_dir.clone()),
                 filename: None,
                 connections: Some(8),
+                headers: Vec::new(),
             })
             .unwrap();
 
@@ -1470,7 +2204,113 @@ mod tests {
         .await
         .expect("fallback download timed out");
 
-        assert_eq!(mgr.verify_sha256(id).unwrap(), expected_hash);
+        assert_eq!(mgr.verify_sha256_async(id).await.unwrap(), expected_hash);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_midstream_disconnect_retry_preserves_exact_sha256() {
+        // Simulates TCP disconnect mid-segment (after 100 KiB, while bytes are in RAM buffer!)
+        // to prove zero-hole recovery.
+        let size = 2 * 1024 * 1024 + 333;
+        let payload = Arc::new(
+            (0..size)
+                .map(|i| ((i * 19 + 5) % 251) as u8)
+                .collect::<Vec<u8>>(),
+        );
+        let expected_hash = {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(payload.as_slice());
+            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let drop_once = Arc::new(AtomicBool::new(true));
+        let srv_data = payload.clone();
+        let drop_flag = drop_once.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let data = srv_data.clone();
+                let flag = drop_flag.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut req_buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let spec = req_str
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':'))
+                        .and_then(|(_, v)| v.trim().strip_prefix("bytes="))
+                        .unwrap_or("0-");
+                    let (s, e) = spec.split_once('-').unwrap();
+                    let start: usize = s.parse().unwrap();
+                    let end: usize = if e.trim().is_empty() {
+                        data.len() - 1
+                    } else {
+                        e.trim().parse::<usize>().unwrap().min(data.len() - 1)
+                    };
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        slice.len(),
+                        start,
+                        end,
+                        data.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    if start > 0 && slice.len() > 120 * 1024 && flag.swap(false, Ordering::AcqRel) {
+                        // Abruptly sever TCP after 100 KiB (smaller than 512 KiB buffer)!
+                        let _ = sock.write_all(&slice[..100 * 1024]).await;
+                        return;
+                    }
+                    let _ = sock.write_all(slice).await;
+                });
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{}/flaky.bin", addr.port());
+        let tmp_dir = std::env::temp_dir().join(format!("boltdl_test_flaky_{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mgr =
+            DownloadManager::with_ephemeral_runtime(tokio::runtime::Handle::current()).unwrap();
+        let mut rx = mgr.subscribe();
+        let id = mgr
+            .add_download(DownloadRequest {
+                url,
+                save_dir: Some(tmp_dir.clone()),
+                filename: Some("flaky.bin".into()),
+                connections: Some(4),
+                headers: Vec::new(),
+            })
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match rx.recv().await {
+                    Ok(EngineEvent::TaskCompleted { id: done_id, .. }) if done_id == id => break,
+                    Ok(EngineEvent::TaskFailed { id: fid, error }) if fid == id => {
+                        panic!("Flaky download failed: {error}");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("flaky download timed out");
+
+        assert_eq!(mgr.verify_sha256_async(id).await.unwrap(), expected_hash);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
@@ -1503,10 +2343,10 @@ mod tests {
                 save_dir: Some(tmp_dir.clone()),
                 filename: Some("resumable.bin".into()),
                 connections: Some(4),
+                headers: Vec::new(),
             })
             .unwrap();
 
-        // Let chunk 0 start downloading, then pause mid-flight, then resume!
         tokio::time::sleep(Duration::from_millis(12)).await;
         let _ = mgr.pause(id);
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1537,7 +2377,41 @@ mod tests {
 
         let task = mgr.get_task(id).unwrap();
         assert_eq!(task.filename, "resumable.bin");
-        assert_eq!(mgr.verify_sha256(id).unwrap(), expected_hash);
+        assert_eq!(mgr.verify_sha256_async(id).await.unwrap(), expected_hash);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_batch_duplicate_urls_do_not_collide_on_part_path() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("boltdl_test_batch_dedup_{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mgr =
+            DownloadManager::with_ephemeral_runtime(tokio::runtime::Handle::current()).unwrap();
+        let mut cfg = mgr.config();
+        cfg.default_dir = tmp_dir.clone();
+        mgr.update_config(cfg).unwrap();
+
+        // Pause immediately via unreachable port or inspect queued paths:
+        let results = mgr.add_batch_urls(
+            "http://127.0.0.1:9/a/archive.zip\nhttp://127.0.0.1:9/b/archive.zip\nhttp://127.0.0.1:9/c/archive.zip",
+            Some(tmp_dir.clone()),
+            None,
+            Some(1),
+        );
+        let ids: Vec<TaskId> = results.into_iter().map(|r| r.unwrap()).collect();
+        for &id in &ids {
+            let _ = mgr.pause(id);
+        }
+
+        let names: HashSet<String> = ids
+            .iter()
+            .map(|&id| mgr.get_task(id).unwrap().filename)
+            .collect();
+        assert_eq!(names.len(), 3, "each concurrent queued task must get a unique path");
+
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
@@ -1551,37 +2425,128 @@ mod tests {
         let mgr = DownloadManager::with_runtime(tmp_dir.clone(), tokio::runtime::Handle::current())
             .unwrap();
 
-        // Default minimize_to_tray = true -> always minimizes regardless of task count.
         assert!(!mgr.has_active_tasks());
         assert_eq!(mgr.close_decision(), CloseDecision::Minimize);
 
-        // Switching to Quit directly with no active tasks -> quits immediately without prompt.
         let mut cfg = mgr.config();
         cfg.minimize_to_tray = false;
         mgr.update_config(cfg.clone()).unwrap();
         assert_eq!(mgr.close_decision(), CloseDecision::QuitDirectly);
 
-        // Adding an active task while in Quit directly mode -> requires user confirmation.
         let id = mgr
             .add_download(DownloadRequest {
                 url: "http://127.0.0.1:9/unreachable.bin".to_string(),
                 save_dir: Some(tmp_dir.clone()),
                 filename: Some("pending.bin".into()),
                 connections: Some(1),
+                headers: Vec::new(),
             })
             .unwrap();
         assert!(mgr.has_active_tasks());
         assert_eq!(mgr.close_decision(), CloseDecision::ConfirmQuit);
 
-        // Pausing the task -> no active tasks -> quits directly again.
         mgr.pause(id).unwrap();
         assert!(!mgr.has_active_tasks());
         assert_eq!(mgr.close_decision(), CloseDecision::QuitDirectly);
 
-        // Switching back to Minimize with paused/idle tasks -> still minimizes.
         cfg.minimize_to_tray = true;
         mgr.update_config(cfg).unwrap();
         assert_eq!(mgr.close_decision(), CloseDecision::Minimize);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_ephemeral_cli_sidecar_resume_and_url_refresh() {
+        let size = 3 * 1024 * 1024 + 901;
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 23 + 11) % 251) as u8).collect();
+        let expected_hash = {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(&payload);
+            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+
+        let url1 = spawn_mock_range_server(Arc::new(payload.clone()), true).await;
+        let url2 = spawn_mock_range_server(Arc::new(payload), true).await;
+        let tmp_dir =
+            std::env::temp_dir().join(format!("boltdl_test_sidecar_{}", now_unix_secs()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Run 1: start download in ephemeral CLI mode, wait until mid-flight, then gracefully shut down!
+        {
+            let mgr1 =
+                DownloadManager::with_ephemeral_runtime(tokio::runtime::Handle::current()).unwrap();
+            let mut cfg1 = mgr1.config();
+            cfg1.min_split_bytes = 256 * 1024;
+            mgr1.update_config(cfg1).unwrap();
+            let id1 = mgr1
+                .add_download(DownloadRequest {
+                    url: url1.clone(),
+                    save_dir: Some(tmp_dir.clone()),
+                    filename: Some("cli_resume.bin".into()),
+                    connections: Some(2),
+                    headers: Vec::new(),
+                })
+                .unwrap();
+            for _ in 0..40 {
+                if tmp_dir.join("cli_resume.bin.boltdl.part").exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let _ = id1;
+            mgr1.shutdown_async().await;
+        }
+
+        // If localhost finished all 3 MiB before shutdown, remove final file only if needed;
+        // otherwise verify `.part.meta` sidecar resume + URL refresh!
+        if tmp_dir.join("cli_resume.bin").exists() {
+            let actual = crate::storage::compute_sha256(&tmp_dir.join("cli_resume.bin")).unwrap();
+            assert_eq!(actual, expected_hash);
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return;
+        }
+
+        // Run 2: brand-new ephemeral manager resumes from `.boltdl.part.meta` without duplicating!
+        let mgr2 =
+            DownloadManager::with_ephemeral_runtime(tokio::runtime::Handle::current()).unwrap();
+        let mut rx = mgr2.subscribe();
+        let id2 = mgr2
+            .add_download(DownloadRequest {
+                url: url1,
+                save_dir: Some(tmp_dir.clone()),
+                filename: Some("cli_resume.bin".into()),
+                connections: Some(4),
+                headers: Vec::new(),
+            })
+            .unwrap();
+
+        // Also exercise live expired-URL refresh (`update_task_url`) mid-resume!
+        let _ = mgr2.update_task_url(id2, &url2);
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(t) = mgr2.get_task(id2) {
+                    if matches!(t.status, TaskStatus::Completed) {
+                        break;
+                    }
+                }
+                match rx.recv().await {
+                    Ok(EngineEvent::TaskCompleted { id: done_id, .. }) if done_id == id2 => break,
+                    Ok(EngineEvent::TaskFailed { id: fid, error }) if fid == id2 => {
+                        panic!("Ephemeral sidecar resume failed: {error}");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("sidecar resume timed out");
+
+        let task = mgr2.get_task(id2).unwrap();
+        assert_eq!(task.filename, "cli_resume.bin");
+        assert_eq!(mgr2.verify_sha256_async(id2).await.unwrap(), expected_hash);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

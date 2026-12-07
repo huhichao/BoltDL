@@ -4,20 +4,25 @@ use crate::platform::{
     extract_http_urls, open_file, reveal_task_in_folder, truncate_middle, FilterTab,
 };
 use boltdl_core::{
-    format_bytes, format_eta, format_speed, theme_button_label, tr, CloseDecision,
-    DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus,
-    ThemeMode,
+    format_bytes, format_eta, format_speed, parse_header_lines, theme_button_label, tr,
+    CloseDecision, DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId,
+    TaskStatus, ThemeMode,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
+    POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject,
-    InvalidateRect, Polygon, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    InvalidateRect, Polygon, RoundRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
     HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
@@ -28,34 +33,45 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, OpenClipboard,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    COPYDATASTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-use windows::Win32::System::Registry::{
-    RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
-};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, VK_CONTROL};
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, Shell_NotifyIconW, FOS_PICKFOLDERS, NIF_ICON, NIF_MESSAGE,
+    NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON,
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL,
-    ES_MULTILINE, ES_WANTRETURN, HMENU, IDC_ARROW, IDI_APPLICATION, IDYES, MB_DEFBUTTON2,
-    MB_ICONQUESTION, MB_YESNO, MSG, SW_MINIMIZE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT, WM_SETFONT,
-    WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_GROUP, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetWindowTextLengthW,
+    GetWindowTextW, IsIconic, LoadCursorW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowTextW,
+    ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON,
+    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN, HICON, HMENU, HTCLIENT, IDC_ARROW, IDC_HAND,
+    IDI_APPLICATION, IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING,
+    MB_OK, MB_YESNO, MF_SEPARATOR, MF_STRING, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_GROUP, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
+const WM_APP_TRAY: u32 = WM_APP + 2;
+const WM_APP_SHOW: u32 = WM_APP + 3;
+const WM_APP_TOAST: u32 = WM_APP + 4;
+
+const TRAY_ICON_ID: u32 = 1;
+const COPYDATA_ADD_URLS: usize = 0x424F_4C54;
 
 const ID_ADD_URL: usize = 1001;
 const ID_ADD_DIR: usize = 1002;
@@ -64,6 +80,7 @@ const ID_ADD_NAME: usize = 1004;
 const ID_ADD_THREADS: usize = 1005;
 const ID_ADD_OK: usize = 1006;
 const ID_ADD_CANCEL: usize = 1007;
+const ID_ADD_HEADERS: usize = 1008;
 
 const ID_SET_DIR: usize = 2001;
 const ID_SET_BROWSE: usize = 2002;
@@ -81,6 +98,25 @@ const ID_SET_THEME_DARK: usize = 2013;
 const ID_SET_CLOSE_MIN: usize = 2014;
 const ID_SET_CLOSE_QUIT: usize = 2015;
 
+const ID_UPD_URL: usize = 3001;
+const ID_UPD_OK: usize = 3002;
+const ID_UPD_CANCEL: usize = 3003;
+
+const CMD_TRAY_SHOW: usize = 4001;
+const CMD_TRAY_NEW: usize = 4002;
+const CMD_TRAY_PAUSE_ALL: usize = 4003;
+const CMD_TRAY_RESUME_ALL: usize = 4004;
+const CMD_TRAY_QUIT: usize = 4005;
+
+const CMD_CTX_OPEN: usize = 5001;
+const CMD_CTX_REVEAL: usize = 5002;
+const CMD_CTX_COPY_URL: usize = 5003;
+const CMD_CTX_UPDATE_URL: usize = 5004;
+const CMD_CTX_COPY_SHA256: usize = 5005;
+const CMD_CTX_VIEW_ERROR: usize = 5006;
+const CMD_CTX_DELETE_RECORD: usize = 5007;
+const CMD_CTX_DELETE_FILE: usize = 5008;
+
 const SIDEBAR_W: i32 = 204;
 const TOOLBAR_H: i32 = 56;
 const CARD_PAD_X: i32 = 18;
@@ -89,6 +125,52 @@ const CARD_H_ACTIVE: i32 = 106;
 const CARD_H_COMPACT: i32 = 86;
 
 const CF_UNICODETEXT_ID: u32 = 13;
+
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Zero-thread `<0.02 ms` Win32 single-instance mutex + URL handoff via `WM_COPYDATA`.
+pub fn acquire_single_instance(initial_urls: &[String]) -> Option<SingleInstanceGuard> {
+    unsafe {
+        let Ok(handle) = CreateMutexW(None, false, w!("Local\\BoltDL_SingleInstance_v1")) else {
+            return Some(SingleInstanceGuard(HANDLE::default()));
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(existing) = FindWindowW(w!("BoltDLMainWindow"), PCWSTR::null()) {
+                if !existing.is_invalid() {
+                    let _ = PostMessageW(Some(existing), WM_APP_SHOW, WPARAM(0), LPARAM(0));
+                    if !initial_urls.is_empty() {
+                        let joined = initial_urls.join("\n");
+                        let wide = to_wide(&joined);
+                        let cds = COPYDATASTRUCT {
+                            dwData: COPYDATA_ADD_URLS,
+                            cbData: (wide.len() * std::mem::size_of::<u16>()) as u32,
+                            lpData: wide.as_ptr() as *mut std::ffi::c_void,
+                        };
+                        let _ = SendMessageW(
+                            existing,
+                            WM_COPYDATA,
+                            Some(WPARAM(0)),
+                            Some(LPARAM(&cds as *const COPYDATASTRUCT as isize)),
+                        );
+                    }
+                }
+            }
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
 
 #[derive(Clone, Copy)]
 enum HitAction {
@@ -111,6 +193,17 @@ enum HitAction {
 struct HitZone {
     rect: RECT,
     action: HitAction,
+}
+
+#[derive(Clone, Copy)]
+struct CardZone {
+    rect: RECT,
+    id: TaskId,
+}
+
+enum WinToast {
+    Sha256Ready { filename: String, hash: String },
+    Sha256Error { error: String },
 }
 
 struct Palette {
@@ -180,15 +273,24 @@ impl Palette {
 struct WinAppState {
     manager: DownloadManager,
     hwnd: HWND,
+    app_icon: HICON,
     filter: FilterTab,
     scroll_y: i32,
     max_scroll_y: i32,
     snapshot: EngineSnapshot,
     hits: Vec<HitZone>,
+    cards: Vec<CardZone>,
     dark_mode: bool,
     startup_ms: f64,
     add_hwnd: Option<HWND>,
+    add_font: Option<HFONT>,
     settings_hwnd: Option<HWND>,
+    settings_font: Option<HFONT>,
+    update_url_hwnd: Option<HWND>,
+    update_url_font: Option<HFONT>,
+    update_url_task_id: Option<TaskId>,
+    toasts: Arc<Mutex<Vec<WinToast>>>,
+    last_tray_tip: String,
 }
 
 thread_local! {
@@ -263,9 +365,31 @@ fn read_clipboard_text(hwnd: HWND) -> Option<String> {
     }
 }
 
+fn write_clipboard_text(hwnd: HWND, text: &str) {
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        let wide = to_wide(text);
+        let bytes_len = wide.len() * std::mem::size_of::<u16>();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes_len) {
+            let dst = GlobalLock(hmem) as *mut u16;
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
 fn get_control_text(parent: HWND, id: usize) -> String {
     unsafe {
-        let Ok(child) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(parent), id as i32) else {
+        let Ok(child) =
+            windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(parent), id as i32)
+        else {
             return String::new();
         };
         let len = GetWindowTextLengthW(child);
@@ -280,8 +404,7 @@ fn get_control_text(parent: HWND, id: usize) -> String {
 
 fn pick_folder_windows(owner: HWND) -> Option<PathBuf> {
     unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         let opts = dialog.GetOptions().ok()?;
         dialog.SetOptions(opts | FOS_PICKFOLDERS).ok()?;
         if dialog.Show(Some(owner)).is_err() {
@@ -293,6 +416,59 @@ fn pick_folder_windows(owner: HWND) -> Option<PathBuf> {
         CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
         path_str.map(PathBuf::from)
     }
+}
+
+unsafe fn setup_tray_icon(hwnd: HWND, icon: HICON, tip: &str) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_APP_TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    write_tray_tip(&mut nid.szTip, tip);
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+unsafe fn update_tray_tooltip(hwnd: HWND, tip: &str) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_TIP,
+        ..Default::default()
+    };
+    write_tray_tip(&mut nid.szTip, tip);
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+fn write_tray_tip(buf: &mut [u16; 128], tip: &str) {
+    buf.fill(0);
+    for (idx, unit) in tip.encode_utf16().take(buf.len() - 1).enumerate() {
+        buf[idx] = unit;
+    }
+}
+
+unsafe fn restore_main_window(hwnd: HWND) {
+    if IsIconic(hwnd).into() {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    let _ = SetForegroundWindow(hwnd);
+    let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
 unsafe fn create_ui_font(pt: i32, weight: i32, dpi: u32) -> HFONT {
@@ -324,7 +500,6 @@ unsafe fn draw_velocity_bolt(hdc: HDC, ox: i32, oy: i32, size: i32) {
 
     let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
 
-    // Upper 60° Mach Cyan impulse streak (#22C7FF)
     let cyan_brush = CreateSolidBrush(rgb(34, 199, 255));
     let old_brush = SelectObject(hdc, HGDIOBJ(cyan_brush.0));
     let top_pts = [
@@ -337,7 +512,6 @@ unsafe fn draw_velocity_bolt(hdc: HDC, ox: i32, oy: i32, size: i32) {
     SelectObject(hdc, old_brush);
     let _ = DeleteObject(HGDIOBJ(cyan_brush.0));
 
-    // Lower Electric Blue kinetic bolt-arrow (#0F6FFF)
     let blue_brush = CreateSolidBrush(rgb(15, 111, 255));
     let old_brush2 = SelectObject(hdc, HGDIOBJ(blue_brush.0));
     let body_pts = [
@@ -412,7 +586,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
     let height = (rc.bottom - rc.top).max(1);
     let dpi = GetDpiForWindow(hwnd).max(96);
 
-    // Double buffer for zero flicker
     let mem_dc = CreateCompatibleDC(Some(hdc));
     let mem_bmp = CreateCompatibleBitmap(hdc, width, height);
     let old_bmp = SelectObject(mem_dc, HGDIOBJ(mem_bmp.0));
@@ -433,11 +606,11 @@ unsafe fn paint_main_window(hwnd: HWND) {
         let lang = snap.config.language;
         let s = tr(lang);
         let mut hits = Vec::new();
+        let mut cards = Vec::new();
 
         let sw = scale(SIDEBAR_W, dpi);
         let th = scale(TOOLBAR_H, dpi);
 
-        // Background fills
         let bg_brush = CreateSolidBrush(pal.bg);
         FillRect(mem_dc, &rc, bg_brush);
         let _ = DeleteObject(HGDIOBJ(bg_brush.0));
@@ -452,7 +625,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
         FillRect(mem_dc, &sb_rect, sb_brush);
         let _ = DeleteObject(HGDIOBJ(sb_brush.0));
 
-        // Sidebar divider
         let div_brush = CreateSolidBrush(pal.border);
         FillRect(
             mem_dc,
@@ -476,7 +648,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
         );
         let _ = DeleteObject(HGDIOBJ(div_brush.0));
 
-        // Brand title with official Velocity Bolt vector mark
         draw_velocity_bolt(mem_dc, scale(16, dpi), scale(20, dpi), scale(22, dpi));
         draw_text_rect(
             mem_dc,
@@ -493,7 +664,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
         );
         draw_text_rect(
             mem_dc,
-            &format!("v0.1 · {:.0}ms", st.startup_ms),
+            &format!("v{} · {:.0}ms", env!("CARGO_PKG_VERSION"), st.startup_ms),
             RECT {
                 left: scale(20, dpi),
                 top: scale(44, dpi),
@@ -505,7 +676,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        // Sidebar nav items
         let tabs = [
             (FilterTab::All, s.nav_all, snap.tasks.len()),
             (FilterTab::Active, s.nav_active, snap.active_count),
@@ -557,7 +727,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
             ny += scale(40, dpi);
         }
 
-        // Sidebar bottom footer
         let footer_y = (height - scale(96, dpi)).max(ny + scale(16, dpi));
         let speed_col = if snap.total_speed_bps > 0 {
             pal.accent
@@ -623,7 +792,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
             action: HitAction::OpenSettings,
         });
 
-        // Top toolbar buttons
         let btn_y = scale(13, dpi);
         let btn_h = scale(30, dpi);
         let mut bx = sw + scale(18, dpi);
@@ -674,7 +842,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
             bx = r.right + scale(8, dpi);
         }
 
-        // Main task list
         let tasks: Vec<&DownloadTask> = snap
             .tasks
             .iter()
@@ -682,7 +849,13 @@ unsafe fn paint_main_window(hwnd: HWND) {
             .collect();
 
         if tasks.is_empty() {
-            let cy = th + (height - th) / 2 - scale(24, dpi);
+            let cy = th + (height - th) / 2 - scale(14, dpi);
+            draw_velocity_bolt(
+                mem_dc,
+                sw + (width - sw - scale(44, dpi)) / 2,
+                cy - scale(50, dpi),
+                scale(44, dpi),
+            );
             draw_text_rect(
                 mem_dc,
                 s.empty_title,
@@ -721,7 +894,8 @@ unsafe fn paint_main_window(hwnd: HWND) {
             for t in &tasks {
                 let seg = t.segments.len() > 1
                     && matches!(t.status, TaskStatus::Downloading | TaskStatus::Paused);
-                total_content_h += scale(if seg { CARD_H_ACTIVE } else { CARD_H_COMPACT }, dpi) + gap_y;
+                total_content_h +=
+                    scale(if seg { CARD_H_ACTIVE } else { CARD_H_COMPACT }, dpi) + gap_y;
             }
             let view_h = (height - th).max(1);
             st.max_scroll_y = (total_content_h - view_h).max(0);
@@ -741,8 +915,11 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         bottom: y + card_h,
                     };
                     draw_round_box(mem_dc, card_r, scale(12, dpi), pal.card_bg, Some(pal.border));
+                    cards.push(CardZone {
+                        rect: card_r,
+                        id: task.id,
+                    });
 
-                    // File extension badge
                     let ext = task.extension_badge();
                     let b_r = RECT {
                         left: card_left + scale(14, dpi),
@@ -764,7 +941,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     let cright = card_right - scale(16, dpi);
                     let cw = (cright - cx).max(120);
 
-                    // Filename & right speed/status
                     let (right_s, right_col) = match &task.status {
                         TaskStatus::Downloading => (format_speed(task.speed_bps), pal.accent),
                         TaskStatus::Probing => (s.status_probing.to_string(), pal.accent),
@@ -801,7 +977,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
                     );
 
-                    // Main progress bar
                     let bar_y = y + scale(39, dpi);
                     let bar_h = scale(6, dpi);
                     let track_r = RECT {
@@ -830,7 +1005,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         draw_round_box(mem_dc, fr, bar_h, fill_col, None);
                     }
 
-                    // Live dynamic segment visualizer
                     if show_seg {
                         if let Some(total) = task.total_size.filter(|&v| v > 0) {
                             let sy = bar_y + scale(10, dpi);
@@ -852,9 +1026,14 @@ unsafe fn paint_main_window(hwnd: HWND) {
                                     continue;
                                 }
                                 let sx = cx + ((seg.start as f64 / total as f64) * cw as f64) as i32;
-                                let sw_px = (((seg.downloaded as f64 / total as f64) * cw as f64) as i32)
-                                    .max(2);
-                                let col = if seg.active { pal.seg_active } else { pal.seg_done };
+                                let sw_px =
+                                    (((seg.downloaded as f64 / total as f64) * cw as f64) as i32)
+                                        .max(2);
+                                let col = if seg.active {
+                                    pal.seg_active
+                                } else {
+                                    pal.seg_done
+                                };
                                 draw_round_box(
                                     mem_dc,
                                     RECT {
@@ -871,21 +1050,32 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         }
                     }
 
-                    // Bottom metadata + action pills
                     let meta_y = y + scale(if show_seg { 66 } else { 54 }, dpi);
                     let meta_str = match &task.status {
                         TaskStatus::Failed(err) => truncate_middle(err, 48),
-                        TaskStatus::Completed => format!(
-                            "{} · 100%",
-                            format_bytes(task.total_size.unwrap_or(task.downloaded_bytes))
-                        ),
+                        TaskStatus::Completed => {
+                            if let Some(ref h) = task.sha256 {
+                                format!(
+                                    "{} · SHA-256: {}…",
+                                    format_bytes(task.total_size.unwrap_or(task.downloaded_bytes)),
+                                    &h[..h.len().min(12)]
+                                )
+                            } else {
+                                format!(
+                                    "{} · 100%",
+                                    format_bytes(task.total_size.unwrap_or(task.downloaded_bytes))
+                                )
+                            }
+                        }
                         _ => {
                             let total_s = task
                                 .total_size
                                 .map(format_bytes)
                                 .unwrap_or_else(|| s.unit_unknown_size.to_string());
                             let pct = task.progress_ratio() * 100.0;
-                            let threads = task.active_workers.max(if task.status.is_active() { 1 } else { 0 });
+                            let threads = task
+                                .active_workers
+                                .max(if task.status.is_active() { 1 } else { 0 });
                             if threads > 0 {
                                 format!(
                                     "{} / {} · {:.1}% · {} {} · {} {}",
@@ -907,6 +1097,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                             }
                         }
                     };
+
                     let actions: Vec<(&str, HitAction)> = match task.status {
                         TaskStatus::Downloading | TaskStatus::Probing | TaskStatus::Queued => vec![
                             (s.btn_cancel, HitAction::Cancel(task.id)),
@@ -980,6 +1171,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
         }
 
         st.hits = hits;
+        st.cards = cards;
     });
 
     let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
@@ -1006,12 +1198,13 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         (cfg.clone(), cfg.language, st.dark_mode)
     });
     let s = tr(lang);
-    let initial_url = prefill.or_else(|| read_clipboard_text(parent).and_then(|r| extract_http_urls(&r)));
+    let initial_url =
+        prefill.or_else(|| read_clipboard_text(parent).and_then(|r| extract_http_urls(&r)));
 
     let hinst = GetModuleHandleW(None).unwrap_or_default();
     let dpi = GetDpiForWindow(parent).max(96);
-    let w_px = scale(490, dpi);
-    let h_px = scale(330, dpi);
+    let w_px = scale(500, dpi);
+    let h_px = scale(410, dpi);
     let title_w = to_wide(s.modal_new_title);
 
     let Ok(hwnd) = CreateWindowExW(
@@ -1033,7 +1226,14 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
     apply_window_theme(hwnd, dark_mode);
 
     let font = create_ui_font(9, FW_NORMAL.0 as i32, dpi);
-    let mk = |class: PCWSTR, text: &str, style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE, x: i32, y: i32, w: i32, h: i32, id: usize| {
+    let mk = |class: PCWSTR,
+              text: &str,
+              style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
+              x: i32,
+              y: i32,
+              w: i32,
+              h: i32,
+              id: usize| {
         let tw = to_wide(text);
         if let Ok(ch) = CreateWindowExW(
             Default::default(),
@@ -1049,30 +1249,77 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
             Some(hinst.into()),
             None,
         ) {
-            SendMessageW(ch, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(
+                ch,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
         }
     };
 
-    mk(w!("STATIC"), s.label_url, Default::default(), 18, 14, 440, 18, 0);
+    mk(w!("STATIC"), s.label_url, Default::default(), 18, 14, 450, 18, 0);
     mk(
         w!("EDIT"),
         initial_url.as_deref().unwrap_or(""),
-        WS_BORDER | WS_TABSTOP | WS_VSCROLL | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE((ES_MULTILINE | ES_WANTRETURN) as u32),
+        WS_BORDER
+            | WS_TABSTOP
+            | WS_VSCROLL
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                (ES_MULTILINE | ES_WANTRETURN) as u32,
+            ),
         18,
         36,
-        440,
-        62,
+        450,
+        58,
         ID_ADD_URL,
     );
 
-    mk(w!("STATIC"), s.label_save_dir, Default::default(), 18, 108, 440, 18, 0);
+    mk(
+        w!("STATIC"),
+        s.label_headers,
+        Default::default(),
+        18,
+        102,
+        450,
+        18,
+        0,
+    );
+    mk(
+        w!("EDIT"),
+        "",
+        WS_BORDER
+            | WS_TABSTOP
+            | WS_VSCROLL
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                (ES_MULTILINE | ES_WANTRETURN) as u32,
+            ),
+        18,
+        124,
+        450,
+        48,
+        ID_ADD_HEADERS,
+    );
+
+    mk(
+        w!("STATIC"),
+        s.label_save_dir,
+        Default::default(),
+        18,
+        182,
+        450,
+        18,
+        0,
+    );
     mk(
         w!("EDIT"),
         &cfg.default_dir.to_string_lossy(),
-        WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_BORDER
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         18,
-        130,
-        352,
+        204,
+        362,
         26,
         ID_ADD_DIR,
     );
@@ -1080,32 +1327,54 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         w!("BUTTON"),
         s.btn_browse,
         WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        378,
-        129,
+        388,
+        203,
         80,
         28,
         ID_ADD_BROWSE,
     );
 
-    mk(w!("STATIC"), s.label_filename, Default::default(), 18, 168, 290, 18, 0);
+    mk(
+        w!("STATIC"),
+        s.label_filename,
+        Default::default(),
+        18,
+        242,
+        300,
+        18,
+        0,
+    );
     mk(
         w!("EDIT"),
         "",
-        WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_BORDER
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         18,
-        190,
-        290,
+        264,
+        300,
         26,
         ID_ADD_NAME,
     );
 
-    mk(w!("STATIC"), s.label_threads, Default::default(), 322, 168, 136, 18, 0);
+    mk(
+        w!("STATIC"),
+        s.label_threads,
+        Default::default(),
+        332,
+        242,
+        136,
+        18,
+        0,
+    );
     mk(
         w!("EDIT"),
         &cfg.default_connections.to_string(),
-        WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        322,
-        190,
+        WS_BORDER
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        332,
+        264,
         136,
         26,
         ID_ADD_THREADS,
@@ -1115,8 +1384,8 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         w!("BUTTON"),
         s.btn_close,
         WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        274,
-        242,
+        284,
+        316,
         86,
         30,
         ID_ADD_CANCEL,
@@ -1124,9 +1393,10 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
     mk(
         w!("BUTTON"),
         s.btn_start,
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-        368,
-        242,
+        WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+        378,
+        316,
         90,
         30,
         ID_ADD_OK,
@@ -1136,6 +1406,136 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
     APP_STATE.with(|c| {
         if let Some(st) = c.borrow_mut().as_mut() {
             st.add_hwnd = Some(hwnd);
+            st.add_font = Some(font);
+        }
+    });
+}
+
+unsafe fn open_update_url_modal(parent: HWND, task_id: TaskId) {
+    let maybe_info = APP_STATE.with(|c| {
+        let mut b = c.borrow_mut();
+        let st = b.as_mut()?;
+        if let Some(old) = st.update_url_hwnd.take() {
+            let _ = DestroyWindow(old);
+        }
+        let task = st.manager.get_task(task_id)?;
+        Some((task.url, st.manager.config().language, st.dark_mode))
+    });
+    let Some((cur_url, lang, dark_mode)) = maybe_info else {
+        return;
+    };
+    let s = tr(lang);
+    let prefill = read_clipboard_text(parent)
+        .and_then(|r| extract_http_urls(&r))
+        .unwrap_or(cur_url);
+
+    let hinst = GetModuleHandleW(None).unwrap_or_default();
+    let dpi = GetDpiForWindow(parent).max(96);
+    let w_px = scale(480, dpi);
+    let h_px = scale(196, dpi);
+    let title_w = to_wide(s.modal_update_url_title);
+
+    let Ok(hwnd) = CreateWindowExW(
+        Default::default(),
+        w!("BoltUpdateUrlModalClass"),
+        PCWSTR(title_w.as_ptr()),
+        WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        w_px,
+        h_px,
+        Some(parent),
+        None,
+        Some(hinst.into()),
+        None,
+    ) else {
+        return;
+    };
+    apply_window_theme(hwnd, dark_mode);
+
+    let font = create_ui_font(9, FW_NORMAL.0 as i32, dpi);
+    let mk = |class: PCWSTR,
+              text: &str,
+              style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
+              x: i32,
+              y: i32,
+              w: i32,
+              h: i32,
+              id: usize| {
+        let tw = to_wide(text);
+        if let Ok(ch) = CreateWindowExW(
+            Default::default(),
+            class,
+            PCWSTR(tw.as_ptr()),
+            WS_CHILD | WS_VISIBLE | style,
+            scale(x, dpi),
+            scale(y, dpi),
+            scale(w, dpi),
+            scale(h, dpi),
+            Some(hwnd),
+            Some(HMENU(id as *mut std::ffi::c_void)),
+            Some(hinst.into()),
+            None,
+        ) {
+            SendMessageW(
+                ch,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+    };
+
+    mk(
+        w!("STATIC"),
+        s.modal_update_url_prompt,
+        Default::default(),
+        18,
+        16,
+        430,
+        20,
+        0,
+    );
+    mk(
+        w!("EDIT"),
+        &prefill,
+        WS_BORDER
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        18,
+        42,
+        430,
+        28,
+        ID_UPD_URL,
+    );
+    mk(
+        w!("BUTTON"),
+        s.btn_close,
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        268,
+        92,
+        86,
+        30,
+        ID_UPD_CANCEL,
+    );
+    mk(
+        w!("BUTTON"),
+        s.btn_save,
+        WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+        362,
+        92,
+        86,
+        30,
+        ID_UPD_OK,
+    );
+
+    let _ = EnableWindow(parent, false);
+    APP_STATE.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.update_url_hwnd = Some(hwnd);
+            st.update_url_font = Some(font);
+            st.update_url_task_id = Some(task_id);
         }
     });
 }
@@ -1177,7 +1577,15 @@ unsafe fn open_settings_modal(parent: HWND) {
     apply_window_theme(hwnd, dark_mode);
 
     let font = create_ui_font(9, FW_NORMAL.0 as i32, dpi);
-    let mk = |class: PCWSTR, text: &str, style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE, x: i32, y: i32, w: i32, h: i32, id: usize| -> Option<HWND> {
+    let mk = |class: PCWSTR,
+              text: &str,
+              style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
+              x: i32,
+              y: i32,
+              w: i32,
+              h: i32,
+              id: usize|
+     -> Option<HWND> {
         let tw = to_wide(text);
         let ch = CreateWindowExW(
             Default::default(),
@@ -1194,15 +1602,31 @@ unsafe fn open_settings_modal(parent: HWND) {
             None,
         )
         .ok()?;
-        SendMessageW(ch, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        SendMessageW(
+            ch,
+            WM_SETFONT,
+            Some(WPARAM(font.0 as usize)),
+            Some(LPARAM(1)),
+        );
         Some(ch)
     };
 
-    mk(w!("STATIC"), s.label_save_dir, Default::default(), 18, 14, 430, 18, 0);
+    mk(
+        w!("STATIC"),
+        s.label_save_dir,
+        Default::default(),
+        18,
+        14,
+        430,
+        18,
+        0,
+    );
     mk(
         w!("EDIT"),
         &cfg.default_dir.to_string_lossy(),
-        WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_BORDER
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         18,
         36,
         342,
@@ -1220,11 +1644,22 @@ unsafe fn open_settings_modal(parent: HWND) {
         ID_SET_BROWSE,
     );
 
-    mk(w!("STATIC"), s.label_threads, Default::default(), 18, 74, 200, 18, 0);
+    mk(
+        w!("STATIC"),
+        s.label_threads,
+        Default::default(),
+        18,
+        74,
+        200,
+        18,
+        0,
+    );
     mk(
         w!("EDIT"),
         &cfg.default_connections.to_string(),
-        WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_BORDER
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         18,
         96,
         200,
@@ -1232,11 +1667,22 @@ unsafe fn open_settings_modal(parent: HWND) {
         ID_SET_THREADS,
     );
 
-    mk(w!("STATIC"), s.label_max_concurrent, Default::default(), 238, 74, 210, 18, 0);
+    mk(
+        w!("STATIC"),
+        s.label_max_concurrent,
+        Default::default(),
+        238,
+        74,
+        210,
+        18,
+        0,
+    );
     mk(
         w!("EDIT"),
         &cfg.max_concurrent_tasks.to_string(),
-        WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_BORDER
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         238,
         96,
         210,
@@ -1244,11 +1690,22 @@ unsafe fn open_settings_modal(parent: HWND) {
         ID_SET_CONCURRENT,
     );
 
-    mk(w!("STATIC"), s.label_speed_limit, Default::default(), 18, 134, 430, 18, 0);
+    mk(
+        w!("STATIC"),
+        s.label_speed_limit,
+        Default::default(),
+        18,
+        134,
+        430,
+        18,
+        0,
+    );
     mk(
         w!("EDIT"),
         &(cfg.speed_limit_bps / 1024).to_string(),
-        WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_BORDER
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         18,
         156,
         430,
@@ -1256,11 +1713,22 @@ unsafe fn open_settings_modal(parent: HWND) {
         ID_SET_SPEED,
     );
 
-    mk(w!("STATIC"), s.label_proxy, Default::default(), 18, 194, 430, 18, 0);
+    mk(
+        w!("STATIC"),
+        s.label_proxy,
+        Default::default(),
+        18,
+        194,
+        430,
+        18,
+        0,
+    );
     mk(
         w!("EDIT"),
         cfg.proxy_url.as_deref().unwrap_or(""),
-        WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_BORDER
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         18,
         216,
         430,
@@ -1268,11 +1736,22 @@ unsafe fn open_settings_modal(parent: HWND) {
         ID_SET_PROXY,
     );
 
-    mk(w!("STATIC"), s.label_theme, Default::default(), 18, 254, 430, 18, 0);
+    mk(
+        w!("STATIC"),
+        s.label_theme,
+        Default::default(),
+        18,
+        254,
+        430,
+        18,
+        0,
+    );
     if let Some(sys_btn) = mk(
         w!("BUTTON"),
         s.theme_system,
-        WS_GROUP | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+        WS_GROUP
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
         18,
         278,
         112,
@@ -1286,7 +1765,8 @@ unsafe fn open_settings_modal(parent: HWND) {
     if let Some(light_btn) = mk(
         w!("BUTTON"),
         s.theme_light,
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+        WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
         136,
         278,
         90,
@@ -1300,7 +1780,8 @@ unsafe fn open_settings_modal(parent: HWND) {
     if let Some(dark_btn) = mk(
         w!("BUTTON"),
         s.theme_dark,
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+        WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
         232,
         278,
         90,
@@ -1312,14 +1793,25 @@ unsafe fn open_settings_modal(parent: HWND) {
         }
     }
 
-    mk(w!("STATIC"), s.label_close_action, Default::default(), 18, 314, 430, 18, 0);
+    mk(
+        w!("STATIC"),
+        s.label_close_action,
+        Default::default(),
+        18,
+        314,
+        430,
+        18,
+        0,
+    );
     if let Some(c_min) = mk(
         w!("BUTTON"),
         s.close_minimize,
-        WS_GROUP | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+        WS_GROUP
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
         18,
         338,
-        160,
+        196,
         22,
         ID_SET_CLOSE_MIN,
     ) {
@@ -1330,8 +1822,9 @@ unsafe fn open_settings_modal(parent: HWND) {
     if let Some(c_quit) = mk(
         w!("BUTTON"),
         s.close_quit,
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-        186,
+        WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+        220,
         338,
         140,
         22,
@@ -1342,11 +1835,22 @@ unsafe fn open_settings_modal(parent: HWND) {
         }
     }
 
-    mk(w!("STATIC"), s.label_language, Default::default(), 18, 372, 120, 18, 0);
+    mk(
+        w!("STATIC"),
+        s.label_language,
+        Default::default(),
+        18,
+        372,
+        120,
+        18,
+        0,
+    );
     if let Some(zh) = mk(
         w!("BUTTON"),
         "简体中文",
-        WS_GROUP | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+        WS_GROUP
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
         18,
         396,
         100,
@@ -1360,7 +1864,8 @@ unsafe fn open_settings_modal(parent: HWND) {
     if let Some(en) = mk(
         w!("BUTTON"),
         "English",
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+        WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
         126,
         396,
         90,
@@ -1385,7 +1890,8 @@ unsafe fn open_settings_modal(parent: HWND) {
     mk(
         w!("BUTTON"),
         s.btn_save,
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+        WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
         362,
         400,
         86,
@@ -1397,8 +1903,240 @@ unsafe fn open_settings_modal(parent: HWND) {
     APP_STATE.with(|c| {
         if let Some(st) = c.borrow_mut().as_mut() {
             st.settings_hwnd = Some(hwnd);
+            st.settings_font = Some(font);
         }
     });
+}
+
+unsafe fn show_tray_popup_menu(hwnd: HWND) {
+    let lang = APP_STATE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|st| st.snapshot.config.language)
+            .unwrap_or(Language::ZhCn)
+    });
+    let s = tr(lang);
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+
+    let add_item = |id: usize, text: &str| {
+        let w = to_wide(text);
+        let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
+    };
+    add_item(CMD_TRAY_SHOW, s.tray_show);
+    add_item(CMD_TRAY_NEW, s.btn_new_download);
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    add_item(CMD_TRAY_PAUSE_ALL, s.btn_pause_all);
+    add_item(CMD_TRAY_RESUME_ALL, s.btn_resume_all);
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    add_item(CMD_TRAY_QUIT, s.tray_quit);
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        Some(0),
+        hwnd,
+        None,
+    )
+    .0 as usize;
+    let _ = DestroyMenu(menu);
+
+    match cmd {
+        CMD_TRAY_SHOW => restore_main_window(hwnd),
+        CMD_TRAY_NEW => {
+            restore_main_window(hwnd);
+            open_add_modal(hwnd, None);
+        }
+        CMD_TRAY_PAUSE_ALL => {
+            APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.manager.pause_all();
+                    st.snapshot = st.manager.snapshot();
+                }
+            });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        CMD_TRAY_RESUME_ALL => {
+            APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.manager.resume_all();
+                    st.snapshot = st.manager.snapshot();
+                }
+            });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        CMD_TRAY_QUIT => request_app_quit(hwnd),
+        _ => {}
+    }
+}
+
+unsafe fn show_card_context_menu(hwnd: HWND, task_id: TaskId) {
+    let maybe_info = APP_STATE.with(|c| {
+        let b = c.borrow();
+        let st = b.as_ref()?;
+        let task = st.manager.get_task(task_id)?;
+        Some((task, st.snapshot.config.language))
+    });
+    let Some((task, lang)) = maybe_info else {
+        return;
+    };
+    let s = tr(lang);
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+
+    let add_item = |id: usize, text: &str| {
+        let w = to_wide(text);
+        let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(w.as_ptr()));
+    };
+
+    if matches!(task.status, TaskStatus::Completed) {
+        add_item(CMD_CTX_OPEN, s.btn_open);
+    }
+    add_item(CMD_CTX_REVEAL, s.btn_reveal);
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    add_item(CMD_CTX_COPY_URL, s.btn_copy_url);
+    if !matches!(task.status, TaskStatus::Completed) {
+        add_item(CMD_CTX_UPDATE_URL, s.menu_update_url);
+    }
+    if matches!(task.status, TaskStatus::Completed) {
+        add_item(CMD_CTX_COPY_SHA256, s.menu_copy_sha256);
+    }
+    if matches!(task.status, TaskStatus::Failed(_)) {
+        add_item(CMD_CTX_VIEW_ERROR, s.menu_view_error);
+    }
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    add_item(CMD_CTX_DELETE_RECORD, s.menu_delete_record);
+    if matches!(task.status, TaskStatus::Completed) && task.final_path.exists() {
+        add_item(CMD_CTX_DELETE_FILE, s.menu_delete_with_file);
+    }
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        Some(0),
+        hwnd,
+        None,
+    )
+    .0 as usize;
+    let _ = DestroyMenu(menu);
+
+    match cmd {
+        CMD_CTX_OPEN => open_file(&task.final_path),
+        CMD_CTX_REVEAL => reveal_task_in_folder(&task),
+        CMD_CTX_COPY_URL => write_clipboard_text(hwnd, &task.url),
+        CMD_CTX_UPDATE_URL => open_update_url_modal(hwnd, task_id),
+        CMD_CTX_COPY_SHA256 => {
+            if let Some(ref existing) = task.sha256 {
+                write_clipboard_text(hwnd, existing);
+                let title_w = to_wide(s.msg_sha256_copied);
+                let body_w = to_wide(&format!("{}\n\n{existing}", task.filename));
+                let _ = MessageBoxW(
+                    Some(hwnd),
+                    PCWSTR(body_w.as_ptr()),
+                    PCWSTR(title_w.as_ptr()),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            } else {
+                let maybe_async = APP_STATE.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .map(|st| (st.manager.clone(), st.toasts.clone(), st.hwnd.0 as usize))
+                });
+                if let Some((mgr, toasts, hwnd_raw)) = maybe_async {
+                    let fname = task.filename.clone();
+                    mgr.runtime_handle().spawn(async move {
+                        let toast = match mgr.verify_sha256_async(task_id).await {
+                            Ok(hash) => WinToast::Sha256Ready {
+                                filename: fname,
+                                hash,
+                            },
+                            Err(e) => WinToast::Sha256Error {
+                                error: e.to_string(),
+                            },
+                        };
+                        toasts.lock().unwrap().push(toast);
+                        let h = HWND(hwnd_raw as *mut std::ffi::c_void);
+                        let _ = PostMessageW(Some(h), WM_APP_TOAST, WPARAM(0), LPARAM(0));
+                    });
+                }
+            }
+        }
+        CMD_CTX_VIEW_ERROR => {
+            if let TaskStatus::Failed(ref err) = task.status {
+                let title_w = to_wide(&task.filename);
+                let body_w = to_wide(&format!("{err}\n\nURL: {}", task.url));
+                let _ = MessageBoxW(
+                    Some(hwnd),
+                    PCWSTR(body_w.as_ptr()),
+                    PCWSTR(title_w.as_ptr()),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
+        CMD_CTX_DELETE_RECORD => {
+            APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    let _ = st.manager.remove(task_id, false);
+                    st.snapshot = st.manager.snapshot();
+                }
+            });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        CMD_CTX_DELETE_FILE => {
+            let title_w = to_wide(s.confirm_delete_file_title);
+            let msg_w = to_wide(s.confirm_delete_file_msg);
+            let res = MessageBoxW(
+                Some(hwnd),
+                PCWSTR(msg_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            );
+            if res == IDYES {
+                APP_STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        let _ = st.manager.remove(task_id, true);
+                        st.snapshot = st.manager.snapshot();
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        _ => {}
+    }
+}
+
+unsafe fn request_app_quit(hwnd: HWND) {
+    let active_and_lang = APP_STATE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|st| (st.manager.has_active_tasks(), st.snapshot.config.language))
+    });
+    if let Some((true, lang)) = active_and_lang {
+        let s = tr(lang);
+        let msg_w = to_wide(s.confirm_quit_message);
+        let title_w = to_wide(s.confirm_quit_title);
+        let res = MessageBoxW(
+            Some(hwnd),
+            PCWSTR(msg_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        );
+        if res != IDYES {
+            return;
+        }
+    }
+    let _ = DestroyWindow(hwnd);
 }
 
 unsafe extern "system" fn main_wnd_proc(
@@ -1416,6 +2154,25 @@ unsafe extern "system" fn main_wnd_proc(
         WM_SIZE => {
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).into() {
+                    let over_hit = APP_STATE.with(|c| {
+                        c.borrow()
+                            .as_ref()
+                            .is_some_and(|st| st.hits.iter().any(|h| pt_in_rect(pt.x, pt.y, h.rect)))
+                    });
+                    if over_hit {
+                        if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                            SetCursor(Some(hand));
+                            return LRESULT(1);
+                        }
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SETTINGCHANGE => {
             let changed = APP_STATE.with(|c| {
@@ -1436,13 +2193,98 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_SHOW => {
+            restore_main_window(hwnd);
+            LRESULT(0)
+        }
+        WM_COPYDATA => {
+            if lparam.0 != 0 {
+                let cds = &*(lparam.0 as *const COPYDATASTRUCT);
+                if cds.dwData == COPYDATA_ADD_URLS && !cds.lpData.is_null() && cds.cbData >= 2 {
+                    let u16_len = (cds.cbData as usize) / 2;
+                    let slice = std::slice::from_raw_parts(cds.lpData as *const u16, u16_len);
+                    let raw = String::from_utf16_lossy(slice)
+                        .trim_end_matches('\0')
+                        .to_string();
+                    APP_STATE.with(|c| {
+                        if let Some(st) = c.borrow_mut().as_mut() {
+                            let _ = st.manager.add_batch_urls(&raw, None, None, None);
+                            st.snapshot = st.manager.snapshot();
+                        }
+                    });
+                    restore_main_window(hwnd);
+                }
+            }
+            LRESULT(1)
+        }
         WM_APP_REFRESH => {
-            APP_STATE.with(|c| {
+            let new_tip = APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     st.snapshot = st.manager.snapshot();
+                    let tip = if st.snapshot.active_count > 0 {
+                        format!("BoltDL · ↓ {}", format_speed(st.snapshot.total_speed_bps))
+                    } else {
+                        "BoltDL".to_string()
+                    };
+                    if tip != st.last_tray_tip {
+                        st.last_tray_tip = tip.clone();
+                        return Some(tip);
+                    }
+                }
+                None
+            });
+            if let Some(tip) = new_tip {
+                update_tray_tooltip(hwnd, &tip);
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_APP_TOAST => {
+            let (toasts, lang) = APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.snapshot = st.manager.snapshot();
+                    let list = std::mem::take(&mut *st.toasts.lock().unwrap());
+                    (list, st.snapshot.config.language)
+                } else {
+                    (Vec::new(), Language::ZhCn)
                 }
             });
             let _ = InvalidateRect(Some(hwnd), None, false);
+            let s = tr(lang);
+            for t in toasts {
+                match t {
+                    WinToast::Sha256Ready { filename, hash } => {
+                        write_clipboard_text(hwnd, &hash);
+                        let title_w = to_wide(s.msg_sha256_copied);
+                        let body_w = to_wide(&format!("{filename}\n\n{hash}"));
+                        let _ = MessageBoxW(
+                            Some(hwnd),
+                            PCWSTR(body_w.as_ptr()),
+                            PCWSTR(title_w.as_ptr()),
+                            MB_OK | MB_ICONINFORMATION,
+                        );
+                    }
+                    WinToast::Sha256Error { error } => {
+                        let title_w = to_wide(s.status_failed);
+                        let body_w = to_wide(&error);
+                        let _ = MessageBoxW(
+                            Some(hwnd),
+                            PCWSTR(body_w.as_ptr()),
+                            PCWSTR(title_w.as_ptr()),
+                            MB_OK | MB_ICONWARNING,
+                        );
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+            match mouse_msg {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore_main_window(hwnd),
+                WM_RBUTTONUP => show_tray_popup_menu(hwnd),
+                _ => {}
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -1455,13 +2297,57 @@ unsafe extern "system" fn main_wnd_proc(
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
+        WM_LBUTTONDBLCLK => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let maybe_task = APP_STATE.with(|c| {
+                let b = c.borrow();
+                let st = b.as_ref()?;
+                if st.hits.iter().any(|h| pt_in_rect(x, y, h.rect)) {
+                    return None;
+                }
+                let card_id = st
+                    .cards
+                    .iter()
+                    .find(|card| pt_in_rect(x, y, card.rect))
+                    .map(|card| card.id)?;
+                st.manager.get_task(card_id)
+            });
+            if let Some(task) = maybe_task {
+                if matches!(task.status, TaskStatus::Completed) {
+                    open_file(&task.final_path);
+                } else {
+                    reveal_task_in_folder(&task);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let card_id = APP_STATE.with(|c| {
+                c.borrow().as_ref().and_then(|st| {
+                    st.cards
+                        .iter()
+                        .find(|card| pt_in_rect(x, y, card.rect))
+                        .map(|card| card.id)
+                })
+            });
+            if let Some(id) = card_id {
+                show_card_context_menu(hwnd, id);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let action = APP_STATE.with(|c| {
-                c.borrow()
-                    .as_ref()
-                    .and_then(|st| st.hits.iter().find(|h| pt_in_rect(x, y, h.rect)).map(|h| h.action))
+                c.borrow().as_ref().and_then(|st| {
+                    st.hits
+                        .iter()
+                        .find(|h| pt_in_rect(x, y, h.rect))
+                        .map(|h| h.action)
+                })
             });
             if let Some(act) = action {
                 match act {
@@ -1551,38 +2437,30 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            let decision_and_lang = APP_STATE.with(|c| {
-                c.borrow()
-                    .as_ref()
-                    .map(|st| (st.manager.close_decision(), st.snapshot.config.language))
-            });
-            match decision_and_lang {
-                Some((CloseDecision::Minimize, _)) => {
-                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            let decision = APP_STATE.with(|c| c.borrow().as_ref().map(|st| st.manager.close_decision()));
+            match decision {
+                Some(CloseDecision::Minimize) => {
+                    // Truly hide to System Tray (zero taskbar clutter, click tray icon to restore).
+                    let _ = ShowWindow(hwnd, SW_HIDE);
                 }
-                Some((CloseDecision::ConfirmQuit, lang)) => {
-                    let s = tr(lang);
-                    let msg_w = to_wide(s.confirm_quit_message);
-                    let title_w = to_wide(s.confirm_quit_title);
-                    let res = MessageBoxW(
-                        Some(hwnd),
-                        PCWSTR(msg_w.as_ptr()),
-                        PCWSTR(title_w.as_ptr()),
-                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-                    );
-                    if res == IDYES {
-                        let _ = DestroyWindow(hwnd);
-                    }
-                }
-                _ => {
-                    let _ = DestroyWindow(hwnd);
-                }
+                _ => request_app_quit(hwnd),
             }
             LRESULT(0)
         }
         WM_DESTROY => {
+            remove_tray_icon(hwnd);
             APP_STATE.with(|c| {
-                if let Some(st) = c.borrow().as_ref() {
+                if let Some(mut st) = c.borrow_mut().take() {
+                    if let Some(f) = st.add_font.take() {
+                        let _ = DeleteObject(HGDIOBJ(f.0));
+                    }
+                    if let Some(f) = st.settings_font.take() {
+                        let _ = DeleteObject(HGDIOBJ(f.0));
+                    }
+                    if let Some(f) = st.update_url_font.take() {
+                        let _ = DeleteObject(HGDIOBJ(f.0));
+                    }
+                    let _ = st.app_icon;
                     st.manager.shutdown();
                 }
             });
@@ -1617,10 +2495,15 @@ unsafe extern "system" fn add_modal_proc(
                 }
                 ID_ADD_OK => {
                     let url = get_control_text(hwnd, ID_ADD_URL);
+                    let headers_raw = get_control_text(hwnd, ID_ADD_HEADERS);
                     let dir = get_control_text(hwnd, ID_ADD_DIR);
                     let name = get_control_text(hwnd, ID_ADD_NAME);
-                    let threads = get_control_text(hwnd, ID_ADD_THREADS).trim().parse::<usize>().ok();
-                    let ok = APP_STATE.with(|c| {
+                    let threads = get_control_text(hwnd, ID_ADD_THREADS)
+                        .trim()
+                        .parse::<usize>()
+                        .ok();
+                    let extra_headers = parse_header_lines(&headers_raw);
+                    let (ok, lang) = APP_STATE.with(|c| {
                         if let Some(st) = c.borrow_mut().as_mut() {
                             let save_dir = if dir.trim().is_empty() {
                                 None
@@ -1632,15 +2515,34 @@ unsafe extern "system" fn add_modal_proc(
                             } else {
                                 Some(name.trim().to_string())
                             };
-                            let res = st.manager.add_batch_urls(&url, save_dir, fname, threads);
+                            let res = st.manager.add_batch_with_headers(
+                                &url,
+                                &extra_headers,
+                                save_dir,
+                                fname,
+                                threads,
+                            );
                             st.snapshot = st.manager.snapshot();
-                            res.iter().any(|r| r.is_ok())
+                            (
+                                res.iter().any(|r| r.is_ok()),
+                                st.snapshot.config.language,
+                            )
                         } else {
-                            false
+                            (false, Language::ZhCn)
                         }
                     });
                     if ok {
                         let _ = DestroyWindow(hwnd);
+                    } else {
+                        let s = tr(lang);
+                        let msg_w = to_wide(s.msg_invalid_url);
+                        let title_w = to_wide(s.app_name);
+                        let _ = MessageBoxW(
+                            Some(hwnd),
+                            PCWSTR(msg_w.as_ptr()),
+                            PCWSTR(title_w.as_ptr()),
+                            MB_OK | MB_ICONWARNING,
+                        );
                     }
                     return LRESULT(0);
                 }
@@ -1660,6 +2562,67 @@ unsafe extern "system" fn add_modal_proc(
             APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     st.add_hwnd = None;
+                    if let Some(f) = st.add_font.take() {
+                        let _ = DeleteObject(HGDIOBJ(f.0));
+                    }
+                    let _ = EnableWindow(st.hwnd, true);
+                    let _ = SetForegroundWindow(st.hwnd);
+                    let _ = InvalidateRect(Some(st.hwnd), None, false);
+                }
+            });
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn update_url_modal_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            match id {
+                ID_UPD_OK => {
+                    let raw = get_control_text(hwnd, ID_UPD_URL);
+                    let ok = APP_STATE.with(|c| {
+                        if let Some(st) = c.borrow_mut().as_mut() {
+                            if let Some(tid) = st.update_url_task_id {
+                                let res = st.manager.update_task_url(tid, &raw).is_ok();
+                                st.snapshot = st.manager.snapshot();
+                                return res;
+                            }
+                        }
+                        false
+                    });
+                    if ok {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    return LRESULT(0);
+                }
+                ID_UPD_CANCEL => {
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.update_url_hwnd = None;
+                    st.update_url_task_id = None;
+                    if let Some(f) = st.update_url_font.take() {
+                        let _ = DeleteObject(HGDIOBJ(f.0));
+                    }
                     let _ = EnableWindow(st.hwnd, true);
                     let _ = SetForegroundWindow(st.hwnd);
                     let _ = InvalidateRect(Some(st.hwnd), None, false);
@@ -1695,33 +2658,50 @@ unsafe extern "system" fn settings_modal_proc(
                 }
                 ID_SET_OK => {
                     let dir = get_control_text(hwnd, ID_SET_DIR);
-                    let threads = get_control_text(hwnd, ID_SET_THREADS).trim().parse::<usize>().ok();
-                    let conc = get_control_text(hwnd, ID_SET_CONCURRENT).trim().parse::<usize>().ok();
-                    let speed_kb = get_control_text(hwnd, ID_SET_SPEED).trim().parse::<u64>().ok();
+                    let threads = get_control_text(hwnd, ID_SET_THREADS)
+                        .trim()
+                        .parse::<usize>()
+                        .ok();
+                    let conc = get_control_text(hwnd, ID_SET_CONCURRENT)
+                        .trim()
+                        .parse::<usize>()
+                        .ok();
+                    let speed_kb = get_control_text(hwnd, ID_SET_SPEED)
+                        .trim()
+                        .parse::<u64>()
+                        .ok();
                     let proxy = get_control_text(hwnd, ID_SET_PROXY);
                     let is_theme_light = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
                         Some(hwnd),
                         ID_SET_THEME_LIGHT as i32,
                     )
-                    .map(|ch| SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1)
+                    .map(|ch| {
+                        SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1
+                    })
                     .unwrap_or(false);
                     let is_theme_dark = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
                         Some(hwnd),
                         ID_SET_THEME_DARK as i32,
                     )
-                    .map(|ch| SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1)
+                    .map(|ch| {
+                        SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1
+                    })
                     .unwrap_or(false);
                     let is_close_min = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
                         Some(hwnd),
                         ID_SET_CLOSE_MIN as i32,
                     )
-                    .map(|ch| SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1)
+                    .map(|ch| {
+                        SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1
+                    })
                     .unwrap_or(true);
                     let is_en = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
                         Some(hwnd),
                         ID_SET_EN as i32,
                     )
-                    .map(|ch| SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1)
+                    .map(|ch| {
+                        SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1
+                    })
                     .unwrap_or(false);
 
                     APP_STATE.with(|c| {
@@ -1778,6 +2758,9 @@ unsafe extern "system" fn settings_modal_proc(
             APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     st.settings_hwnd = None;
+                    if let Some(f) = st.settings_font.take() {
+                        let _ = DeleteObject(HGDIOBJ(f.0));
+                    }
                     let _ = EnableWindow(st.hwnd, true);
                     let _ = SetForegroundWindow(st.hwnd);
                     let _ = InvalidateRect(Some(st.hwnd), None, false);
@@ -1799,7 +2782,7 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
 
         let main_cls = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(main_wnd_proc),
             hInstance: hinst.into(),
             hCursor: cursor,
@@ -1809,25 +2792,27 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         };
         RegisterClassW(&main_cls);
 
-        let add_cls = WNDCLASSW {
-            lpfnWndProc: Some(add_modal_proc),
-            hInstance: hinst.into(),
-            hCursor: cursor,
-            hbrBackground: HBRUSH((windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as *mut std::ffi::c_void),
-            lpszClassName: w!("BoltAddModalClass"),
-            ..Default::default()
-        };
-        RegisterClassW(&add_cls);
-
-        let set_cls = WNDCLASSW {
-            lpfnWndProc: Some(settings_modal_proc),
-            hInstance: hinst.into(),
-            hCursor: cursor,
-            hbrBackground: HBRUSH((windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as *mut std::ffi::c_void),
-            lpszClassName: w!("BoltSettingsModalClass"),
-            ..Default::default()
-        };
-        RegisterClassW(&set_cls);
+        let bg_btnface = HBRUSH(
+            (windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as *mut std::ffi::c_void,
+        );
+        for (cls_name, proc_fn) in [
+            (
+                w!("BoltAddModalClass"),
+                add_modal_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            ),
+            (w!("BoltSettingsModalClass"), settings_modal_proc),
+            (w!("BoltUpdateUrlModalClass"), update_url_modal_proc),
+        ] {
+            let cls = WNDCLASSW {
+                lpfnWndProc: Some(proc_fn),
+                hInstance: hinst.into(),
+                hCursor: cursor,
+                hbrBackground: bg_btnface,
+                lpszClassName: cls_name,
+                ..Default::default()
+            };
+            RegisterClassW(&cls);
+        }
 
         let hwnd = CreateWindowExW(
             Default::default(),
@@ -1848,27 +2833,36 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         let snap = manager.snapshot();
         let dark_mode = resolve_dark_mode(snap.config.theme);
         apply_window_theme(hwnd, dark_mode);
+        setup_tray_icon(hwnd, icon, "BoltDL");
 
         let startup_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
         APP_STATE.with(|c| {
             *c.borrow_mut() = Some(WinAppState {
                 manager: manager.clone(),
                 hwnd,
+                app_icon: icon,
                 filter: FilterTab::All,
                 scroll_y: 0,
                 max_scroll_y: 0,
                 snapshot: snap,
                 hits: Vec::new(),
+                cards: Vec::new(),
                 dark_mode,
                 startup_ms,
                 add_hwnd: None,
+                add_font: None,
                 settings_hwnd: None,
+                settings_font: None,
+                update_url_hwnd: None,
+                update_url_font: None,
+                update_url_task_id: None,
+                toasts: Arc::new(Mutex::new(Vec::new())),
+                last_tray_tip: "BoltDL".to_string(),
             });
         });
 
         let _ = ShowWindow(hwnd, SW_SHOW);
 
-        // Zero-polling push updates: post WM_APP_REFRESH straight to HWND when engine emits events.
         let hwnd_raw = hwnd.0 as usize;
         let mut rx = manager.subscribe();
         manager.runtime_handle().spawn(async move {

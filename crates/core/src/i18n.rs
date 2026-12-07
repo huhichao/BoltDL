@@ -97,6 +97,8 @@ pub struct Strings {
     pub modal_new_title: &'static str,
     pub label_url: &'static str,
     pub placeholder_url: &'static str,
+    pub label_headers: &'static str,
+    pub placeholder_headers: &'static str,
     pub label_save_dir: &'static str,
     pub label_filename: &'static str,
     pub placeholder_filename: &'static str,
@@ -121,6 +123,17 @@ pub struct Strings {
     pub theme_dark: &'static str,
     pub tray_show: &'static str,
     pub tray_quit: &'static str,
+    pub tray_idle: &'static str,
+    pub menu_copy_sha256: &'static str,
+    pub menu_update_url: &'static str,
+    pub menu_view_error: &'static str,
+    pub menu_delete_record: &'static str,
+    pub menu_delete_with_file: &'static str,
+    pub confirm_delete_file_title: &'static str,
+    pub confirm_delete_file_msg: &'static str,
+    pub modal_update_url_title: &'static str,
+    pub modal_update_url_prompt: &'static str,
+    pub msg_sha256_copied: &'static str,
     pub unit_threads: &'static str,
     pub unit_eta_prefix: &'static str,
     pub unit_unknown_size: &'static str,
@@ -158,11 +171,13 @@ pub const ZH_CN: Strings = Strings {
     status_failed: "失败",
     status_canceled: "已取消",
     empty_title: "暂无下载任务",
-    empty_subtitle_mac: "按 ⌘V 直接粘贴链接，或点击左上角「新建下载」",
-    empty_subtitle_win: "按 Ctrl+V 直接粘贴链接，或点击上方「新建下载」",
+    empty_subtitle_mac: "按 ⌘V 直接粘贴链接或 curl 命令，也可拖入链接",
+    empty_subtitle_win: "按 Ctrl+V 直接粘贴链接或 curl 命令，或点击上方「新建下载」",
     modal_new_title: "新建下载",
-    label_url: "下载链接（支持多行批量粘贴）",
-    placeholder_url: "https://example.com/file.zip",
+    label_url: "下载链接（支持多行批量链接，或直接粘贴 curl 命令）",
+    placeholder_url: "https://example.com/file.zip 或 curl 'https://...'",
+    label_headers: "自定义请求头 / Cookie（可选，每行一个 Key: Value）",
+    placeholder_headers: "Referer: https://example.com  或  Cookie: session=...",
     label_save_dir: "保存目录",
     label_filename: "自定义文件名（可选）",
     placeholder_filename: "留空则自动识别",
@@ -176,10 +191,10 @@ pub const ZH_CN: Strings = Strings {
     label_language: "界面语言",
     label_theme: "外观主题",
     label_close_action: "关闭主窗口时",
-    close_minimize: "最小化到任务栏",
+    close_minimize: "隐藏到菜单栏 / 托盘",
     close_quit: "直接退出",
     confirm_quit_title: "确认退出 BoltDL？",
-    confirm_quit_message: "当前仍有正在进行的下载任务，退出会暂停任务并保存进度。",
+    confirm_quit_message: "当前仍有正在进行的下载任务，退出会安全刷盘并保存分片进度。",
     btn_quit_confirm: "确认退出",
     theme_system: "跟随系统",
     theme_auto_short: "自动",
@@ -187,6 +202,17 @@ pub const ZH_CN: Strings = Strings {
     theme_dark: "深色",
     tray_show: "显示主窗口",
     tray_quit: "退出 BoltDL",
+    tray_idle: "空闲",
+    menu_copy_sha256: "计算并复制 SHA-256",
+    menu_update_url: "刷新下载链接（保留进度续传）...",
+    menu_view_error: "查看完整错误信息",
+    menu_delete_record: "从列表移除",
+    menu_delete_with_file: "彻底删除（含本地文件）",
+    confirm_delete_file_title: "确认彻底删除本地文件？",
+    confirm_delete_file_msg: "此操作将移除任务并永久删除已下载的本地文件，不可恢复。",
+    modal_update_url_title: "刷新下载链接",
+    modal_update_url_prompt: "粘贴新的有效直链或 curl 命令（保留当前已下载分片继续传输）：",
+    msg_sha256_copied: "SHA-256 校验值已复制到剪贴板",
     unit_threads: "线程",
     unit_eta_prefix: "剩余",
     unit_unknown_size: "未知大小",
@@ -224,11 +250,13 @@ pub const EN_US: Strings = Strings {
     status_failed: "Failed",
     status_canceled: "Canceled",
     empty_title: "No Downloads Yet",
-    empty_subtitle_mac: "Press ⌘V to paste a link, or click New Download",
-    empty_subtitle_win: "Press Ctrl+V to paste a link, or click New Download",
+    empty_subtitle_mac: "Press ⌘V to paste URL(s) or a curl command, or drop links here",
+    empty_subtitle_win: "Press Ctrl+V to paste URL(s) or a curl command, or click New Download",
     modal_new_title: "New Download",
-    label_url: "Download URL (one per line for batch)",
-    placeholder_url: "https://example.com/file.zip",
+    label_url: "Download URL (batch one per line, or paste a curl command)",
+    placeholder_url: "https://example.com/file.zip or curl 'https://...'",
+    label_headers: "Custom Headers / Cookie (optional, one Key: Value per line)",
+    placeholder_headers: "Referer: https://example.com  or  Cookie: session=...",
     label_save_dir: "Save to",
     label_filename: "Custom filename (optional)",
     placeholder_filename: "Auto-detect if blank",
@@ -242,10 +270,10 @@ pub const EN_US: Strings = Strings {
     label_language: "Language",
     label_theme: "Appearance",
     label_close_action: "On Window Close",
-    close_minimize: "Minimize to taskbar",
+    close_minimize: "Hide to Menu Bar / Tray",
     close_quit: "Quit directly",
     confirm_quit_title: "Quit BoltDL?",
-    confirm_quit_message: "Downloads are currently in progress. Quitting will pause tasks and save progress.",
+    confirm_quit_message: "Downloads are in progress. Quitting will flush buffers and save segment progress.",
     btn_quit_confirm: "Quit",
     theme_system: "System",
     theme_auto_short: "Auto",
@@ -253,6 +281,17 @@ pub const EN_US: Strings = Strings {
     theme_dark: "Dark",
     tray_show: "Show Window",
     tray_quit: "Quit BoltDL",
+    tray_idle: "Idle",
+    menu_copy_sha256: "Compute & Copy SHA-256",
+    menu_update_url: "Refresh Download URL (Keep Progress)...",
+    menu_view_error: "View Full Error Details",
+    menu_delete_record: "Remove from List",
+    menu_delete_with_file: "Delete Task & Local File",
+    confirm_delete_file_title: "Delete Local File Permanently?",
+    confirm_delete_file_msg: "This will remove the task and permanently delete the downloaded file from disk.",
+    modal_update_url_title: "Refresh Download URL",
+    modal_update_url_prompt: "Paste the new signed URL or curl command (existing segments will be preserved):",
+    msg_sha256_copied: "SHA-256 hash copied to clipboard",
     unit_threads: "threads",
     unit_eta_prefix: "ETA",
     unit_unknown_size: "Unknown size",
@@ -279,22 +318,7 @@ pub fn theme_button_label(theme: ThemeMode, is_effective_dark: bool, lang: Langu
 }
 
 pub fn format_bytes(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = KB * 1024.0;
-    const GB: f64 = MB * 1024.0;
-    const TB: f64 = GB * 1024.0;
-    let b = bytes as f64;
-    if b >= TB {
-        format!("{:.2} TB", b / TB)
-    } else if b >= GB {
-        format!("{:.2} GB", b / GB)
-    } else if b >= MB {
-        format!("{:.1} MB", b / MB)
-    } else if b >= KB {
-        format!("{:.1} KB", b / KB)
-    } else {
-        format!("{} B", bytes)
-    }
+    crate::storage::format_bytes_raw(bytes)
 }
 
 pub fn format_speed(bps: u64) -> String {

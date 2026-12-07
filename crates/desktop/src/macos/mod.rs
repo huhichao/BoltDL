@@ -1,34 +1,36 @@
 use crate::platform::{
     extract_http_urls, open_file, reveal_task_in_folder, truncate_middle, FilterTab,
 };
-use block2::RcBlock;
 use boltdl_core::{
-    format_bytes, format_eta, format_speed, theme_button_label, tr, CloseDecision,
-    DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus,
-    ThemeMode,
+    format_bytes, format_eta, format_speed, parse_header_lines, theme_button_label, tr,
+    CloseDecision, DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId,
+    TaskStatus, ThemeMode,
 };
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject};
+use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearance, NSAppearanceNameAqua,
-    NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
-    NSBackingStoreType, NSBezierPath, NSBezelStyle, NSButton, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
+    NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationOptions,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSBezierPath,
+    NSBezelStyle, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
+    NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName,
-    NSMenu, NSMenuItem, NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeString, NSScrollView,
+    NSMenu, NSMenuItem, NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeString,
+    NSPasteboardTypeURL, NSRunningApplication, NSScrollView, NSStatusBar, NSStatusItem,
     NSStringDrawing, NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
     NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSDictionary, NSNotification, NSObjectProtocol, NSString, NSTimer,
+    MainThreadMarker, NSArray, NSDictionary, NSNotification, NSObjectProtocol,
+    NSRunLoopCommonModes, NSString,
 };
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const SIDEBAR_W: CGFloat = 204.0;
@@ -37,6 +39,7 @@ const CARD_PAD_X: CGFloat = 18.0;
 const CARD_GAP_Y: CGFloat = 10.0;
 const CARD_H_ACTIVE: CGFloat = 106.0;
 const CARD_H_COMPACT: CGFloat = 86.0;
+const NS_VARIABLE_STATUS_ITEM_LENGTH: CGFloat = -1.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CardAction {
@@ -52,6 +55,12 @@ enum CardAction {
 struct HitButton {
     rect: CGRect,
     action: CardAction,
+}
+
+#[derive(Clone, Copy)]
+struct CardHit {
+    rect: CGRect,
+    id: TaskId,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,12 +90,22 @@ struct ToolbarHit {
     action: ToolbarAction,
 }
 
+enum UiToast {
+    Sha256Ready { filename: String, hash: String },
+    Sha256Error { error: String },
+}
+
 struct SharedUi {
     manager: DownloadManager,
     version: Arc<AtomicU64>,
+    refresh_queued: Arc<AtomicBool>,
+    delegate_addr: Arc<AtomicUsize>,
+    toasts: Arc<Mutex<Vec<UiToast>>>,
     filter: RefCell<FilterTab>,
     cached_snapshot: RefCell<EngineSnapshot>,
     startup_ms: Cell<f64>,
+    context_task_id: Cell<Option<TaskId>>,
+    force_quitting: Cell<bool>,
 }
 
 impl SharedUi {
@@ -95,9 +114,14 @@ impl SharedUi {
         Arc::new(Self {
             manager,
             version: Arc::new(AtomicU64::new(1)),
+            refresh_queued: Arc::new(AtomicBool::new(false)),
+            delegate_addr: Arc::new(AtomicUsize::new(0)),
+            toasts: Arc::new(Mutex::new(Vec::new())),
             filter: RefCell::new(FilterTab::All),
             cached_snapshot: RefCell::new(snap),
             startup_ms: Cell::new(0.0),
+            context_task_id: Cell::new(None),
+            force_quitting: Cell::new(false),
         })
     }
 
@@ -116,6 +140,58 @@ impl SharedUi {
             false
         }
     }
+}
+
+/// Zero-overhead single-instance check via AppKit `NSRunningApplication`.
+pub fn activate_existing_instance() -> bool {
+    let cur_pid = std::process::id() as i32;
+    let apps =
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(&ns_str("com.boltdl.desktop"));
+    for app in apps.iter() {
+        if app.processIdentifier() != cur_pid {
+            #[allow(deprecated)]
+            app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+            return true;
+        }
+    }
+    false
+}
+
+fn wake_main_ui(delegate_addr: &AtomicUsize, refresh_queued: &AtomicBool) {
+    let addr = delegate_addr.load(Ordering::Acquire);
+    if addr == 0 {
+        return;
+    }
+    if !refresh_queued.swap(true, Ordering::AcqRel) {
+        unsafe {
+            let target = &*(addr as *const AnyObject);
+            let modes = NSArray::from_slice(&[NSRunLoopCommonModes]);
+            let _: () = msg_send![
+                target,
+                performSelectorOnMainThread: sel!(onEngineWake:),
+                withObject: Option::<&AnyObject>::None,
+                waitUntilDone: false,
+                modes: &*modes
+            ];
+        }
+    }
+}
+
+fn copy_to_pasteboard(text: &str) {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    pb.setString_forType(&ns_str(text), unsafe { NSPasteboardTypeString });
+}
+
+fn read_pasteboard_download(pb: &NSPasteboard) -> Option<String> {
+    if let Some(s) = unsafe { pb.stringForType(NSPasteboardTypeURL) } {
+        if let Some(u) = extract_http_urls(&s.to_string()) {
+            return Some(u);
+        }
+    }
+    unsafe { pb.stringForType(NSPasteboardTypeString) }
+        .map(|s| s.to_string())
+        .and_then(|raw| extract_http_urls(&raw))
 }
 
 // ---------- Helper drawing utilities ----------
@@ -149,7 +225,12 @@ fn measure_text(text: &str, font: &NSFont) -> CGSize {
     }
 }
 
-fn draw_rounded_rect(rect: CGRect, radius: CGFloat, fill: Option<&NSColor>, stroke: Option<&NSColor>) {
+fn draw_rounded_rect(
+    rect: CGRect,
+    radius: CGFloat,
+    fill: Option<&NSColor>,
+    stroke: Option<&NSColor>,
+) {
     let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, radius, radius);
     if let Some(c) = fill {
         c.setFill();
@@ -182,7 +263,6 @@ fn draw_velocity_bolt(origin: CGPoint, size: CGFloat, mono_color: Option<&NSColo
     let s = size / 256.0;
     let pt = |x: CGFloat, y: CGFloat| CGPoint::new(origin.x + x * s, origin.y + y * s);
 
-    // Upper 60° Mach Cyan impulse streak
     let top = NSBezierPath::bezierPath();
     top.moveToPoint(pt(143.4, 20.0));
     top.lineToPoint(pt(195.4, 20.0));
@@ -196,7 +276,6 @@ fn draw_velocity_bolt(origin: CGPoint, size: CGFloat, mono_color: Option<&NSColo
     }
     top.fill();
 
-    // Lower Electric Blue kinetic bolt-arrow
     let body = NSBezierPath::bezierPath();
     body.moveToPoint(pt(109.9, 78.0));
     body.lineToPoint(pt(161.9, 78.0));
@@ -296,6 +375,14 @@ define_class!(
             true
         }
 
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            let hand = NSCursor::pointingHandCursor();
+            for h in self.ivars().hits.borrow().iter() {
+                self.addCursorRect_cursor(h.rect, &hand);
+            }
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: CGRect) {
             let Some(shared) = self.ivars().shared.get() else {
@@ -307,27 +394,33 @@ define_class!(
             let bounds = self.bounds();
             let mut hits = Vec::new();
 
-            // Brand header (below macOS traffic lights) with official Velocity Bolt vector mark
             draw_velocity_bolt(CGPoint::new(16.0, 41.0), 22.0, None);
             let brand_font = NSFont::systemFontOfSize_weight(17.0, unsafe { NSFontWeightSemibold });
             draw_text("BoltDL", CGPoint::new(43.0, 42.0), &brand_font, &NSColor::labelColor());
 
-            let ver_font = NSFont::monospacedDigitSystemFontOfSize_weight(10.5, unsafe { NSFontWeightRegular });
-            let ver_text = format!("v0.1 · {:.0}ms", shared.startup_ms.get());
-            draw_text(&ver_text, CGPoint::new(20.0, 66.0), &ver_font, &NSColor::tertiaryLabelColor());
+            let ver_font =
+                NSFont::monospacedDigitSystemFontOfSize_weight(10.5, unsafe { NSFontWeightRegular });
+            let ver_text = format!("v{} · {:.0}ms", env!("CARGO_PKG_VERSION"), shared.startup_ms.get());
+            draw_text(
+                &ver_text,
+                CGPoint::new(20.0, 66.0),
+                &ver_font,
+                &NSColor::tertiaryLabelColor(),
+            );
 
-            // Nav tabs
             let tabs = [
                 (FilterTab::All, s.nav_all, snap.tasks.len()),
                 (FilterTab::Active, s.nav_active, snap.active_count),
                 (FilterTab::Completed, s.nav_completed, snap.completed_count),
             ];
             let nav_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightMedium });
-            let count_font = NSFont::monospacedDigitSystemFontOfSize_weight(11.5, unsafe { NSFontWeightMedium });
+            let count_font =
+                NSFont::monospacedDigitSystemFontOfSize_weight(11.5, unsafe { NSFontWeightMedium });
 
             let mut y = 104.0;
             for (tab, label, count) in tabs {
-                let rect = CGRect::new(CGPoint::new(12.0, y), CGSize::new(bounds.size.width - 24.0, 34.0));
+                let rect =
+                    CGRect::new(CGPoint::new(12.0, y), CGSize::new(bounds.size.width - 24.0, 34.0));
                 let selected = tab == cur_tab;
                 if selected {
                     let fill = NSColor::controlAccentColor().colorWithAlphaComponent(0.16);
@@ -357,19 +450,27 @@ define_class!(
                 y += 40.0;
             }
 
-            // Bottom footer: speed + theme toggle + settings
             let footer_top = (bounds.size.height - 116.0).max(y + 20.0);
-            let sep = CGRect::new(CGPoint::new(16.0, footer_top), CGSize::new(bounds.size.width - 32.0, 1.0));
+            let sep = CGRect::new(
+                CGPoint::new(16.0, footer_top),
+                CGSize::new(bounds.size.width - 32.0, 1.0),
+            );
             draw_rounded_rect(sep, 0.0, Some(&NSColor::separatorColor()), None);
 
-            let speed_font = NSFont::monospacedDigitSystemFontOfSize_weight(13.0, unsafe { NSFontWeightSemibold });
+            let speed_font =
+                NSFont::monospacedDigitSystemFontOfSize_weight(13.0, unsafe { NSFontWeightSemibold });
             let speed_str = format!("↓ {}", format_speed(snap.total_speed_bps));
             let speed_col = if snap.total_speed_bps > 0 {
                 accent_blue()
             } else {
                 NSColor::secondaryLabelColor()
             };
-            draw_text(&speed_str, CGPoint::new(18.0, footer_top + 14.0), &speed_font, &speed_col);
+            draw_text(
+                &speed_str,
+                CGPoint::new(18.0, footer_top + 14.0),
+                &speed_font,
+                &speed_col,
+            );
 
             let mtm = MainThreadMarker::from(self);
             let pill_y = footer_top + 46.0;
@@ -379,7 +480,6 @@ define_class!(
             let pill_border = NSColor::separatorColor();
             let btn_font = NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium });
 
-            // Theme toggle pill
             let theme_rect = CGRect::new(CGPoint::new(14.0, pill_y), CGSize::new(half_w, pill_h));
             draw_rounded_rect(theme_rect, 7.0, Some(&pill_bg), Some(&pill_border));
             let theme_label = theme_button_label(
@@ -402,7 +502,6 @@ define_class!(
                 action: SidebarAction::ToggleTheme,
             });
 
-            // Settings pill
             let set_rect = CGRect::new(
                 CGPoint::new(14.0 + half_w + 8.0, pill_y),
                 CGSize::new(half_w, pill_h),
@@ -424,11 +523,16 @@ define_class!(
                 action: SidebarAction::OpenSettings,
             });
 
-            // Subtle right edge hairline
-            let right_edge = CGRect::new(CGPoint::new(bounds.size.width - 1.0, 0.0), CGSize::new(1.0, bounds.size.height));
+            let right_edge = CGRect::new(
+                CGPoint::new(bounds.size.width - 1.0, 0.0),
+                CGSize::new(1.0, bounds.size.height),
+            );
             draw_rounded_rect(right_edge, 0.0, Some(&NSColor::separatorColor()), None);
 
             *self.ivars().hits.borrow_mut() = hits;
+            if let Some(w) = self.window() {
+                w.invalidateCursorRectsForView(self);
+            }
         }
 
         #[unsafe(method(mouseDown:))]
@@ -523,6 +627,14 @@ define_class!(
             true
         }
 
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            let hand = NSCursor::pointingHandCursor();
+            for h in self.ivars().hits.borrow().iter() {
+                self.addCursorRect_cursor(h.rect, &hand);
+            }
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: CGRect) {
             let Some(shared) = self.ivars().shared.get() else {
@@ -540,10 +652,10 @@ define_class!(
             let btn_h = 30.0;
             let btn_y = (bounds.size.height - btn_h) / 2.0 + 2.0;
 
-            // Primary "+ New Download" button
             let new_label = format!("+ {}", s.btn_new_download);
             let nsz = measure_text(&new_label, &btn_font);
-            let new_rect = CGRect::new(CGPoint::new(18.0, btn_y), CGSize::new(nsz.width + 26.0, btn_h));
+            let new_rect =
+                CGRect::new(CGPoint::new(18.0, btn_y), CGSize::new(nsz.width + 26.0, btn_h));
             draw_rounded_rect(new_rect, 8.0, Some(&accent_blue()), None);
             draw_text(
                 &new_label,
@@ -556,7 +668,6 @@ define_class!(
                 action: ToolbarAction::NewDownload,
             });
 
-            // Secondary action pills
             let mut x = new_rect.origin.x + new_rect.size.width + 10.0;
             let secondary_bg = NSColor::labelColor().colorWithAlphaComponent(0.055);
             let secondary_border = NSColor::separatorColor();
@@ -578,11 +689,16 @@ define_class!(
                 x += rect.size.width + 8.0;
             }
 
-            // Bottom hairline divider
-            let line = CGRect::new(CGPoint::new(0.0, bounds.size.height - 1.0), CGSize::new(bounds.size.width, 1.0));
+            let line = CGRect::new(
+                CGPoint::new(0.0, bounds.size.height - 1.0),
+                CGSize::new(bounds.size.width, 1.0),
+            );
             draw_rounded_rect(line, 0.0, Some(&NSColor::separatorColor()), None);
 
             *self.ivars().hits.borrow_mut() = hits;
+            if let Some(w) = self.window() {
+                w.invalidateCursorRectsForView(self);
+            }
         }
 
         #[unsafe(method(mouseDown:))]
@@ -649,12 +765,15 @@ impl ToolbarView {
     }
 }
 
-// ---------- Task List Canvas View (crisp Retina cards + live segment bars) ----------
+// ---------- Task List Canvas View (crisp Retina cards + context menu + drag & drop) ----------
 
 struct TaskListIvars {
     shared: OnceCell<Arc<SharedUi>>,
     hits: RefCell<Vec<HitButton>>,
+    cards: RefCell<Vec<CardHit>>,
     on_refresh: OnceCell<Box<dyn Fn()>>,
+    on_drop_url: OnceCell<Box<dyn Fn(String)>>,
+    delegate_ptr: Cell<usize>,
 }
 
 impl Default for TaskListIvars {
@@ -662,7 +781,10 @@ impl Default for TaskListIvars {
         Self {
             shared: OnceCell::new(),
             hits: RefCell::new(Vec::new()),
+            cards: RefCell::new(Vec::new()),
             on_refresh: OnceCell::new(),
+            on_drop_url: OnceCell::new(),
+            delegate_ptr: Cell::new(0),
         }
     }
 }
@@ -678,6 +800,39 @@ define_class!(
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(resetCursorRects))]
+        fn reset_cursor_rects(&self) {
+            let hand = NSCursor::pointingHandCursor();
+            for h in self.ivars().hits.borrow().iter() {
+                self.addCursorRect_cursor(h.rect, &hand);
+            }
+        }
+
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let pb = sender.draggingPasteboard();
+            if read_pasteboard_download(&pb).is_some() {
+                NSDragOperation::Copy
+            } else {
+                NSDragOperation::None
+            }
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let pb = sender.draggingPasteboard();
+            if let Some(url_text) = read_pasteboard_download(&pb) {
+                if let Some(cb) = self.ivars().on_drop_url.get() {
+                    cb(url_text);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
         }
 
         #[unsafe(method(drawRect:))]
@@ -696,10 +851,13 @@ define_class!(
 
             let tasks: Vec<&DownloadTask> = snap.tasks.iter().filter(|t| filter.matches(t)).collect();
             let mut hits = Vec::new();
+            let mut cards = Vec::new();
 
             if tasks.is_empty() {
-                let title_font = NSFont::systemFontOfSize_weight(15.0, unsafe { NSFontWeightSemibold });
-                let sub_font = NSFont::systemFontOfSize_weight(12.5, unsafe { NSFontWeightRegular });
+                let title_font =
+                    NSFont::systemFontOfSize_weight(15.0, unsafe { NSFontWeightSemibold });
+                let sub_font =
+                    NSFont::systemFontOfSize_weight(12.5, unsafe { NSFontWeightRegular });
 
                 let cy = (bounds.size.height * 0.38).max(110.0);
                 draw_velocity_bolt(
@@ -722,12 +880,15 @@ define_class!(
                     &NSColor::secondaryLabelColor(),
                 );
                 *self.ivars().hits.borrow_mut() = hits;
+                *self.ivars().cards.borrow_mut() = cards;
                 return;
             }
 
             let name_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightMedium });
-            let meta_font = NSFont::monospacedDigitSystemFontOfSize_weight(11.5, unsafe { NSFontWeightRegular });
-            let speed_font = NSFont::monospacedDigitSystemFontOfSize_weight(12.5, unsafe { NSFontWeightSemibold });
+            let meta_font =
+                NSFont::monospacedDigitSystemFontOfSize_weight(11.5, unsafe { NSFontWeightRegular });
+            let speed_font =
+                NSFont::monospacedDigitSystemFontOfSize_weight(12.5, unsafe { NSFontWeightSemibold });
             let badge_font = NSFont::systemFontOfSize_weight(10.0, unsafe { NSFontWeightSemibold });
             let action_font = NSFont::systemFontOfSize_weight(11.5, unsafe { NSFontWeightMedium });
 
@@ -745,12 +906,19 @@ define_class!(
                 } else {
                     CARD_H_COMPACT
                 };
-                let card_rect = CGRect::new(CGPoint::new(CARD_PAD_X, y), CGSize::new(card_w, card_h));
+                let card_rect =
+                    CGRect::new(CGPoint::new(CARD_PAD_X, y), CGSize::new(card_w, card_h));
                 draw_rounded_rect(card_rect, 11.0, Some(&card_bg), Some(&card_border));
+                cards.push(CardHit {
+                    rect: card_rect,
+                    id: task.id,
+                });
 
-                // Left file-type badge
                 let ext = task.extension_badge();
-                let b_rect = CGRect::new(CGPoint::new(CARD_PAD_X + 14.0, y + 16.0), CGSize::new(40.0, 40.0));
+                let b_rect = CGRect::new(
+                    CGPoint::new(CARD_PAD_X + 14.0, y + 16.0),
+                    CGSize::new(40.0, 40.0),
+                );
                 draw_rounded_rect(b_rect, 9.0, Some(&badge_color(&ext)), None);
                 let bsz = measure_text(&ext, &badge_font);
                 draw_text(
@@ -767,15 +935,24 @@ define_class!(
                 let content_right = CARD_PAD_X + card_w - 16.0;
                 let content_w = (content_right - content_x).max(160.0);
 
-                // Right-aligned speed or status
                 let (right_text, right_col) = match &task.status {
                     TaskStatus::Downloading => (format_speed(task.speed_bps), accent_blue()),
                     TaskStatus::Probing => (s.status_probing.to_string(), accent_blue()),
-                    TaskStatus::Queued => (s.status_queued.to_string(), NSColor::secondaryLabelColor()),
-                    TaskStatus::Paused => (s.status_paused.to_string(), NSColor::systemOrangeColor()),
-                    TaskStatus::Completed => (s.status_completed.to_string(), NSColor::systemGreenColor()),
-                    TaskStatus::Failed(_) => (s.status_failed.to_string(), NSColor::systemRedColor()),
-                    TaskStatus::Canceled => (s.status_canceled.to_string(), NSColor::secondaryLabelColor()),
+                    TaskStatus::Queued => {
+                        (s.status_queued.to_string(), NSColor::secondaryLabelColor())
+                    }
+                    TaskStatus::Paused => {
+                        (s.status_paused.to_string(), NSColor::systemOrangeColor())
+                    }
+                    TaskStatus::Completed => {
+                        (s.status_completed.to_string(), NSColor::systemGreenColor())
+                    }
+                    TaskStatus::Failed(_) => {
+                        (s.status_failed.to_string(), NSColor::systemRedColor())
+                    }
+                    TaskStatus::Canceled => {
+                        (s.status_canceled.to_string(), NSColor::secondaryLabelColor())
+                    }
                 };
                 let rsz = measure_text(&right_text, &speed_font);
                 draw_text(
@@ -785,15 +962,19 @@ define_class!(
                     &right_col,
                 );
 
-                // Filename (middle truncated so it never overlaps speed)
                 let max_chars = ((content_w - rsz.width - 16.0) / 7.5).max(16.0) as usize;
                 let display_name = truncate_middle(&task.filename, max_chars);
-                draw_text(&display_name, CGPoint::new(content_x, y + 14.0), &name_font, &NSColor::labelColor());
+                draw_text(
+                    &display_name,
+                    CGPoint::new(content_x, y + 14.0),
+                    &name_font,
+                    &NSColor::labelColor(),
+                );
 
-                // Main smooth progress bar
                 let bar_y = y + 39.0;
                 let bar_h = 5.5;
-                let track_rect = CGRect::new(CGPoint::new(content_x, bar_y), CGSize::new(content_w, bar_h));
+                let track_rect =
+                    CGRect::new(CGPoint::new(content_x, bar_y), CGSize::new(content_w, bar_h));
                 draw_rounded_rect(track_rect, 2.75, Some(&track_bg), None);
 
                 let ratio = task.progress_ratio();
@@ -805,20 +986,25 @@ define_class!(
                         TaskStatus::Failed(_) => NSColor::systemRedColor(),
                         _ => accent_blue(),
                     };
-                    let fill_rect = CGRect::new(CGPoint::new(content_x, bar_y), CGSize::new(fill_w, bar_h));
+                    let fill_rect =
+                        CGRect::new(CGPoint::new(content_x, bar_y), CGSize::new(fill_w, bar_h));
                     draw_rounded_rect(fill_rect, 2.75, Some(&fill_col), None);
                 }
 
-                // Live multi-segment dynamic work-stealing visualizer!
                 if show_segments {
                     if let Some(total) = task.total_size.filter(|&v| v > 0) {
                         let seg_y = bar_y + 10.0;
                         let seg_h = 4.0;
-                        let seg_bg = CGRect::new(CGPoint::new(content_x, seg_y), CGSize::new(content_w, seg_h));
+                        let seg_bg = CGRect::new(
+                            CGPoint::new(content_x, seg_y),
+                            CGSize::new(content_w, seg_h),
+                        );
                         draw_rounded_rect(seg_bg, 2.0, Some(&track_bg), None);
 
-                        let active_col = NSColor::colorWithSRGBRed_green_blue_alpha(0.16, 0.72, 0.98, 0.95);
-                        let done_col = NSColor::colorWithSRGBRed_green_blue_alpha(0.10, 0.50, 0.96, 0.65);
+                        let active_col =
+                            NSColor::colorWithSRGBRed_green_blue_alpha(0.16, 0.72, 0.98, 0.95);
+                        let done_col =
+                            NSColor::colorWithSRGBRed_green_blue_alpha(0.10, 0.50, 0.96, 0.65);
 
                         for seg in &task.segments {
                             if seg.downloaded == 0 {
@@ -827,21 +1013,31 @@ define_class!(
                             let sx = content_x + (seg.start as f64 / total as f64) * content_w;
                             let sw = ((seg.downloaded as f64 / total as f64) * content_w).max(1.5);
                             let col = if seg.active { &active_col } else { &done_col };
-                            let sr = CGRect::new(CGPoint::new(sx, seg_y), CGSize::new(sw.min(content_right - sx), seg_h));
+                            let sr = CGRect::new(
+                                CGPoint::new(sx, seg_y),
+                                CGSize::new(sw.min(content_right - sx), seg_h),
+                            );
                             draw_rounded_rect(sr, 1.5, Some(col), None);
                         }
                     }
                 }
 
-                // Bottom row: metadata + inline action pills
                 let meta_y = if show_segments { y + 66.0 } else { y + 54.0 };
                 let meta_str = match &task.status {
                     TaskStatus::Failed(err) => truncate_middle(err, 52),
                     TaskStatus::Completed => {
-                        format!(
-                            "{} · 100%",
-                            format_bytes(task.total_size.unwrap_or(task.downloaded_bytes))
-                        )
+                        if let Some(ref h) = task.sha256 {
+                            format!(
+                                "{} · SHA-256: {}…",
+                                format_bytes(task.total_size.unwrap_or(task.downloaded_bytes)),
+                                &h[..h.len().min(12)]
+                            )
+                        } else {
+                            format!(
+                                "{} · 100%",
+                                format_bytes(task.total_size.unwrap_or(task.downloaded_bytes))
+                            )
+                        }
                     }
                     _ => {
                         let total_s = task
@@ -849,7 +1045,8 @@ define_class!(
                             .map(format_bytes)
                             .unwrap_or_else(|| s.unit_unknown_size.to_string());
                         let pct = task.progress_ratio() * 100.0;
-                        let threads = task.active_workers.max(if task.status.is_active() { 1 } else { 0 });
+                        let threads =
+                            task.active_workers.max(if task.status.is_active() { 1 } else { 0 });
                         if threads > 0 {
                             format!(
                                 "{} / {} · {:.1}% · {} {} · {} {}",
@@ -871,7 +1068,7 @@ define_class!(
                         }
                     }
                 };
-                // Right-aligned inline action pills
+
                 let actions: Vec<(&str, CardAction)> = match task.status {
                     TaskStatus::Downloading | TaskStatus::Probing | TaskStatus::Queued => vec![
                         (s.btn_cancel, CardAction::Cancel(task.id)),
@@ -914,7 +1111,10 @@ define_class!(
                         &action_font,
                         &NSColor::labelColor(),
                     );
-                    hits.push(HitButton { rect: prect, action: act });
+                    hits.push(HitButton {
+                        rect: prect,
+                        action: act,
+                    });
                     rx_cursor -= 6.0;
                 }
 
@@ -936,6 +1136,10 @@ define_class!(
             }
 
             *self.ivars().hits.borrow_mut() = hits;
+            *self.ivars().cards.borrow_mut() = cards;
+            if let Some(w) = self.window() {
+                w.invalidateCursorRectsForView(self);
+            }
         }
 
         #[unsafe(method(mouseDown:))]
@@ -980,6 +1184,144 @@ define_class!(
                         cb();
                     }
                 }
+                return;
+            }
+
+            // Double-clicking a card opens completed files directly or reveals active `.part` files!
+            if event.clickCount() == 2 {
+                let card_id = self
+                    .ivars()
+                    .cards
+                    .borrow()
+                    .iter()
+                    .find(|c| point_in_rect(loc, c.rect))
+                    .map(|c| c.id);
+                if let (Some(id), Some(shared)) = (card_id, self.ivars().shared.get()) {
+                    if let Some(t) = shared.manager.get_task(id) {
+                        if matches!(t.status, TaskStatus::Completed) {
+                            open_file(&t.final_path);
+                        } else {
+                            reveal_task_in_folder(&t);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            let loc = self.convertPoint_fromView(event.locationInWindow(), None);
+            let card_id = self
+                .ivars()
+                .cards
+                .borrow()
+                .iter()
+                .find(|c| point_in_rect(loc, c.rect))
+                .map(|c| c.id);
+            let del_ptr = self.ivars().delegate_ptr.get();
+            if let (Some(id), Some(shared)) = (card_id, self.ivars().shared.get()) {
+                if del_ptr == 0 {
+                    return;
+                }
+                let Some(task) = shared.manager.get_task(id) else {
+                    return;
+                };
+                shared.context_task_id.set(Some(id));
+
+                let mtm = MainThreadMarker::from(self);
+                let s = tr(shared.manager.config().language);
+                let menu = NSMenu::new(mtm);
+                let target: &AnyObject = unsafe { &*(del_ptr as *const AnyObject) };
+
+                unsafe {
+                    if matches!(task.status, TaskStatus::Completed) {
+                        let item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                            mtm.alloc(),
+                            &ns_str(s.btn_open),
+                            Some(sel!(onCtxOpenFile:)),
+                            &ns_str(""),
+                        );
+                        item.setTarget(Some(target));
+                        menu.addItem(&item);
+                    }
+
+                    let rev = NSMenuItem::initWithTitle_action_keyEquivalent(
+                        mtm.alloc(),
+                        &ns_str(s.btn_reveal),
+                        Some(sel!(onCtxReveal:)),
+                        &ns_str(""),
+                    );
+                    rev.setTarget(Some(target));
+                    menu.addItem(&rev);
+
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+                    let copy_u = NSMenuItem::initWithTitle_action_keyEquivalent(
+                        mtm.alloc(),
+                        &ns_str(s.btn_copy_url),
+                        Some(sel!(onCtxCopyUrl:)),
+                        &ns_str(""),
+                    );
+                    copy_u.setTarget(Some(target));
+                    menu.addItem(&copy_u);
+
+                    if !matches!(task.status, TaskStatus::Completed) {
+                        let upd = NSMenuItem::initWithTitle_action_keyEquivalent(
+                            mtm.alloc(),
+                            &ns_str(s.menu_update_url),
+                            Some(sel!(onCtxUpdateUrl:)),
+                            &ns_str(""),
+                        );
+                        upd.setTarget(Some(target));
+                        menu.addItem(&upd);
+                    }
+
+                    if matches!(task.status, TaskStatus::Completed) {
+                        let sha = NSMenuItem::initWithTitle_action_keyEquivalent(
+                            mtm.alloc(),
+                            &ns_str(s.menu_copy_sha256),
+                            Some(sel!(onCtxCopySha256:)),
+                            &ns_str(""),
+                        );
+                        sha.setTarget(Some(target));
+                        menu.addItem(&sha);
+                    }
+
+                    if matches!(task.status, TaskStatus::Failed(_)) {
+                        let err_item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                            mtm.alloc(),
+                            &ns_str(s.menu_view_error),
+                            Some(sel!(onCtxViewError:)),
+                            &ns_str(""),
+                        );
+                        err_item.setTarget(Some(target));
+                        menu.addItem(&err_item);
+                    }
+
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+                    let del_rec = NSMenuItem::initWithTitle_action_keyEquivalent(
+                        mtm.alloc(),
+                        &ns_str(s.menu_delete_record),
+                        Some(sel!(onCtxDeleteRecord:)),
+                        &ns_str(""),
+                    );
+                    del_rec.setTarget(Some(target));
+                    menu.addItem(&del_rec);
+
+                    if matches!(task.status, TaskStatus::Completed) && task.final_path.exists() {
+                        let del_all = NSMenuItem::initWithTitle_action_keyEquivalent(
+                            mtm.alloc(),
+                            &ns_str(s.menu_delete_with_file),
+                            Some(sel!(onCtxDeleteWithFile:)),
+                            &ns_str(""),
+                        );
+                        del_all.setTarget(Some(target));
+                        menu.addItem(&del_all);
+                    }
+                }
+
+                NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
             }
         }
     }
@@ -990,12 +1332,19 @@ impl TaskListView {
         mtm: MainThreadMarker,
         frame: CGRect,
         shared: Arc<SharedUi>,
+        delegate_ptr: usize,
         on_refresh: Box<dyn Fn()>,
+        on_drop_url: Box<dyn Fn(String)>,
     ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(TaskListIvars::default());
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         let _ = view.ivars().shared.set(shared);
+        view.ivars().delegate_ptr.set(delegate_ptr);
         let _ = view.ivars().on_refresh.set(on_refresh);
+        let _ = view.ivars().on_drop_url.set(on_drop_url);
+        let drag_types =
+            unsafe { NSArray::from_slice(&[NSPasteboardTypeURL, NSPasteboardTypeString]) };
+        view.registerForDraggedTypes(&drag_types);
         view
     }
 
@@ -1009,7 +1358,11 @@ impl TaskListView {
         for t in snap.tasks.iter().filter(|t| filter.matches(t)) {
             let show_seg = t.segments.len() > 1
                 && matches!(t.status, TaskStatus::Downloading | TaskStatus::Paused);
-            h += if show_seg { CARD_H_ACTIVE } else { CARD_H_COMPACT } + CARD_GAP_Y;
+            h += if show_seg {
+                CARD_H_ACTIVE
+            } else {
+                CARD_H_COMPACT
+            } + CARD_GAP_Y;
         }
         h.max(min_h)
     }
@@ -1022,13 +1375,17 @@ struct AppDelegateIvars {
     start_instant: Cell<Option<Instant>>,
     last_seen_ver: Cell<u64>,
     window: OnceCell<Retained<NSWindow>>,
+    status_item: OnceCell<Retained<NSStatusItem>>,
+    status_show_item: OnceCell<Retained<NSMenuItem>>,
+    status_new_item: OnceCell<Retained<NSMenuItem>>,
+    status_pause_item: OnceCell<Retained<NSMenuItem>>,
+    status_resume_item: OnceCell<Retained<NSMenuItem>>,
+    status_quit_item: OnceCell<Retained<NSMenuItem>>,
     sidebar_effect: OnceCell<Retained<NSVisualEffectView>>,
     sidebar: OnceCell<Retained<SidebarView>>,
     toolbar: OnceCell<Retained<ToolbarView>>,
     scroll: OnceCell<Retained<NSScrollView>>,
     task_list: OnceCell<Retained<TaskListView>>,
-    timer: OnceCell<Retained<NSTimer>>,
-    // Active modal panels & fields
     add_panel: RefCell<Option<AddModalHandles>>,
     settings_panel: RefCell<Option<SettingsModalHandles>>,
 }
@@ -1036,6 +1393,7 @@ struct AppDelegateIvars {
 struct AddModalHandles {
     panel: Retained<NSPanel>,
     url_field: Retained<NSTextField>,
+    headers_field: Retained<NSTextField>,
     dir_field: Retained<NSTextField>,
     name_field: Retained<NSTextField>,
     threads_field: Retained<NSTextField>,
@@ -1064,12 +1422,17 @@ impl Default for AppDelegateIvars {
             start_instant: Cell::new(None),
             last_seen_ver: Cell::new(0),
             window: OnceCell::new(),
+            status_item: OnceCell::new(),
+            status_show_item: OnceCell::new(),
+            status_new_item: OnceCell::new(),
+            status_pause_item: OnceCell::new(),
+            status_resume_item: OnceCell::new(),
+            status_quit_item: OnceCell::new(),
             sidebar_effect: OnceCell::new(),
             sidebar: OnceCell::new(),
             toolbar: OnceCell::new(),
             scroll: OnceCell::new(),
             task_list: OnceCell::new(),
-            timer: OnceCell::new(),
             add_panel: RefCell::new(None),
             settings_panel: RefCell::new(None),
         }
@@ -1090,13 +1453,18 @@ define_class!(
         fn did_finish_launching(&self, _notification: &NSNotification) {
             let mtm = MainThreadMarker::from(self);
             if let Some(shared) = self.ivars().shared.get() {
+                shared
+                    .delegate_addr
+                    .store(self as *const Self as usize, Ordering::Release);
                 apply_app_theme(mtm, shared.manager.config().theme);
             }
             self.setup_menus(mtm);
+            self.setup_status_bar(mtm);
             self.setup_main_window(mtm);
-            self.setup_timer(mtm);
 
-            if let (Some(t0), Some(shared)) = (self.ivars().start_instant.get(), self.ivars().shared.get()) {
+            if let (Some(t0), Some(shared)) =
+                (self.ivars().start_instant.get(), self.ivars().shared.get())
+            {
                 shared.startup_ms.set(t0.elapsed().as_secs_f64() * 1000.0);
                 shared.bump();
             }
@@ -1106,24 +1474,28 @@ define_class!(
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn should_handle_reopen(&self, _sender: &NSApplication, has_visible: bool) -> bool {
             if !has_visible {
-                if let Some(win) = self.ivars().window.get() {
-                    if win.isMiniaturized() {
-                        win.deminiaturize(None);
-                    }
-                    win.makeKeyAndOrderFront(None);
-                }
+                self.show_main_window();
             }
             true
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
-            true
+            if let Some(shared) = self.ivars().shared.get() {
+                if shared.force_quitting.get() {
+                    true
+                } else {
+                    !shared.manager.config().minimize_to_tray
+                }
+            } else {
+                true
+            }
         }
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
             if let Some(shared) = self.ivars().shared.get() {
+                shared.delegate_addr.store(0, Ordering::Release);
                 shared.manager.shutdown();
             }
         }
@@ -1138,41 +1510,29 @@ define_class!(
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, sender: &NSWindow) -> bool {
             if let Some(shared) = self.ivars().shared.get() {
-                match shared.manager.close_decision() {
-                    CloseDecision::Minimize => {
-                        sender.miniaturize(None);
-                        false
-                    }
-                    CloseDecision::QuitDirectly => {
-                        if let Some(h) = self.ivars().add_panel.borrow_mut().take() {
-                            h.panel.close();
-                        }
-                        if let Some(h) = self.ivars().settings_panel.borrow_mut().take() {
-                            h.panel.close();
-                        }
-                        true
-                    }
-                    CloseDecision::ConfirmQuit => {
-                        let mtm = MainThreadMarker::from(self);
-                        let lang = shared.manager.config().language;
-                        let s = tr(lang);
-                        let alert = NSAlert::new(mtm);
-                        alert.setAlertStyle(NSAlertStyle::Warning);
-                        alert.setMessageText(&ns_str(s.confirm_quit_title));
-                        alert.setInformativeText(&ns_str(s.confirm_quit_message));
-                        alert.addButtonWithTitle(&ns_str(s.btn_quit_confirm));
-                        alert.addButtonWithTitle(&ns_str(s.btn_close));
-                        let confirmed = alert.runModal() == NSAlertFirstButtonReturn;
-                        if confirmed {
-                            if let Some(h) = self.ivars().add_panel.borrow_mut().take() {
-                                h.panel.close();
-                            }
-                            if let Some(h) = self.ivars().settings_panel.borrow_mut().take() {
-                                h.panel.close();
-                            }
-                            true
-                        } else {
+                if shared.force_quitting.get() {
+                    true
+                } else {
+                    match shared.manager.close_decision() {
+                        CloseDecision::Minimize => {
+                            // Hide cleanly to Menu Bar / Dock without terminating!
+                            sender.orderOut(None);
                             false
+                        }
+                        CloseDecision::QuitDirectly => {
+                            self.close_modals();
+                            shared.force_quitting.set(true);
+                            true
+                        }
+                        CloseDecision::ConfirmQuit => {
+                            let mtm = MainThreadMarker::from(self);
+                            if self.confirm_quit_dialog(mtm, shared) {
+                                self.close_modals();
+                                shared.force_quitting.set(true);
+                                true
+                            } else {
+                                false
+                            }
                         }
                     }
                 }
@@ -1183,9 +1543,63 @@ define_class!(
     }
 
     impl AppDelegate {
+        /// Event-driven main-thread wakeup (0.0% idle CPU, replaces permanent 150ms NSTimer!).
+        #[unsafe(method(onEngineWake:))]
+        fn on_engine_wake(&self, _sender: Option<&AnyObject>) {
+            let Some(shared) = self.ivars().shared.get() else {
+                return;
+            };
+            shared.refresh_queued.store(false, Ordering::Release);
+            if shared.refresh_if_needed(&self.ivars().last_seen_ver) {
+                self.redraw_all();
+            }
+
+            let drained: Vec<UiToast> = {
+                let mut q = shared.toasts.lock().unwrap();
+                std::mem::take(&mut *q)
+            };
+            if !drained.is_empty() {
+                let mtm = MainThreadMarker::from(self);
+                let s = tr(shared.manager.config().language);
+                for toast in drained {
+                    match toast {
+                        UiToast::Sha256Ready { filename, hash } => {
+                            copy_to_pasteboard(&hash);
+                            let alert = NSAlert::new(mtm);
+                            alert.setAlertStyle(NSAlertStyle::Informational);
+                            alert.setMessageText(&ns_str(s.msg_sha256_copied));
+                            alert.setInformativeText(&ns_str(&format!("{filename}\n\n{hash}")));
+                            alert.runModal();
+                        }
+                        UiToast::Sha256Error { error } => {
+                            let alert = NSAlert::new(mtm);
+                            alert.setAlertStyle(NSAlertStyle::Warning);
+                            alert.setMessageText(&ns_str(s.status_failed));
+                            alert.setInformativeText(&ns_str(&error));
+                            alert.runModal();
+                        }
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(onQuitApp:))]
+        fn on_quit_app(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            if let Some(shared) = self.ivars().shared.get() {
+                if shared.manager.has_active_tasks() && !self.confirm_quit_dialog(mtm, shared) {
+                    return;
+                }
+                shared.force_quitting.set(true);
+            }
+            self.close_modals();
+            NSApplication::sharedApplication(mtm).terminate(None);
+        }
+
         #[unsafe(method(onNewDownload:))]
         fn on_new_download(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
+            self.show_main_window();
             self.open_add_modal(mtm, None);
         }
 
@@ -1204,6 +1618,7 @@ define_class!(
         #[unsafe(method(onOpenSettings:))]
         fn on_open_settings(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
+            self.show_main_window();
             self.open_settings_modal(mtm);
         }
 
@@ -1229,13 +1644,7 @@ define_class!(
 
         #[unsafe(method(onShowWindow:))]
         fn on_show_window(&self, _sender: Option<&AnyObject>) {
-            let mtm = MainThreadMarker::from(self);
-            let app = NSApplication::sharedApplication(mtm);
-            #[allow(deprecated)]
-            app.activateIgnoringOtherApps(true);
-            if let Some(win) = self.ivars().window.get() {
-                win.makeKeyAndOrderFront(None);
-            }
+            self.show_main_window();
         }
 
         #[unsafe(method(onPauseAll:))]
@@ -1246,6 +1655,193 @@ define_class!(
                 self.redraw_all();
             }
         }
+
+        #[unsafe(method(onResumeAll:))]
+        fn on_resume_all(&self, _sender: Option<&AnyObject>) {
+            if let Some(shared) = self.ivars().shared.get() {
+                shared.manager.resume_all();
+                shared.bump();
+                self.redraw_all();
+            }
+        }
+
+        // ---------- Context Menu Actions ----------
+
+        #[unsafe(method(onCtxOpenFile:))]
+        fn on_ctx_open_file(&self, _sender: Option<&AnyObject>) {
+            if let Some(shared) = self.ivars().shared.get() {
+                if let Some(id) = shared.context_task_id.get() {
+                    if let Some(t) = shared.manager.get_task(id) {
+                        open_file(&t.final_path);
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(onCtxReveal:))]
+        fn on_ctx_reveal(&self, _sender: Option<&AnyObject>) {
+            if let Some(shared) = self.ivars().shared.get() {
+                if let Some(id) = shared.context_task_id.get() {
+                    if let Some(t) = shared.manager.get_task(id) {
+                        reveal_task_in_folder(&t);
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(onCtxCopyUrl:))]
+        fn on_ctx_copy_url(&self, _sender: Option<&AnyObject>) {
+            if let Some(shared) = self.ivars().shared.get() {
+                if let Some(id) = shared.context_task_id.get() {
+                    if let Some(t) = shared.manager.get_task(id) {
+                        copy_to_pasteboard(&t.url);
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(onCtxUpdateUrl:))]
+        fn on_ctx_update_url(&self, _sender: Option<&AnyObject>) {
+            let Some(shared) = self.ivars().shared.get() else {
+                return;
+            };
+            let Some(id) = shared.context_task_id.get() else {
+                return;
+            };
+            let Some(task) = shared.manager.get_task(id) else {
+                return;
+            };
+
+            let mtm = MainThreadMarker::from(self);
+            let s = tr(shared.manager.config().language);
+            let alert = NSAlert::new(mtm);
+            alert.setAlertStyle(NSAlertStyle::Informational);
+            alert.setMessageText(&ns_str(s.modal_update_url_title));
+            alert.setInformativeText(&ns_str(s.modal_update_url_prompt));
+            alert.addButtonWithTitle(&ns_str(s.btn_save));
+            alert.addButtonWithTitle(&ns_str(s.btn_close));
+
+            let input = NSTextField::initWithFrame(
+                mtm.alloc(),
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(360.0, 26.0)),
+            );
+            let prefill = read_pasteboard_download(&NSPasteboard::generalPasteboard())
+                .unwrap_or(task.url);
+            input.setStringValue(&ns_str(&prefill));
+            alert.setAccessoryView(Some(&input));
+
+            if alert.runModal() == NSAlertFirstButtonReturn {
+                let raw = input.stringValue().to_string();
+                if shared.manager.update_task_url(id, &raw).is_ok() {
+                    shared.bump();
+                    self.redraw_all();
+                }
+            }
+        }
+
+        #[unsafe(method(onCtxCopySha256:))]
+        fn on_ctx_copy_sha256(&self, _sender: Option<&AnyObject>) {
+            let Some(shared) = self.ivars().shared.get().cloned() else {
+                return;
+            };
+            let Some(id) = shared.context_task_id.get() else {
+                return;
+            };
+            let Some(task) = shared.manager.get_task(id) else {
+                return;
+            };
+
+            if let Some(existing) = task.sha256 {
+                let mtm = MainThreadMarker::from(self);
+                let s = tr(shared.manager.config().language);
+                copy_to_pasteboard(&existing);
+                let alert = NSAlert::new(mtm);
+                alert.setAlertStyle(NSAlertStyle::Informational);
+                alert.setMessageText(&ns_str(s.msg_sha256_copied));
+                alert.setInformativeText(&ns_str(&format!("{}\n\n{existing}", task.filename)));
+                alert.runModal();
+                return;
+            }
+
+            let mgr = shared.manager.clone();
+            let toasts = shared.toasts.clone();
+            let del_addr = shared.delegate_addr.clone();
+            let queued = shared.refresh_queued.clone();
+            let version = shared.version.clone();
+            let fname = task.filename;
+
+            mgr.runtime_handle().spawn(async move {
+                let toast = match mgr.verify_sha256_async(id).await {
+                    Ok(hash) => UiToast::Sha256Ready {
+                        filename: fname,
+                        hash,
+                    },
+                    Err(e) => UiToast::Sha256Error {
+                        error: e.to_string(),
+                    },
+                };
+                toasts.lock().unwrap().push(toast);
+                version.fetch_add(1, Ordering::Release);
+                wake_main_ui(&del_addr, &queued);
+            });
+        }
+
+        #[unsafe(method(onCtxViewError:))]
+        fn on_ctx_view_error(&self, _sender: Option<&AnyObject>) {
+            let Some(shared) = self.ivars().shared.get() else {
+                return;
+            };
+            let Some(id) = shared.context_task_id.get() else {
+                return;
+            };
+            let Some(task) = shared.manager.get_task(id) else {
+                return;
+            };
+            if let TaskStatus::Failed(err) = task.status {
+                let mtm = MainThreadMarker::from(self);
+                let alert = NSAlert::new(mtm);
+                alert.setAlertStyle(NSAlertStyle::Warning);
+                alert.setMessageText(&ns_str(&task.filename));
+                alert.setInformativeText(&ns_str(&format!("{err}\n\nURL: {}", task.url)));
+                alert.runModal();
+            }
+        }
+
+        #[unsafe(method(onCtxDeleteRecord:))]
+        fn on_ctx_delete_record(&self, _sender: Option<&AnyObject>) {
+            if let Some(shared) = self.ivars().shared.get() {
+                if let Some(id) = shared.context_task_id.get() {
+                    let _ = shared.manager.remove(id, false);
+                    shared.bump();
+                    self.redraw_all();
+                }
+            }
+        }
+
+        #[unsafe(method(onCtxDeleteWithFile:))]
+        fn on_ctx_delete_with_file(&self, _sender: Option<&AnyObject>) {
+            let Some(shared) = self.ivars().shared.get() else {
+                return;
+            };
+            let Some(id) = shared.context_task_id.get() else {
+                return;
+            };
+            let mtm = MainThreadMarker::from(self);
+            let s = tr(shared.manager.config().language);
+            let alert = NSAlert::new(mtm);
+            alert.setAlertStyle(NSAlertStyle::Warning);
+            alert.setMessageText(&ns_str(s.confirm_delete_file_title));
+            alert.setInformativeText(&ns_str(s.confirm_delete_file_msg));
+            alert.addButtonWithTitle(&ns_str(s.btn_delete));
+            alert.addButtonWithTitle(&ns_str(s.btn_close));
+            if alert.runModal() == NSAlertFirstButtonReturn {
+                let _ = shared.manager.remove(id, true);
+                shared.bump();
+                self.redraw_all();
+            }
+        }
+
+        // ---------- Modal Handlers ----------
 
         #[unsafe(method(onAddBrowseDir:))]
         fn on_add_browse_dir(&self, _sender: Option<&AnyObject>) {
@@ -1261,13 +1857,20 @@ define_class!(
         fn on_add_confirm(&self, _sender: Option<&AnyObject>) {
             let maybe_data = self.ivars().add_panel.borrow().as_ref().map(|h| {
                 let url = h.url_field.stringValue().to_string();
+                let headers_raw = h.headers_field.stringValue().to_string();
                 let dir = h.dir_field.stringValue().to_string();
                 let name = h.name_field.stringValue().to_string();
-                let threads = h.threads_field.stringValue().to_string().trim().parse::<usize>().ok();
-                (url, dir, name, threads)
+                let threads = h
+                    .threads_field
+                    .stringValue()
+                    .to_string()
+                    .trim()
+                    .parse::<usize>()
+                    .ok();
+                (url, headers_raw, dir, name, threads)
             });
 
-            if let (Some((url, dir, name, threads)), Some(shared)) =
+            if let (Some((url, headers_raw, dir, name, threads)), Some(shared)) =
                 (maybe_data, self.ivars().shared.get())
             {
                 let save_dir = if dir.trim().is_empty() {
@@ -1280,13 +1883,23 @@ define_class!(
                 } else {
                     Some(name.trim().to_string())
                 };
-                let results = shared.manager.add_batch_urls(&url, save_dir, custom_name, threads);
+                let extra_headers = parse_header_lines(&headers_raw);
+                let results = shared
+                    .manager
+                    .add_batch_with_headers(&url, &extra_headers, save_dir, custom_name, threads);
                 if results.iter().any(|r| r.is_ok()) {
                     if let Some(h) = self.ivars().add_panel.borrow_mut().take() {
                         h.panel.close();
                     }
                     shared.bump();
                     self.redraw_all();
+                } else {
+                    let mtm = MainThreadMarker::from(self);
+                    let s = tr(shared.manager.config().language);
+                    let alert = NSAlert::new(mtm);
+                    alert.setAlertStyle(NSAlertStyle::Warning);
+                    alert.setMessageText(&ns_str(s.msg_invalid_url));
+                    alert.runModal();
                 }
             }
         }
@@ -1369,9 +1982,10 @@ define_class!(
 
         #[unsafe(method(onSettingsSave:))]
         fn on_settings_save(&self, _sender: Option<&AnyObject>) {
-            if let (Some(h), Some(shared)) =
-                (self.ivars().settings_panel.borrow_mut().take(), self.ivars().shared.get())
-            {
+            if let (Some(h), Some(shared)) = (
+                self.ivars().settings_panel.borrow_mut().take(),
+                self.ivars().shared.get(),
+            ) {
                 let mut cfg = shared.manager.config();
                 let dir_str = h.dir_field.stringValue().to_string();
                 if !dir_str.trim().is_empty() {
@@ -1380,7 +1994,9 @@ define_class!(
                 if let Ok(t) = h.threads_field.stringValue().to_string().trim().parse::<usize>() {
                     cfg.default_connections = t.clamp(1, 32);
                 }
-                if let Ok(c) = h.concurrent_field.stringValue().to_string().trim().parse::<usize>() {
+                if let Ok(c) =
+                    h.concurrent_field.stringValue().to_string().trim().parse::<usize>()
+                {
                     cfg.max_concurrent_tasks = c.clamp(1, 16);
                 }
                 if let Ok(kb) = h.speed_field.stringValue().to_string().trim().parse::<u64>() {
@@ -1433,11 +2049,146 @@ impl AppDelegate {
         obj
     }
 
+    fn close_modals(&self) {
+        if let Some(h) = self.ivars().add_panel.borrow_mut().take() {
+            h.panel.close();
+        }
+        if let Some(h) = self.ivars().settings_panel.borrow_mut().take() {
+            h.panel.close();
+        }
+    }
+
+    fn show_main_window(&self) {
+        let mtm = MainThreadMarker::from(self);
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        if let Some(win) = self.ivars().window.get() {
+            if win.isMiniaturized() {
+                win.deminiaturize(None);
+            }
+            win.makeKeyAndOrderFront(None);
+        }
+    }
+
+    fn confirm_quit_dialog(&self, mtm: MainThreadMarker, shared: &SharedUi) -> bool {
+        let lang = shared.manager.config().language;
+        let s = tr(lang);
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(NSAlertStyle::Warning);
+        alert.setMessageText(&ns_str(s.confirm_quit_title));
+        alert.setInformativeText(&ns_str(s.confirm_quit_message));
+        alert.addButtonWithTitle(&ns_str(s.btn_quit_confirm));
+        alert.addButtonWithTitle(&ns_str(s.btn_close));
+        alert.runModal() == NSAlertFirstButtonReturn
+    }
+
+    /// Native macOS Menu Bar live speed indicator (`NSStatusItem`).
+    fn setup_status_bar(&self, mtm: MainThreadMarker) {
+        let status_bar = NSStatusBar::systemStatusBar();
+        let item = status_bar.statusItemWithLength(NS_VARIABLE_STATUS_ITEM_LENGTH);
+        if let Some(btn) = item.button(mtm) {
+            let font =
+                NSFont::monospacedDigitSystemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium });
+            btn.setFont(Some(&font));
+            btn.setTitle(&ns_str("⚡"));
+        }
+
+        let menu = NSMenu::new(mtm);
+        unsafe {
+            let show_item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &ns_str("Show Window"),
+                Some(sel!(onShowWindow:)),
+                &ns_str(""),
+            );
+            show_item.setTarget(Some(self));
+            menu.addItem(&show_item);
+
+            let new_item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &ns_str("New Download"),
+                Some(sel!(onNewDownload:)),
+                &ns_str(""),
+            );
+            new_item.setTarget(Some(self));
+            menu.addItem(&new_item);
+
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+            let pause_item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &ns_str("Pause All"),
+                Some(sel!(onPauseAll:)),
+                &ns_str(""),
+            );
+            pause_item.setTarget(Some(self));
+            menu.addItem(&pause_item);
+
+            let resume_item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &ns_str("Resume All"),
+                Some(sel!(onResumeAll:)),
+                &ns_str(""),
+            );
+            resume_item.setTarget(Some(self));
+            menu.addItem(&resume_item);
+
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+            let quit_item = NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &ns_str("Quit BoltDL"),
+                Some(sel!(onQuitApp:)),
+                &ns_str(""),
+            );
+            quit_item.setTarget(Some(self));
+            menu.addItem(&quit_item);
+
+            let _ = self.ivars().status_show_item.set(show_item);
+            let _ = self.ivars().status_new_item.set(new_item);
+            let _ = self.ivars().status_pause_item.set(pause_item);
+            let _ = self.ivars().status_resume_item.set(resume_item);
+            let _ = self.ivars().status_quit_item.set(quit_item);
+        }
+
+        item.setMenu(Some(&menu));
+        let _ = self.ivars().status_item.set(item);
+    }
+
+    fn update_status_bar(&self, mtm: MainThreadMarker, snap: &EngineSnapshot) {
+        let s = tr(snap.config.language);
+        if let Some(item) = self.ivars().status_item.get() {
+            if let Some(btn) = item.button(mtm) {
+                let title = if snap.active_count > 0 {
+                    format!("⚡ ↓ {}", format_speed(snap.total_speed_bps))
+                } else {
+                    "⚡".to_string()
+                };
+                btn.setTitle(&ns_str(&title));
+            }
+        }
+        if let Some(it) = self.ivars().status_show_item.get() {
+            it.setTitle(&ns_str(s.tray_show));
+        }
+        if let Some(it) = self.ivars().status_new_item.get() {
+            it.setTitle(&ns_str(s.btn_new_download));
+        }
+        if let Some(it) = self.ivars().status_pause_item.get() {
+            it.setTitle(&ns_str(s.btn_pause_all));
+        }
+        if let Some(it) = self.ivars().status_resume_item.get() {
+            it.setTitle(&ns_str(s.btn_resume_all));
+        }
+        if let Some(it) = self.ivars().status_quit_item.get() {
+            it.setTitle(&ns_str(s.tray_quit));
+        }
+    }
+
     fn setup_menus(&self, mtm: MainThreadMarker) {
         let app = NSApplication::sharedApplication(mtm);
         let main_menu = NSMenu::new(mtm);
 
-        // App menu
         let app_item = NSMenuItem::new(mtm);
         main_menu.addItem(&app_item);
         let app_menu = NSMenu::new(mtm);
@@ -1474,14 +2225,14 @@ impl AppDelegate {
             let quit = NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
                 &ns_str("Quit BoltDL"),
-                Some(sel!(terminate:)),
+                Some(sel!(onQuitApp:)),
                 &ns_str("q"),
             );
+            quit.setTarget(Some(self));
             app_menu.addItem(&quit);
         }
         app_item.setSubmenu(Some(&app_menu));
 
-        // File menu (Cmd+N New, Cmd+Shift+V Quick Paste, Cmd+W Close)
         let file_item = NSMenuItem::new(mtm);
         main_menu.addItem(&file_item);
         let file_menu = NSMenu::initWithTitle(mtm.alloc(), &ns_str("File"));
@@ -1517,7 +2268,6 @@ impl AppDelegate {
         }
         file_item.setSubmenu(Some(&file_menu));
 
-        // Standard Edit menu so Cmd+C / Cmd+V / Cmd+A work natively in text fields!
         let edit_item = NSMenuItem::new(mtm);
         main_menu.addItem(&edit_item);
         let edit_menu = NSMenu::initWithTitle(mtm.alloc(), &ns_str("Edit"));
@@ -1565,12 +2315,11 @@ impl AppDelegate {
         window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         window.setMovableByWindowBackground(true);
         window.setMinSize(CGSize::new(720.0, 440.0));
-        window.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(self)));
+        window.setDelegate(Some(ProtocolObject::from_ref(self)));
         window.center();
 
         let content = window.contentView().expect("contentView");
 
-        // Left native vibrancy sidebar
         let sidebar_effect = NSVisualEffectView::initWithFrame(
             mtm.alloc(),
             CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDEBAR_W, 590.0)),
@@ -1599,7 +2348,6 @@ impl AppDelegate {
         sidebar_effect.addSubview(&sidebar);
         content.addSubview(&sidebar_effect);
 
-        // Top toolbar
         let on_new_dl = Box::new(move || unsafe {
             let del = &*(self_ptr as *const AppDelegate);
             let mtm = MainThreadMarker::from(del);
@@ -1611,17 +2359,22 @@ impl AppDelegate {
         });
         let toolbar = ToolbarView::new(
             mtm,
-            CGRect::new(CGPoint::new(SIDEBAR_W, 590.0 - TOOLBAR_H), CGSize::new(920.0 - SIDEBAR_W, TOOLBAR_H)),
+            CGRect::new(
+                CGPoint::new(SIDEBAR_W, 590.0 - TOOLBAR_H),
+                CGSize::new(920.0 - SIDEBAR_W, TOOLBAR_H),
+            ),
             shared.clone(),
             on_new_dl,
             on_refresh_2,
         );
         content.addSubview(&toolbar);
 
-        // Scrollable task list
         let scroll = NSScrollView::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(SIDEBAR_W, 0.0), CGSize::new(920.0 - SIDEBAR_W, 590.0 - TOOLBAR_H)),
+            CGRect::new(
+                CGPoint::new(SIDEBAR_W, 0.0),
+                CGSize::new(920.0 - SIDEBAR_W, 590.0 - TOOLBAR_H),
+            ),
         );
         scroll.setHasVerticalScroller(true);
         scroll.setDrawsBackground(true);
@@ -1631,11 +2384,21 @@ impl AppDelegate {
             let del = &*(self_ptr as *const AppDelegate);
             del.redraw_all();
         });
+        let on_drop_url = Box::new(move |dropped: String| unsafe {
+            let del = &*(self_ptr as *const AppDelegate);
+            let mtm = MainThreadMarker::from(del);
+            del.open_add_modal(mtm, Some(dropped));
+        });
         let task_list = TaskListView::new(
             mtm,
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(920.0 - SIDEBAR_W, 590.0 - TOOLBAR_H)),
+            CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(920.0 - SIDEBAR_W, 590.0 - TOOLBAR_H),
+            ),
             shared,
+            self_ptr,
             on_refresh_3,
+            on_drop_url,
         );
         scroll.setDocumentView(Some(&task_list));
         content.addSubview(&scroll);
@@ -1655,22 +2418,6 @@ impl AppDelegate {
         if let Some(w) = self.ivars().window.get() {
             w.makeKeyAndOrderFront(None);
         }
-    }
-
-    fn setup_timer(&self, _mtm: MainThreadMarker) {
-        let self_ptr = self as *const Self as usize;
-        let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| unsafe {
-            let del = &*(self_ptr as *const AppDelegate);
-            if let Some(shared) = del.ivars().shared.get() {
-                if shared.refresh_if_needed(&del.ivars().last_seen_ver) {
-                    del.redraw_all();
-                }
-            }
-        });
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_repeats_block(0.15, true, &block)
-        };
-        let _ = self.ivars().timer.set(timer);
     }
 
     fn layout_views(&self) {
@@ -1693,18 +2440,40 @@ impl AppDelegate {
             sb.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDEBAR_W, h)));
         }
         if let Some(tb) = self.ivars().toolbar.get() {
-            tb.setFrame(CGRect::new(CGPoint::new(SIDEBAR_W, h - TOOLBAR_H), CGSize::new(right_w, TOOLBAR_H)));
+            tb.setFrame(CGRect::new(
+                CGPoint::new(SIDEBAR_W, h - TOOLBAR_H),
+                CGSize::new(right_w, TOOLBAR_H),
+            ));
         }
         if let Some(sc) = self.ivars().scroll.get() {
-            sc.setFrame(CGRect::new(CGPoint::new(SIDEBAR_W, 0.0), CGSize::new(right_w, list_h)));
+            sc.setFrame(CGRect::new(
+                CGPoint::new(SIDEBAR_W, 0.0),
+                CGSize::new(right_w, list_h),
+            ));
         }
         if let Some(tl) = self.ivars().task_list.get() {
             let doc_h = tl.desired_height(list_h);
-            tl.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(right_w, doc_h)));
+            tl.setFrame(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(right_w, doc_h),
+            ));
         }
     }
 
     fn redraw_all(&self) {
+        if let Some(shared) = self.ivars().shared.get() {
+            let mtm = MainThreadMarker::from(self);
+            let snap = shared.cached_snapshot.borrow();
+            self.update_status_bar(mtm, &snap);
+        }
+
+        // Skip view rasterization work while window is hidden in menu bar!
+        if let Some(win) = self.ivars().window.get() {
+            if !win.isVisible() {
+                return;
+            }
+        }
+
         self.layout_views();
         if let Some(se) = self.ivars().sidebar_effect.get() {
             se.setNeedsDisplay(true);
@@ -1724,10 +2493,8 @@ impl AppDelegate {
     }
 
     fn trigger_quick_paste(&self, mtm: MainThreadMarker) {
-        let pb = NSPasteboard::generalPasteboard();
-        let clip = unsafe { pb.stringForType(NSPasteboardTypeString) }
-            .map(|s| s.to_string())
-            .and_then(|raw| extract_http_urls(&raw));
+        let clip = read_pasteboard_download(&NSPasteboard::generalPasteboard());
+        self.show_main_window();
         self.open_add_modal(mtm, clip);
     }
 
@@ -1739,16 +2506,11 @@ impl AppDelegate {
         let cfg = shared.manager.config();
         let s = tr(cfg.language);
 
-        // Auto-detect clipboard URL if not explicitly provided
-        let initial_url = prefill_url.or_else(|| {
-            let pb = NSPasteboard::generalPasteboard();
-            unsafe { pb.stringForType(NSPasteboardTypeString) }
-                .map(|v| v.to_string())
-                .and_then(|raw| extract_http_urls(&raw))
-        });
+        let initial_url =
+            prefill_url.or_else(|| read_pasteboard_download(&NSPasteboard::generalPasteboard()));
 
-        let panel_w = 480.0;
-        let panel_h = 300.0;
+        let panel_w = 500.0;
+        let panel_h = 374.0;
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
@@ -1764,23 +2526,37 @@ impl AppDelegate {
         let content = panel.contentView().unwrap();
         let add_label = |text: &str, y: CGFloat| {
             let lbl = NSTextField::labelWithString(&ns_str(text), mtm);
-            lbl.setFrame(CGRect::new(CGPoint::new(20.0, y), CGSize::new(panel_w - 40.0, 18.0)));
-            lbl.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium })));
+            lbl.setFrame(CGRect::new(
+                CGPoint::new(20.0, y),
+                CGSize::new(panel_w - 40.0, 18.0),
+            ));
+            lbl.setFont(Some(&NSFont::systemFontOfSize_weight(
+                12.0,
+                unsafe { NSFontWeightMedium },
+            )));
             lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
             content.addSubview(&lbl);
         };
 
-        // Note: standard NSView uses bottom-up coordinates!
-        add_label(s.label_url, 262.0);
+        // Standard NSView uses bottom-up coordinates.
+        add_label(s.label_url, 336.0);
         let url_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 206.0), CGSize::new(panel_w - 40.0, 50.0)),
+            CGRect::new(CGPoint::new(20.0, 280.0), CGSize::new(panel_w - 40.0, 50.0)),
         );
         url_field.setPlaceholderString(Some(&ns_str(s.placeholder_url)));
         if let Some(u) = initial_url {
             url_field.setStringValue(&ns_str(&u));
         }
         content.addSubview(&url_field);
+
+        add_label(s.label_headers, 252.0);
+        let headers_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            CGRect::new(CGPoint::new(20.0, 206.0), CGSize::new(panel_w - 40.0, 40.0)),
+        );
+        headers_field.setPlaceholderString(Some(&ns_str(s.placeholder_headers)));
+        content.addSubview(&headers_field);
 
         add_label(s.label_save_dir, 178.0);
         let dir_field = NSTextField::initWithFrame(
@@ -1798,32 +2574,40 @@ impl AppDelegate {
                 mtm,
             )
         };
-        browse_btn.setFrame(CGRect::new(CGPoint::new(panel_w - 102.0, 144.0), CGSize::new(82.0, 32.0)));
+        browse_btn.setFrame(CGRect::new(
+            CGPoint::new(panel_w - 102.0, 144.0),
+            CGSize::new(82.0, 32.0),
+        ));
         browse_btn.setBezelStyle(NSBezelStyle::Push);
         content.addSubview(&browse_btn);
 
         add_label(s.label_filename, 118.0);
         let name_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 88.0), CGSize::new(290.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 88.0), CGSize::new(306.0, 24.0)),
         );
         name_field.setPlaceholderString(Some(&ns_str(s.placeholder_filename)));
         content.addSubview(&name_field);
 
         let th_lbl = NSTextField::labelWithString(&ns_str(s.label_threads), mtm);
-        th_lbl.setFrame(CGRect::new(CGPoint::new(324.0, 118.0), CGSize::new(136.0, 18.0)));
-        th_lbl.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium })));
+        th_lbl.setFrame(CGRect::new(
+            CGPoint::new(340.0, 118.0),
+            CGSize::new(140.0, 18.0),
+        ));
+        th_lbl.setFont(Some(&NSFont::systemFontOfSize_weight(
+            12.0,
+            unsafe { NSFontWeightMedium },
+        )));
         th_lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
         content.addSubview(&th_lbl);
 
         let threads_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(324.0, 88.0), CGSize::new(136.0, 24.0)),
+            CGRect::new(CGPoint::new(340.0, 88.0), CGSize::new(140.0, 24.0)),
         );
         threads_field.setStringValue(&ns_str(&cfg.default_connections.to_string()));
         content.addSubview(&threads_field);
 
-        // Action buttons
         let cancel_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &ns_str(s.btn_close),
@@ -1832,7 +2616,10 @@ impl AppDelegate {
                 mtm,
             )
         };
-        cancel_btn.setFrame(CGRect::new(CGPoint::new(panel_w - 208.0, 20.0), CGSize::new(88.0, 32.0)));
+        cancel_btn.setFrame(CGRect::new(
+            CGPoint::new(panel_w - 208.0, 20.0),
+            CGSize::new(88.0, 32.0),
+        ));
         cancel_btn.setBezelStyle(NSBezelStyle::Push);
         cancel_btn.setKeyEquivalent(&ns_str("\x1b"));
         content.addSubview(&cancel_btn);
@@ -1845,7 +2632,10 @@ impl AppDelegate {
                 mtm,
             )
         };
-        start_btn.setFrame(CGRect::new(CGPoint::new(panel_w - 114.0, 20.0), CGSize::new(94.0, 32.0)));
+        start_btn.setFrame(CGRect::new(
+            CGPoint::new(panel_w - 114.0, 20.0),
+            CGSize::new(94.0, 32.0),
+        ));
         start_btn.setBezelStyle(NSBezelStyle::Push);
         start_btn.setKeyEquivalent(&ns_str("\r"));
         content.addSubview(&start_btn);
@@ -1856,6 +2646,7 @@ impl AppDelegate {
         *self.ivars().add_panel.borrow_mut() = Some(AddModalHandles {
             panel,
             url_field,
+            headers_field,
             dir_field,
             name_field,
             threads_field,
@@ -1888,7 +2679,10 @@ impl AppDelegate {
         let add_label = |text: &str, x: CGFloat, y: CGFloat, w: CGFloat| {
             let lbl = NSTextField::labelWithString(&ns_str(text), mtm);
             lbl.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(w, 18.0)));
-            lbl.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium })));
+            lbl.setFont(Some(&NSFont::systemFontOfSize_weight(
+                12.0,
+                unsafe { NSFontWeightMedium },
+            )));
             lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
             content.addSubview(&lbl);
         };
@@ -1909,7 +2703,10 @@ impl AppDelegate {
                 mtm,
             )
         };
-        browse_btn.setFrame(CGRect::new(CGPoint::new(panel_w - 102.0, 382.0), CGSize::new(82.0, 32.0)));
+        browse_btn.setFrame(CGRect::new(
+            CGPoint::new(panel_w - 102.0, 382.0),
+            CGSize::new(82.0, 32.0),
+        ));
         browse_btn.setBezelStyle(NSBezelStyle::Push);
         content.addSubview(&browse_btn);
 
@@ -1948,7 +2745,6 @@ impl AppDelegate {
         }
         content.addSubview(&proxy_field);
 
-        // Theme selector
         add_label(s.label_theme, 20.0, 172.0, panel_w - 40.0);
         let theme_system_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
@@ -1958,7 +2754,10 @@ impl AppDelegate {
                 mtm,
             )
         };
-        theme_system_btn.setFrame(CGRect::new(CGPoint::new(20.0, 144.0), CGSize::new(112.0, 22.0)));
+        theme_system_btn.setFrame(CGRect::new(
+            CGPoint::new(20.0, 144.0),
+            CGSize::new(112.0, 22.0),
+        ));
         theme_system_btn.setState(if cfg.theme == ThemeMode::System {
             NSControlStateValueOn
         } else {
@@ -1974,7 +2773,10 @@ impl AppDelegate {
                 mtm,
             )
         };
-        theme_light_btn.setFrame(CGRect::new(CGPoint::new(138.0, 144.0), CGSize::new(88.0, 22.0)));
+        theme_light_btn.setFrame(CGRect::new(
+            CGPoint::new(138.0, 144.0),
+            CGSize::new(88.0, 22.0),
+        ));
         theme_light_btn.setState(if cfg.theme == ThemeMode::Light {
             NSControlStateValueOn
         } else {
@@ -1990,7 +2792,10 @@ impl AppDelegate {
                 mtm,
             )
         };
-        theme_dark_btn.setFrame(CGRect::new(CGPoint::new(232.0, 144.0), CGSize::new(88.0, 22.0)));
+        theme_dark_btn.setFrame(CGRect::new(
+            CGPoint::new(232.0, 144.0),
+            CGSize::new(88.0, 22.0),
+        ));
         theme_dark_btn.setState(if cfg.theme == ThemeMode::Dark {
             NSControlStateValueOn
         } else {
@@ -1998,7 +2803,6 @@ impl AppDelegate {
         });
         content.addSubview(&theme_dark_btn);
 
-        // Close button behavior selector
         add_label(s.label_close_action, 20.0, 112.0, panel_w - 40.0);
         let close_min_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
@@ -2008,7 +2812,10 @@ impl AppDelegate {
                 mtm,
             )
         };
-        close_min_btn.setFrame(CGRect::new(CGPoint::new(20.0, 84.0), CGSize::new(160.0, 22.0)));
+        close_min_btn.setFrame(CGRect::new(
+            CGPoint::new(20.0, 84.0),
+            CGSize::new(196.0, 22.0),
+        ));
         close_min_btn.setState(if cfg.minimize_to_tray {
             NSControlStateValueOn
         } else {
@@ -2024,7 +2831,10 @@ impl AppDelegate {
                 mtm,
             )
         };
-        close_quit_btn.setFrame(CGRect::new(CGPoint::new(186.0, 84.0), CGSize::new(140.0, 22.0)));
+        close_quit_btn.setFrame(CGRect::new(
+            CGPoint::new(222.0, 84.0),
+            CGSize::new(140.0, 22.0),
+        ));
         close_quit_btn.setState(if !cfg.minimize_to_tray {
             NSControlStateValueOn
         } else {
@@ -2032,7 +2842,6 @@ impl AppDelegate {
         });
         content.addSubview(&close_quit_btn);
 
-        // Language selector
         add_label(s.label_language, 20.0, 56.0, 140.0);
         let lang_zh_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
@@ -2042,7 +2851,10 @@ impl AppDelegate {
                 mtm,
             )
         };
-        lang_zh_btn.setFrame(CGRect::new(CGPoint::new(20.0, 26.0), CGSize::new(100.0, 22.0)));
+        lang_zh_btn.setFrame(CGRect::new(
+            CGPoint::new(20.0, 26.0),
+            CGSize::new(100.0, 22.0),
+        ));
         lang_zh_btn.setState(if cfg.language == Language::ZhCn {
             NSControlStateValueOn
         } else {
@@ -2058,7 +2870,10 @@ impl AppDelegate {
                 mtm,
             )
         };
-        lang_en_btn.setFrame(CGRect::new(CGPoint::new(124.0, 26.0), CGSize::new(90.0, 22.0)));
+        lang_en_btn.setFrame(CGRect::new(
+            CGPoint::new(124.0, 26.0),
+            CGSize::new(90.0, 22.0),
+        ));
         lang_en_btn.setState(if cfg.language == Language::EnUs {
             NSControlStateValueOn
         } else {
@@ -2066,7 +2881,6 @@ impl AppDelegate {
         });
         content.addSubview(&lang_en_btn);
 
-        // Cancel & Save buttons
         let cancel_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &ns_str(s.btn_close),
@@ -2075,7 +2889,10 @@ impl AppDelegate {
                 mtm,
             )
         };
-        cancel_btn.setFrame(CGRect::new(CGPoint::new(panel_w - 196.0, 20.0), CGSize::new(82.0, 32.0)));
+        cancel_btn.setFrame(CGRect::new(
+            CGPoint::new(panel_w - 196.0, 20.0),
+            CGSize::new(82.0, 32.0),
+        ));
         cancel_btn.setBezelStyle(NSBezelStyle::Push);
         cancel_btn.setKeyEquivalent(&ns_str("\x1b"));
         content.addSubview(&cancel_btn);
@@ -2088,7 +2905,10 @@ impl AppDelegate {
                 mtm,
             )
         };
-        save_btn.setFrame(CGRect::new(CGPoint::new(panel_w - 108.0, 20.0), CGSize::new(88.0, 32.0)));
+        save_btn.setFrame(CGRect::new(
+            CGPoint::new(panel_w - 108.0, 20.0),
+            CGSize::new(88.0, 32.0),
+        ));
         save_btn.setBezelStyle(NSBezelStyle::Push);
         save_btn.setKeyEquivalent(&ns_str("\r"));
         content.addSubview(&save_btn);
@@ -2132,8 +2952,10 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
     let mtm = MainThreadMarker::new().expect("macOS GUI must run on the main thread");
     let shared = SharedUi::new(manager.clone());
 
-    // Subscribe to engine events in background and atomically bump version (zero UI thread overhead).
+    // Zero-polling push updates: wake Cocoa RunLoop ONLY when engine emits events (0% idle CPU!).
     let version = shared.version.clone();
+    let del_addr = shared.delegate_addr.clone();
+    let queued = shared.refresh_queued.clone();
     let mut rx = manager.subscribe();
     manager.runtime_handle().spawn(async move {
         loop {
@@ -2141,11 +2963,10 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
                 Ok(EngineEvent::SnapshotUpdated)
                 | Ok(EngineEvent::TaskCompleted { .. })
                 | Ok(EngineEvent::TaskFailed { .. })
-                | Ok(EngineEvent::ConfigUpdated) => {
+                | Ok(EngineEvent::ConfigUpdated)
+                | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     version.fetch_add(1, Ordering::Release);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    version.fetch_add(1, Ordering::Release);
+                    wake_main_ui(&del_addr, &queued);
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -2156,7 +2977,7 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
     let delegate = AppDelegate::new(mtm, shared, start_instant);
-    let proto = objc2::runtime::ProtocolObject::from_ref(&*delegate);
+    let proto = ProtocolObject::from_ref(&*delegate);
     app.setDelegate(Some(proto));
     app.run();
 }

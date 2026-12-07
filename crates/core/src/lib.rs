@@ -14,4 +14,8 @@ pub use model::{
     AppConfig, CoreError, CoreResult, DownloadRequest, DownloadTask, EngineEvent, EngineSnapshot,
     SegmentProgress, TaskId, TaskStatus, ThemeMode,
 };
+pub use probe::{
+    extract_clipboard_download_text, parse_curl_command, parse_download_inputs, parse_header_lines,
+    upsert_header,
+};
 pub use storage::{compute_sha256, default_data_dir, default_downloads_dir};

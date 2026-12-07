@@ -15,13 +15,14 @@
   <a href="https://github.com/huhichao/BoltDL/actions"><img src="https://img.shields.io/github/actions/workflow/status/huhichao/BoltDL/ci.yml?branch=main&label=CI" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-222222" alt="macOS and Windows">
   <img src="https://img.shields.io/badge/Size-~1.5%20MB-0F6FFF" alt="1.5 MB">
-  <img src="https://img.shields.io/badge/CLI%20Startup-~8%20ms-2EA043" alt="8 ms CLI Startup">
+  <img src="https://img.shields.io/badge/Startup-~5%20ms-2EA043" alt="5 ms Startup">
+  <img src="https://img.shields.io/badge/RAM-4.1%20MB%20(Win)-0F6FFF" alt="4.1 MB RAM">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043.svg" alt="MIT License"></a>
 </p>
 
-**BoltDL** is a fast, ultra-lightweight, **100% pure-Rust native download manager & CLI** for **macOS and Windows** (~1.5 MB installer, ~8 ms CLI/engine startup, native AppKit & Win32 UI).
+**BoltDL** is a fast, ultra-lightweight, **100% pure-Rust native download manager & CLI** for **macOS and Windows** (~1.5 MB installer, ~5 ms startup, ~4.1 MB RAM on Windows, native AppKit & Win32 UI).
 
-**BoltDL** 是一款**纯 Rust 原生实现**的极速轻量跨平台下载器与命令行工具（macOS & Windows，~1.5 MB 安装包、~8 ms 引擎与 CLI 启动、原生系统质感）。
+**BoltDL** 是一款**纯 Rust 原生实现**的极速轻量跨平台下载器与命令行工具（macOS & Windows，~1.5 MB 安装包、~5 ms 启动、Windows 实测仅 4.1 MB 内存、原生系统质感）。
 
 <p align="center">
   <picture>
@@ -36,16 +37,16 @@
 ## Why BoltDL?
 
 - **Tiny ~2 MB Package**: Just **1.45 MB** (`.dmg` on macOS) and **1.63 MB** (`.exe` on Windows) — lightweight, single-file, and instant to download.
-- **Millisecond Engine & Instant CLI (`~8 ms`)**: Core engine initializes in **~5–13 ms** and `boltdl-cli` cold-starts in **~8 ms**. Desktop UI is built directly on native macOS AppKit & Windows Win32.
-- **True Native Feel**: Translucent vibrancy sidebar, live menu bar speed, and native Light/Dark themes on macOS; crisp native ClearType UI, dark/light titlebar, and system tray on Windows.
-- **Built for Everyday Downloading**: Maxes out your bandwidth with multi-connection downloads, pause & resume anytime, **open file location even while downloading**, auto proxy support, speed limit, and built-in **English / 简体中文** UI.
+- **Millisecond Startup (`~5 ms`)**: Measured **~5 ms** cold startup and **4.1 MB** RAM on Windows, with equally instant `boltdl-cli` initialization.
+- **True Native Feel & 0% Idle CPU**: Translucent vibrancy sidebar, `NSStatusItem` live menu bar speed, and event-driven wakeups (0% idle CPU) on macOS; crisp ClearType UI, dark/light titlebar, and system tray on Windows.
+- **Built for Real-World & Authenticated Downloads**: Multi-connection acceleration, **paste browser "Copy as cURL" snippets directly** (auto-extracting `Cookie`, `Referer`, `Authorization` headers), right-click to refresh expired signed URLs without losing progress, SHA-256 verification, and **English / 简体中文** UI.
 
 | Metric (Measured) | **BoltDL (Pure Rust Native)** | Typical Web-Wrapped Downloaders |
 | :--- | :--- | :--- |
 | **Download Size** | **1.45 MB** (macOS `.dmg`) · **1.63 MB** (Windows `.exe`) | 80 – 150+ MB |
-| **Engine / CLI Startup** | **~8 ms** (`boltdl-cli` & core engine) | 1,000 – 3,000 ms |
-| **Desktop Window Ready** | **~0.3 – 0.6 s** (macOS `.app` native AppKit) | 1.5 – 4+ s |
-| **Idle Memory Usage** | **~32 MB** (macOS Retina window) · **< 15 MB** (Windows) | 150 – 400+ MB |
+| **Engine / Windows Startup** | **~5 ms** (Windows Desktop) · **~5–8 ms** (`boltdl-cli`) | 1,000 – 3,000 ms |
+| **Desktop Window Ready** | **~5 ms** (Windows Win32) · **~0.3 – 0.6 s** (macOS `.app`) | 1.5 – 4+ s |
+| **Idle Memory Usage** | **4.1 MB** (Windows measured) · **~32 MB** (macOS Retina window) | 150 – 400+ MB |
 
 > On macOS, the ~32 MB idle RSS and ~0.3–0.6 s window launch come primarily from macOS's own AppKit & Retina GPU backing store — BoltDL's Rust engine itself uses only **~2–3 MB** of RAM.
 
@@ -102,11 +103,11 @@ Prefer the terminal or scripting? Download `boltdl-cli` from **[GitHub Releases]
 | **Windows (64-bit)** | `boltdl-cli-windows-x64.exe` (also bundled in `BoltDL-windows-x64.zip`) |
 
 ```bash
-# Download with 16 parallel connections
-boltdl-cli https://example.com/large-file.zip -c 16
+# Download with 16 parallel connections to a target folder
+boltdl-cli https://example.com/large-file.zip -c 16 -d ~/Downloads
 
-# Save to a specific directory
-boltdl-cli https://example.com/large-file.zip -d ~/Downloads
+# Pass Referer / Cookie headers and verify SHA-256
+boltdl-cli https://example.com/private.tar.gz -e https://example.com -b "sid=xxx" --sha256
 ```
 
 ---
@@ -114,8 +115,8 @@ boltdl-cli https://example.com/large-file.zip -d ~/Downloads
 ## Shortcuts & Everyday Controls
 
 - **Light / Dark Theme**: Click the theme pill (`☀ Auto / Light / ☾ Dark`) at the bottom-left, press `⌘T` / `Ctrl+T`, or choose **System / Light / Dark** in Settings.
-- **Open File Location Anytime**: Click **Reveal** right on any card — works both after completion and **while downloading** (highlights the active `.part` file or opens the target folder).
-- **Quick Paste & Batch Download**: Copy one or multiple links and press `⌘V` / `Ctrl+V` anywhere in the window.
+- **Paste `curl` or Batch Links**: Copy "Copy as cURL" from browser DevTools or multiple links and press `⌘V` / `Ctrl+V` (or drag & drop links onto the macOS window) — cookies and headers are extracted automatically.
+- **Right-Click Context Menu & Live Reveal**: Right-click any card to **refresh expired signed URLs while keeping progress**, compute & copy SHA-256, inspect full error details, or delete task & local file; double-click completed cards to open directly.
 
 | Action | macOS | Windows |
 | :--- | :--- | :--- |
@@ -136,14 +137,12 @@ For developers interested in how BoltDL stays ~2 MB and fast:
   - **macOS**: Direct `objc2-app-kit` calls (`NSVisualEffectView`, custom Retina CoreGraphics/AppKit views, `NSStatusItem`) — no Electron, no Tauri/WebView, no Qt.
   - **Windows**: Direct `windows-rs` Win32 API with double-buffered ClearType GDI rendering, DWM dark/light titlebar, and native tray icon.
   - **Zero C Dependencies**: Atomic JSON state persistence (no bundled SQLite) and native OS TLS (`Security.framework` / `SChannel`).
-- **IDM-Style Dynamic Midpoint Work-Stealing (`boltdl-core`)**:
-  - Splits files across parallel HTTP/1.1 Range connections after probing with HTTP/2/1.1.
-  - Whenever a worker finishes its chunk early, it dynamically splits the slowest active segment in half to eliminate long-tail stalls.
-  - Seamlessly falls back to single-stream downloads for small files or servers without `Range` support.
-- **Zero-Merge Lock-Free Positional Writes**:
-  - Pre-allocates the `.boltdl.part` file and writes chunks directly at exact byte offsets (`pwrite` on macOS / `seek_write` on Windows).
-  - Completes with an instant atomic `rename` — never freezes at 99% merging temporary chunks.
-  - Supports RFC 5987 UTF-8 `Content-Disposition` filenames, smart deduplication, global token-bucket speed limiting, system/custom HTTP & SOCKS5 proxies, and SHA-256 checksums.
+- **Single-RTT Stream Handoff + Dynamic Work-Stealing (`boltdl-core`)**:
+  - Opens `Range: bytes=0-` on the very first request and hands the live byte-0 stream straight to Worker 0 while launching parallel HTTP/1.1 Range workers — zero wasted `HEAD` RTTs.
+  - Idle workers dynamically split the slowest active segment in half (stepping down to 128 KiB in the tail phase, reconnecting stalled stragglers, and stepping down concurrency on `429/503`).
+- **Dual-Watermark Crash Safety & Double-Buffered Positional Writes**:
+  - Tracks separate network `claimed` vs disk-confirmed `flushed` offsets with 512 KiB ping-pong double buffering (`pwrite` on macOS / `seek_write` + `FSCTL_SET_SPARSE` on Windows) — network drops or `Ctrl+C` never leave zero-filled holes.
+  - Prechecks free disk space upfront and finishes with an instant atomic `rename`.
 
 ### Build from Source
 

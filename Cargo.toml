@@ -17,7 +17,7 @@ description = "Ultra-fast, pure-Rust native download manager for macOS & Windows
 
 [workspace.dependencies]
 boltdl-core = { path = "crates/core" }
-tokio = { version = "1.54", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+tokio = { version = "1.54", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync", "io-util", "macros", "signal"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "system-proxy", "socks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -25,8 +25,8 @@ sha2 = "0.11"
 url = "2"
 
 [profile.release]
-opt-level = "z"
-lto = "thin"
+opt-level = "s"
+lto = true
 codegen-units = 1
 strip = true
 panic = "abort"

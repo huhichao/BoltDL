@@ -1,5 +1,8 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
+mod canvas;
+
+use canvas::{rgb, Canvas};
 use crate::platform::{
     extract_http_urls, format_task_meta, format_task_right_status, open_file,
     reveal_task_in_folder, truncate_middle, FilterTab,
@@ -11,7 +14,7 @@ use boltdl_core::{
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::Instant;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM,
     LRESULT, POINT, RECT, WPARAM,
@@ -21,14 +24,12 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject,
-    InvalidateRect, Polygon, RoundRect, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
-    HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
-    SRCCOPY, TRANSPARENT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, GetDC,
+    InvalidateRect, ReleaseDC, ScreenToClient, SelectObject, SetBkColor, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT,
+    DT_CENTER, DT_EDITCONTROL, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, HBRUSH, HDC, HFONT,
+    HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -38,18 +39,22 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
     COPYDATASTRUCT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, SetWindowTheme, EM_SETCUEBANNER, ICC_STANDARD_CLASSES,
-    INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, SetWindowTheme, EM_SETCUEBANNER, EM_SETSEL, ICC_STANDARD_CLASSES,
+    INITCOMMONCONTROLSEX, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, VK_CONTROL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+    VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
+};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog,
@@ -58,21 +63,19 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsIconic, LoadCursorW,
-    LoadIconW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu,
-    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_MULTILINE,
-    ES_WANTRETURN, HICON, HMENU, HTCLIENT, IDC_ARROW, IDC_HAND, IDCANCEL, IDI_APPLICATION, IDOK,
-    IDYES, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING,
-    MB_OK, MB_YESNO, MF_SEPARATOR, MF_STRING, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-    SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_COPYDATA, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_GROUP,
-    WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetDlgItem, GetMessageW,
+    GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, IsIconic, LoadCursorW, LoadIconW,
+    LoadImageW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EN_KILLFOCUS, EN_SETFOCUS,
+    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, HICON, HMENU, HTCLIENT, IDC_ARROW,
+    IDC_HAND, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MF_SEPARATOR, MF_STRING, MSG,
+    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_COPYDATA,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
@@ -83,9 +86,6 @@ const TRAY_ICON_ID: u32 = 1;
 /// Embedded `.ico` resource ID matching `set_icon_with_id(..., "1")` in `crates/desktop/build.rs`.
 const APP_ICON_RES_ID: PCWSTR = PCWSTR(1usize as *const u16);
 const COPYDATA_ADD_URLS: usize = 0x424F_4C54;
-
-const CMD_IDOK: usize = IDOK.0 as usize;
-const CMD_IDCANCEL: usize = IDCANCEL.0 as usize;
 
 const ID_ADD_URL: usize = 1001;
 const ID_ADD_DIR: usize = 1002;
@@ -186,11 +186,54 @@ pub fn acquire_single_instance(initial_urls: &[String]) -> Option<SingleInstance
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveView {
+    Tasks,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlayKind {
+    Add,
+    UpdateUrl(TaskId),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlertKind {
+    Warning,
+    Danger,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlertAction {
+    None,
+    DeleteTaskWithFile(TaskId),
+    QuitApp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BtnKind {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+struct AlertOverlay {
+    kind: AlertKind,
+    title: String,
+    body: String,
+    confirm_label: String,
+    cancel_label: Option<String>,
+    confirm_kind: BtnKind,
+    default_confirm: bool,
+    action: AlertAction,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum HitAction {
     Tab(FilterTab),
     ToggleTheme,
-    OpenSettings,
+    ToggleSettings,
     NewDownload,
     PauseAll,
     ResumeAll,
@@ -201,12 +244,19 @@ enum HitAction {
     Delete(TaskId),
     Open(TaskId),
     Reveal(TaskId),
+    FocusField(usize),
+    FormBtn(usize),
+    SettingsChoice(usize),
+    CloseOverlay,
+    AlertConfirm,
+    AlertCancel,
 }
 
 #[derive(Clone, Copy)]
 struct HitZone {
     rect: RECT,
     action: HitAction,
+    pointer: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -215,16 +265,42 @@ struct CardZone {
     id: TaskId,
 }
 
+#[derive(Clone, Copy)]
+struct SettingsFormState {
+    theme: ThemeMode,
+    minimize_to_tray: bool,
+    language: Language,
+}
+
 struct Palette {
     bg: COLORREF,
     sidebar_bg: COLORREF,
+    sidebar_hover: COLORREF,
     card_bg: COLORREF,
+    overlay_bg: COLORREF,
+    overlay_footer_bg: COLORREF,
+    input_bg: COLORREF,
     border: COLORREF,
+    border_strong: COLORREF,
     text: COLORREF,
+    text_secondary: COLORREF,
     text_muted: COLORREF,
     accent: COLORREF,
+    accent_hover: COLORREF,
     accent_soft: COLORREF,
+    chip_sel_bg: COLORREF,
+    chip_sel_border: COLORREF,
     pill_bg: COLORREF,
+    pill_hover: COLORREF,
+    btn_sec_bg: COLORREF,
+    btn_sec_hover: COLORREF,
+    danger: COLORREF,
+    danger_hover: COLORREF,
+    danger_soft: COLORREF,
+    warn_soft: COLORREF,
+    scrim: COLORREF,
+    scrim_alpha: f32,
+    shadow_alpha: f32,
     track_bg: COLORREF,
     green: COLORREF,
     orange: COLORREF,
@@ -233,23 +309,38 @@ struct Palette {
     seg_done: COLORREF,
 }
 
-fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
-}
-
 impl Palette {
     fn for_theme(dark: bool) -> Self {
         if dark {
             Self {
                 bg: rgb(24, 24, 27),
                 sidebar_bg: rgb(30, 30, 35),
+                sidebar_hover: rgb(40, 41, 49),
                 card_bg: rgb(34, 34, 40),
-                border: rgb(54, 54, 62),
-                text: rgb(244, 244, 246),
-                text_muted: rgb(156, 160, 172),
-                accent: rgb(42, 136, 255),
-                accent_soft: rgb(34, 56, 86),
-                pill_bg: rgb(44, 44, 52),
+                overlay_bg: rgb(38, 40, 47),
+                overlay_footer_bg: rgb(33, 35, 42),
+                input_bg: rgb(46, 49, 58),
+                border: rgb(60, 63, 74),
+                border_strong: rgb(84, 88, 104),
+                text: rgb(244, 245, 248),
+                text_secondary: rgb(206, 211, 222),
+                text_muted: rgb(156, 162, 174),
+                accent: rgb(52, 138, 244),
+                accent_hover: rgb(74, 154, 250),
+                accent_soft: rgb(36, 58, 86),
+                chip_sel_bg: rgb(44, 58, 78),
+                chip_sel_border: rgb(88, 144, 222),
+                pill_bg: rgb(44, 46, 54),
+                pill_hover: rgb(56, 59, 70),
+                btn_sec_bg: rgb(50, 53, 63),
+                btn_sec_hover: rgb(62, 66, 78),
+                danger: rgb(218, 76, 76),
+                danger_hover: rgb(232, 92, 92),
+                danger_soft: rgb(68, 36, 40),
+                warn_soft: rgb(68, 54, 28),
+                scrim: rgb(6, 8, 12),
+                scrim_alpha: 0.56,
+                shadow_alpha: 0.42,
                 track_bg: rgb(52, 52, 62),
                 green: rgb(52, 211, 128),
                 orange: rgb(245, 166, 35),
@@ -261,13 +352,32 @@ impl Palette {
             Self {
                 bg: rgb(248, 249, 251),
                 sidebar_bg: rgb(240, 242, 246),
+                sidebar_hover: rgb(231, 235, 242),
                 card_bg: rgb(255, 255, 255),
-                border: rgb(224, 228, 234),
+                overlay_bg: rgb(255, 255, 255),
+                overlay_footer_bg: rgb(247, 248, 251),
+                input_bg: rgb(249, 250, 252),
+                border: rgb(224, 228, 236),
+                border_strong: rgb(196, 203, 216),
                 text: rgb(24, 26, 32),
+                text_secondary: rgb(74, 82, 96),
                 text_muted: rgb(110, 118, 132),
-                accent: rgb(18, 118, 246),
-                accent_soft: rgb(225, 238, 254),
+                accent: rgb(28, 118, 242),
+                accent_hover: rgb(18, 102, 224),
+                accent_soft: rgb(228, 240, 255),
+                chip_sel_bg: rgb(240, 246, 255),
+                chip_sel_border: rgb(146, 190, 248),
                 pill_bg: rgb(242, 244, 248),
+                pill_hover: rgb(232, 236, 243),
+                btn_sec_bg: rgb(255, 255, 255),
+                btn_sec_hover: rgb(242, 245, 250),
+                danger: rgb(212, 58, 58),
+                danger_hover: rgb(190, 44, 44),
+                danger_soft: rgb(254, 232, 232),
+                warn_soft: rgb(254, 245, 210),
+                scrim: rgb(15, 20, 32),
+                scrim_alpha: 0.36,
+                shadow_alpha: 0.22,
                 track_bg: rgb(232, 235, 240),
                 green: rgb(22, 163, 74),
                 orange: rgb(217, 119, 6),
@@ -279,29 +389,38 @@ impl Palette {
     }
 }
 
+struct EditEntry {
+    id: usize,
+    hwnd: HWND,
+    multiline: bool,
+}
+
 struct WinAppState {
     manager: DownloadManager,
-    hwnd: HWND,
     app_icon: HICON,
+    view: ActiveView,
     filter: FilterTab,
     scroll_y: i32,
     max_scroll_y: i32,
+    settings_scroll_y: i32,
+    settings_max_scroll_y: i32,
     snapshot: EngineSnapshot,
     hits: Vec<HitZone>,
+    hovered_hit: Option<usize>,
+    tracking_mouse: bool,
     cards: Vec<CardZone>,
     dark_mode: bool,
     startup_ms: f64,
-    add_hwnd: Option<HWND>,
-    add_font: Option<HFONT>,
-    settings_hwnd: Option<HWND>,
-    settings_font: Option<HFONT>,
-    update_url_hwnd: Option<HWND>,
-    update_url_font: Option<HFONT>,
-    update_url_task_id: Option<TaskId>,
-    modal_light_bg: HBRUSH,
-    modal_light_edit: HBRUSH,
-    modal_dark_bg: HBRUSH,
-    modal_dark_edit: HBRUSH,
+    overlay: Option<OverlayKind>,
+    overlay_card_rect: Option<RECT>,
+    alert: Option<AlertOverlay>,
+    alert_card_rect: Option<RECT>,
+    active_edits: Vec<EditEntry>,
+    edit_font: Option<HFONT>,
+    focused_edit: Option<usize>,
+    settings_form: SettingsFormState,
+    edit_light_brush: HBRUSH,
+    edit_dark_brush: HBRUSH,
     last_tray_tip: String,
 }
 
@@ -315,6 +434,39 @@ fn to_wide(s: &str) -> Vec<u16> {
 
 fn scale(px: i32, dpi: u32) -> i32 {
     (px * dpi as i32 + 48) / 96
+}
+
+#[inline]
+fn scale_f(px: f32, dpi: u32) -> f32 {
+    px * (dpi as f32) / 96.0
+}
+
+#[inline]
+fn hairline_w(dpi: u32) -> f32 {
+    (dpi as f32 / 96.0).clamp(1.0, 2.0)
+}
+
+fn rect_xywh(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+
+fn pt_in_rect(x: i32, y: i32, r: RECT) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+unsafe fn request_mouse_leave(hwnd: HWND) {
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    let _ = TrackMouseEvent(&mut tme);
 }
 
 fn detect_dark_mode() -> bool {
@@ -342,7 +494,27 @@ fn resolve_dark_mode(theme: ThemeMode) -> bool {
     }
 }
 
+/// Enable native dark/light styling for Win32 popup menus (`TrackPopupMenu`) via
+/// `uxtheme.dll` ordinals 135 (`SetPreferredAppMode`) & 136 (`FlushMenuThemes`).
+unsafe fn apply_uxtheme_menu_mode(dark_mode: bool) {
+    let hmod = GetModuleHandleW(w!("uxtheme.dll"))
+        .or_else(|_| LoadLibraryW(w!("uxtheme.dll")));
+    let Ok(hmod) = hmod else {
+        return;
+    };
+    if let Some(proc_pref) = GetProcAddress(hmod, PCSTR(135usize as *const u8)) {
+        let set_preferred: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(proc_pref);
+        // 2 = ForceDark, 3 = ForceLight
+        let _ = set_preferred(if dark_mode { 2 } else { 3 });
+    }
+    if let Some(proc_flush) = GetProcAddress(hmod, PCSTR(136usize as *const u8)) {
+        let flush_menus: unsafe extern "system" fn() = std::mem::transmute(proc_flush);
+        flush_menus();
+    }
+}
+
 unsafe fn apply_window_theme(hwnd: HWND, dark_mode: bool) {
+    apply_uxtheme_menu_mode(dark_mode);
     let dark_val: i32 = if dark_mode { 1 } else { 0 };
     let _ = DwmSetWindowAttribute(
         hwnd,
@@ -359,27 +531,8 @@ unsafe fn apply_window_theme(hwnd: HWND, dark_mode: bool) {
     );
 }
 
-unsafe fn center_modal_on_parent(parent: HWND, w_px: i32, h_px: i32) -> (i32, i32) {
-    let mut pr = RECT::default();
-    if GetWindowRect(parent, &mut pr).is_ok() {
-        let px = pr.left + ((pr.right - pr.left) - w_px) / 2;
-        let py = pr.top + ((pr.bottom - pr.top) - h_px) / 2;
-        (px.max(24), py.max(24))
-    } else {
-        (CW_USEDEFAULT, CW_USEDEFAULT)
-    }
-}
-
-unsafe fn apply_control_theme(ctrl: HWND, dark_mode: bool, is_radio: bool) {
-    if is_radio {
-        if dark_mode {
-            // Clear Explorer visual styles on dark-mode radio buttons so WM_CTLCOLORSTATIC
-            // renders crisp light text over the dark modal background.
-            let _ = SetWindowTheme(ctrl, w!(""), w!(""));
-        } else {
-            let _ = SetWindowTheme(ctrl, w!("Explorer"), PCWSTR::null());
-        }
-    } else if dark_mode {
+unsafe fn apply_edit_theme(ctrl: HWND, dark_mode: bool) {
+    if dark_mode {
         let _ = SetWindowTheme(ctrl, w!("DarkMode_Explorer"), PCWSTR::null());
     } else {
         let _ = SetWindowTheme(ctrl, w!("Explorer"), PCWSTR::null());
@@ -394,58 +547,6 @@ unsafe fn set_edit_cue_banner(ctrl: HWND, placeholder: &str) {
         Some(WPARAM(1)),
         Some(LPARAM(wide.as_ptr() as isize)),
     );
-}
-
-unsafe fn handle_modal_theme_msg(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    _lparam: LPARAM,
-) -> Option<LRESULT> {
-    let (bg_col, edit_col, text_col, bg_brush, edit_brush) = APP_STATE.with(|c| {
-        let b = c.borrow();
-        let st = b.as_ref()?;
-        if st.dark_mode {
-            Some((
-                rgb(30, 32, 38),
-                rgb(40, 43, 52),
-                rgb(244, 244, 246),
-                st.modal_dark_bg,
-                st.modal_dark_edit,
-            ))
-        } else {
-            Some((
-                rgb(246, 248, 251),
-                rgb(255, 255, 255),
-                rgb(24, 26, 32),
-                st.modal_light_bg,
-                st.modal_light_edit,
-            ))
-        }
-    })?;
-
-    match msg {
-        WM_ERASEBKGND => {
-            let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            let _ = FillRect(hdc, &rc, bg_brush);
-            Some(LRESULT(1))
-        }
-        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
-            let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
-            SetTextColor(hdc, text_col);
-            SetBkColor(hdc, bg_col);
-            Some(LRESULT(bg_brush.0 as isize))
-        }
-        WM_CTLCOLOREDIT => {
-            let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
-            SetTextColor(hdc, text_col);
-            SetBkColor(hdc, edit_col);
-            Some(LRESULT(edit_brush.0 as isize))
-        }
-        _ => None,
-    }
 }
 
 fn read_clipboard_text(hwnd: HWND) -> Option<String> {
@@ -495,9 +596,7 @@ fn write_clipboard_text(hwnd: HWND, text: &str) {
 
 fn get_control_text(parent: HWND, id: usize) -> String {
     unsafe {
-        let Ok(child) =
-            windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(parent), id as i32)
-        else {
+        let Ok(child) = GetDlgItem(Some(parent), id as i32) else {
             return String::new();
         };
         let len = GetWindowTextLengthW(child);
@@ -606,7 +705,11 @@ unsafe fn restore_main_window(hwnd: HWND) {
 }
 
 unsafe fn create_ui_font(pt: i32, weight: i32, dpi: u32) -> HFONT {
-    let height = -((pt * dpi as i32) / 72);
+    create_ui_font_f(pt as f32, weight, dpi)
+}
+
+unsafe fn create_ui_font_f(pt: f32, weight: i32, dpi: u32) -> HFONT {
+    let height = -((pt * dpi as f32) / 72.0).round() as i32;
     CreateFontW(
         height,
         0,
@@ -625,90 +728,1176 @@ unsafe fn create_ui_font(pt: i32, weight: i32, dpi: u32) -> HFONT {
     )
 }
 
-unsafe fn draw_velocity_bolt(hdc: HDC, ox: i32, oy: i32, size: i32) {
-    let s = size as f64 / 256.0;
-    let pt = |x: f64, y: f64| POINT {
-        x: ox + (x * s).round() as i32,
-        y: oy + (y * s).round() as i32,
+unsafe fn measure_wrapped_text_height(
+    hwnd: HWND,
+    text: &str,
+    width_px: i32,
+    font: HFONT,
+) -> i32 {
+    let hdc = GetDC(Some(hwnd));
+    let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: width_px.max(40),
+        bottom: 0,
     };
-
-    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-
-    let cyan_brush = CreateSolidBrush(rgb(34, 199, 255));
-    let old_brush = SelectObject(hdc, HGDIOBJ(cyan_brush.0));
-    let top_pts = [
-        pt(143.4, 20.0),
-        pt(195.4, 20.0),
-        pt(172.3, 60.0),
-        pt(120.3, 60.0),
-    ];
-    let _ = Polygon(hdc, &top_pts);
-    SelectObject(hdc, old_brush);
-    let _ = DeleteObject(HGDIOBJ(cyan_brush.0));
-
-    let blue_brush = CreateSolidBrush(rgb(15, 111, 255));
-    let old_brush2 = SelectObject(hdc, HGDIOBJ(blue_brush.0));
-    let body_pts = [
-        pt(109.9, 78.0),
-        pt(161.9, 78.0),
-        pt(138.8, 118.0),
-        pt(197.0, 118.0),
-        pt(127.0, 239.2),
-        pt(59.0, 171.2),
-        pt(105.0, 171.2),
-        pt(123.5, 139.2),
-        pt(74.5, 139.2),
-    ];
-    let _ = Polygon(hdc, &body_pts);
-    SelectObject(hdc, old_brush2);
-    let _ = DeleteObject(HGDIOBJ(blue_brush.0));
-
-    SelectObject(hdc, old_pen);
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let h = DrawTextW(
+        hdc,
+        &mut wide,
+        &mut r,
+        DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
+    );
+    SelectObject(hdc, old_font);
+    let _ = ReleaseDC(Some(hwnd), hdc);
+    h.max(r.bottom - r.top).max(16)
 }
 
-unsafe fn draw_round_box(
-    hdc: HDC,
-    r: RECT,
-    radius: i32,
-    fill: COLORREF,
-    border: Option<COLORREF>,
-) {
-    let brush = CreateSolidBrush(fill);
-    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
-    let pen_opt: Option<HPEN> = border.map(|c| CreatePen(PS_SOLID, 1, c));
-    let old_pen = match pen_opt {
-        Some(p) => SelectObject(hdc, HGDIOBJ(p.0)),
-        None => SelectObject(hdc, GetStockObject(NULL_PEN)),
+// ---------------------------------------------------------------------------
+// Deterministic Layouts for Embedded Settings & In-Window Floating Cards
+// ---------------------------------------------------------------------------
+
+struct AddCardLayout {
+    card: RECT,
+    header_div_y: i32,
+    footer_div_y: i32,
+    title: RECT,
+    close_btn: RECT,
+    url_label: RECT,
+    url_box: RECT,
+    hdr_label: RECT,
+    hdr_box: RECT,
+    dir_label: RECT,
+    dir_box: RECT,
+    browse_btn: RECT,
+    name_label: RECT,
+    name_box: RECT,
+    thr_label: RECT,
+    thr_box: RECT,
+    torrent_btn: RECT,
+    cancel_btn: RECT,
+    ok_btn: RECT,
+}
+
+fn compute_add_layout(width: i32, height: i32, dpi: u32) -> AddCardLayout {
+    let pad = scale(22, dpi);
+    let cw = scale(540, dpi).min((width - scale(48, dpi)).max(scale(360, dpi)));
+    let ch = scale(446, dpi);
+    let cx = (width - cw) / 2;
+    let cy = ((height - ch) / 2).max(scale(16, dpi));
+    let card = rect_xywh(cx, cy, cw, ch);
+
+    let header_h = scale(50, dpi);
+    let footer_h = scale(58, dpi);
+    let header_div_y = cy + header_h;
+    let footer_div_y = cy + ch - footer_h;
+
+    let close_sz = scale(28, dpi);
+    let close_btn = rect_xywh(
+        card.right - pad - close_sz + scale(4, dpi),
+        cy + (header_h - close_sz) / 2,
+        close_sz,
+        close_sz,
+    );
+    let title = RECT {
+        left: cx + pad,
+        top: cy,
+        right: close_btn.left - scale(8, dpi),
+        bottom: header_div_y,
     };
-    let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
-    SelectObject(hdc, old_brush);
-    SelectObject(hdc, old_pen);
-    let _ = DeleteObject(HGDIOBJ(brush.0));
-    if let Some(p) = pen_opt {
-        let _ = DeleteObject(HGDIOBJ(p.0));
+
+    let inner_x = cx + pad;
+    let inner_w = cw - pad * 2;
+
+    let mut y = header_div_y + scale(14, dpi);
+    let url_label = rect_xywh(inner_x, y, inner_w, scale(18, dpi));
+    y += scale(22, dpi);
+    let url_box = rect_xywh(inner_x, y, inner_w, scale(70, dpi));
+
+    y += scale(82, dpi);
+    let hdr_label = rect_xywh(inner_x, y, inner_w, scale(18, dpi));
+    y += scale(22, dpi);
+    let hdr_box = rect_xywh(inner_x, y, inner_w, scale(52, dpi));
+
+    y += scale(64, dpi);
+    let dir_label = rect_xywh(inner_x, y, inner_w, scale(18, dpi));
+    y += scale(22, dpi);
+    let browse_w = scale(84, dpi);
+    let gap = scale(8, dpi);
+    let dir_box = rect_xywh(inner_x, y, (inner_w - browse_w - gap).max(80), scale(34, dpi));
+    let browse_btn = rect_xywh(dir_box.right + gap, y, browse_w, scale(34, dpi));
+
+    y += scale(46, dpi);
+    let thr_w = scale(128, dpi);
+    let col_gap = scale(12, dpi);
+    let name_w = (inner_w - thr_w - col_gap).max(100);
+    let name_label = rect_xywh(inner_x, y, name_w, scale(18, dpi));
+    let thr_label = rect_xywh(inner_x + name_w + col_gap, y, thr_w, scale(18, dpi));
+    y += scale(22, dpi);
+    let name_box = rect_xywh(inner_x, y, name_w, scale(34, dpi));
+    let thr_box = rect_xywh(inner_x + name_w + col_gap, y, thr_w, scale(34, dpi));
+
+    let btn_h = scale(32, dpi);
+    let btn_y = footer_div_y + (footer_h - btn_h) / 2;
+    let torrent_btn = rect_xywh(inner_x, btn_y, scale(132, dpi), btn_h);
+    let ok_w = scale(96, dpi);
+    let cancel_w = scale(82, dpi);
+    let ok_btn = rect_xywh(card.right - pad - ok_w, btn_y, ok_w, btn_h);
+    let cancel_btn = rect_xywh(ok_btn.left - scale(10, dpi) - cancel_w, btn_y, cancel_w, btn_h);
+
+    AddCardLayout {
+        card,
+        header_div_y,
+        footer_div_y,
+        title,
+        close_btn,
+        url_label,
+        url_box,
+        hdr_label,
+        hdr_box,
+        dir_label,
+        dir_box,
+        browse_btn,
+        name_label,
+        name_box,
+        thr_label,
+        thr_box,
+        torrent_btn,
+        cancel_btn,
+        ok_btn,
     }
 }
 
-unsafe fn draw_text_rect(
-    hdc: HDC,
-    text: &str,
-    mut r: RECT,
-    font: HFONT,
-    color: COLORREF,
-    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
-) {
-    let old_font = SelectObject(hdc, HGDIOBJ(font.0));
-    SetTextColor(hdc, color);
-    SetBkMode(hdc, TRANSPARENT);
-    let mut wide = to_wide(text);
-    let wlen = wide.len().saturating_sub(1);
-    let _ = DrawTextW(hdc, &mut wide[..wlen], &mut r, flags | DT_NOPREFIX);
-    SelectObject(hdc, old_font);
+struct UpdateUrlLayout {
+    card: RECT,
+    header_div_y: i32,
+    footer_div_y: i32,
+    title: RECT,
+    close_btn: RECT,
+    prompt: RECT,
+    url_box: RECT,
+    cancel_btn: RECT,
+    ok_btn: RECT,
 }
 
-fn pt_in_rect(x: i32, y: i32, r: RECT) -> bool {
-    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+fn compute_update_url_layout(width: i32, height: i32, dpi: u32) -> UpdateUrlLayout {
+    let pad = scale(22, dpi);
+    let cw = scale(520, dpi).min((width - scale(48, dpi)).max(scale(320, dpi)));
+    let ch = scale(218, dpi);
+    let cx = (width - cw) / 2;
+    let cy = ((height - ch) / 2).max(scale(16, dpi));
+    let card = rect_xywh(cx, cy, cw, ch);
+
+    let header_h = scale(48, dpi);
+    let footer_h = scale(56, dpi);
+    let header_div_y = cy + header_h;
+    let footer_div_y = cy + ch - footer_h;
+
+    let close_sz = scale(28, dpi);
+    let close_btn = rect_xywh(
+        card.right - pad - close_sz + scale(4, dpi),
+        cy + (header_h - close_sz) / 2,
+        close_sz,
+        close_sz,
+    );
+    let title = RECT {
+        left: cx + pad,
+        top: cy,
+        right: close_btn.left - scale(8, dpi),
+        bottom: header_div_y,
+    };
+
+    let inner_x = cx + pad;
+    let inner_w = cw - pad * 2;
+    let prompt = rect_xywh(inner_x, header_div_y + scale(14, dpi), inner_w, scale(34, dpi));
+    let url_box = rect_xywh(inner_x, header_div_y + scale(54, dpi), inner_w, scale(34, dpi));
+
+    let btn_h = scale(32, dpi);
+    let btn_y = footer_div_y + (footer_h - btn_h) / 2;
+    let ok_w = scale(88, dpi);
+    let cancel_w = scale(82, dpi);
+    let ok_btn = rect_xywh(card.right - pad - ok_w, btn_y, ok_w, btn_h);
+    let cancel_btn = rect_xywh(ok_btn.left - scale(10, dpi) - cancel_w, btn_y, cancel_w, btn_h);
+
+    UpdateUrlLayout {
+        card,
+        header_div_y,
+        footer_div_y,
+        title,
+        close_btn,
+        prompt,
+        url_box,
+        cancel_btn,
+        ok_btn,
+    }
 }
+
+struct SettingsPageLayout {
+    header_title: RECT,
+    cancel_btn: RECT,
+    save_btn: RECT,
+    card1: RECT,
+    dir_label: RECT,
+    dir_box: RECT,
+    browse_btn: RECT,
+    thr_label: RECT,
+    thr_box: RECT,
+    conc_label: RECT,
+    conc_box: RECT,
+    spd_label: RECT,
+    spd_box: RECT,
+    prx_label: RECT,
+    prx_box: RECT,
+    card2: RECT,
+    theme_label: RECT,
+    theme_chips: [(usize, RECT); 3],
+    close_label: RECT,
+    close_chips: [(usize, RECT); 2],
+    lang_label: RECT,
+    lang_chips: [(usize, RECT); 2],
+    total_content_h: i32,
+}
+
+fn compute_settings_layout(width: i32, dpi: u32, scroll_y: i32) -> SettingsPageLayout {
+    let sw = scale(SIDEBAR_W, dpi);
+    let th = scale(TOOLBAR_H, dpi);
+    let pane_w = (width - sw).max(scale(360, dpi));
+    let max_card_w = scale(640, dpi);
+    let pad_x = scale(22, dpi);
+    let card_w = (pane_w - pad_x * 2).min(max_card_w).max(scale(320, dpi));
+    let card_x = sw + (pane_w - card_w) / 2;
+
+    let btn_h = scale(30, dpi);
+    let btn_y = (th - btn_h) / 2;
+    let save_w = scale(88, dpi);
+    let cancel_w = scale(76, dpi);
+    let save_btn = rect_xywh(card_x + card_w - save_w, btn_y, save_w, btn_h);
+    let cancel_btn = rect_xywh(save_btn.left - scale(8, dpi) - cancel_w, btn_y, cancel_w, btn_h);
+    let header_title = RECT {
+        left: card_x,
+        top: 0,
+        right: cancel_btn.left - scale(12, dpi),
+        bottom: th,
+    };
+
+    let cpad = scale(18, dpi);
+    let ix = card_x + cpad;
+    let iw = card_w - cpad * 2;
+    let gap = scale(10, dpi);
+
+    // Card 1: Download & Network
+    let c1_top = th + scale(16, dpi) - scroll_y;
+    let mut y = c1_top + scale(16, dpi);
+
+    let dir_label = rect_xywh(ix, y, iw, scale(18, dpi));
+    y += scale(22, dpi);
+    let browse_w = scale(84, dpi);
+    let dir_box = rect_xywh(ix, y, (iw - browse_w - gap).max(80), scale(32, dpi));
+    let browse_btn = rect_xywh(dir_box.right + gap, y, browse_w, scale(32, dpi));
+
+    y += scale(44, dpi);
+    let half_w = (iw - scale(14, dpi)) / 2;
+    let thr_label = rect_xywh(ix, y, half_w, scale(18, dpi));
+    let conc_label = rect_xywh(ix + half_w + scale(14, dpi), y, half_w, scale(18, dpi));
+    y += scale(22, dpi);
+    let thr_box = rect_xywh(ix, y, half_w, scale(32, dpi));
+    let conc_box = rect_xywh(ix + half_w + scale(14, dpi), y, half_w, scale(32, dpi));
+
+    y += scale(44, dpi);
+    let spd_label = rect_xywh(ix, y, iw, scale(18, dpi));
+    y += scale(22, dpi);
+    let spd_box = rect_xywh(ix, y, iw, scale(32, dpi));
+
+    y += scale(44, dpi);
+    let prx_label = rect_xywh(ix, y, iw, scale(18, dpi));
+    y += scale(22, dpi);
+    let prx_box = rect_xywh(ix, y, iw, scale(32, dpi));
+
+    let c1_bottom = y + scale(32, dpi) + scale(18, dpi);
+    let card1 = RECT {
+        left: card_x,
+        top: c1_top,
+        right: card_x + card_w,
+        bottom: c1_bottom,
+    };
+
+    // Card 2: Appearance & Behavior
+    let c2_top = c1_bottom + scale(14, dpi);
+    let mut y2 = c2_top + scale(16, dpi);
+
+    let theme_label = rect_xywh(ix, y2, iw, scale(18, dpi));
+    y2 += scale(22, dpi);
+    let chip_h = scale(32, dpi);
+    let t_gap = scale(10, dpi);
+    let t_w = (iw - t_gap * 2) / 3;
+    let theme_chips = [
+        (ID_SET_THEME_SYSTEM, rect_xywh(ix, y2, t_w, chip_h)),
+        (ID_SET_THEME_LIGHT, rect_xywh(ix + t_w + t_gap, y2, t_w, chip_h)),
+        (
+            ID_SET_THEME_DARK,
+            rect_xywh(ix + (t_w + t_gap) * 2, y2, iw - (t_w + t_gap) * 2, chip_h),
+        ),
+    ];
+
+    y2 += scale(44, dpi);
+    let close_label = rect_xywh(ix, y2, iw, scale(18, dpi));
+    y2 += scale(22, dpi);
+    let c_w = (iw - t_gap) / 2;
+    let close_chips = [
+        (ID_SET_CLOSE_MIN, rect_xywh(ix, y2, c_w, chip_h)),
+        (ID_SET_CLOSE_QUIT, rect_xywh(ix + c_w + t_gap, y2, iw - c_w - t_gap, chip_h)),
+    ];
+
+    y2 += scale(44, dpi);
+    let lang_label = rect_xywh(ix, y2, iw, scale(18, dpi));
+    y2 += scale(22, dpi);
+    let lang_chips = [
+        (ID_SET_ZH, rect_xywh(ix, y2, c_w, chip_h)),
+        (ID_SET_EN, rect_xywh(ix + c_w + t_gap, y2, iw - c_w - t_gap, chip_h)),
+    ];
+
+    let c2_bottom = y2 + chip_h + scale(18, dpi);
+    let card2 = RECT {
+        left: card_x,
+        top: c2_top,
+        right: card_x + card_w,
+        bottom: c2_bottom,
+    };
+
+    let total_content_h = (c2_bottom + scroll_y) - th + scale(22, dpi);
+
+    SettingsPageLayout {
+        header_title,
+        cancel_btn,
+        save_btn,
+        card1,
+        dir_label,
+        dir_box,
+        browse_btn,
+        thr_label,
+        thr_box,
+        conc_label,
+        conc_box,
+        spd_label,
+        spd_box,
+        prx_label,
+        prx_box,
+        card2,
+        theme_label,
+        theme_chips,
+        close_label,
+        close_chips,
+        lang_label,
+        lang_chips,
+        total_content_h,
+    }
+}
+
+fn edit_inner_rect(box_rect: RECT, multiline: bool, dpi: u32) -> (i32, i32, i32, i32) {
+    let pad_x = scale(10, dpi);
+    if multiline {
+        let pad_y = scale(7, dpi);
+        (
+            box_rect.left + pad_x,
+            box_rect.top + pad_y,
+            (box_rect.right - box_rect.left - pad_x * 2).max(20),
+            (box_rect.bottom - box_rect.top - pad_y * 2).max(18),
+        )
+    } else {
+        let line_h = scale(20, dpi);
+        let box_h = box_rect.bottom - box_rect.top;
+        (
+            box_rect.left + pad_x,
+            box_rect.top + ((box_h - line_h) / 2).max(2),
+            (box_rect.right - box_rect.left - pad_x * 2).max(20),
+            line_h,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Active Child EDIT Lifecycle (Borderless, Zero Chunky Scrollbars)
+// ---------------------------------------------------------------------------
+
+unsafe fn destroy_active_edits() {
+    let (edits, font) = APP_STATE.with(|c| {
+        let mut b = c.borrow_mut();
+        let Some(st) = b.as_mut() else {
+            return (Vec::new(), None);
+        };
+        st.focused_edit = None;
+        let edits: Vec<HWND> = st.active_edits.drain(..).map(|e| e.hwnd).collect();
+        let font = st.edit_font.take();
+        (edits, font)
+    });
+    for ed in edits {
+        let _ = DestroyWindow(ed);
+    }
+    if let Some(f) = font {
+        let _ = DeleteObject(HGDIOBJ(f.0));
+    }
+}
+
+unsafe fn set_active_edits_visible(visible: bool) {
+    let edits: Vec<HWND> = APP_STATE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|st| st.active_edits.iter().map(|e| e.hwnd).collect())
+            .unwrap_or_default()
+    });
+    let cmd = if visible { SW_SHOW } else { SW_HIDE };
+    for ed in edits {
+        let _ = ShowWindow(ed, cmd);
+    }
+}
+
+unsafe fn spawn_child_edit(
+    parent: HWND,
+    font: HFONT,
+    dark_mode: bool,
+    dpi: u32,
+    box_rect: RECT,
+    id: usize,
+    text: &str,
+    multiline: bool,
+    placeholder: Option<&str>,
+) -> Option<EditEntry> {
+    let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+    let tw = to_wide(text);
+    let (ex, ey, ew, eh) = edit_inner_rect(box_rect, multiline, dpi);
+    // Deliberately omit WS_VSCROLL so multiline boxes have no chunky classic scrollbar;
+    // ES_AUTOVSCROLL still allows full mouse-wheel and keyboard scrolling.
+    let style = if multiline {
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WINDOW_STYLE((ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL) as u32)
+    } else {
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32)
+    };
+    let ch = CreateWindowExW(
+        Default::default(),
+        w!("EDIT"),
+        PCWSTR(tw.as_ptr()),
+        style,
+        ex,
+        ey,
+        ew,
+        eh,
+        Some(parent),
+        Some(HMENU(id as *mut std::ffi::c_void)),
+        Some(hinst),
+        None,
+    )
+    .ok()?;
+    SendMessageW(
+        ch,
+        WM_SETFONT,
+        Some(WPARAM(font.0 as usize)),
+        Some(LPARAM(1)),
+    );
+    apply_edit_theme(ch, dark_mode);
+    if !multiline {
+        if let Some(ph) = placeholder {
+            set_edit_cue_banner(ch, ph);
+        }
+    }
+    Some(EditEntry {
+        id,
+        hwnd: ch,
+        multiline,
+    })
+}
+
+unsafe fn sync_active_edits_layout(hwnd: HWND) {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let width = (rc.right - rc.left).max(1);
+    let height = (rc.bottom - rc.top).max(1);
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let th = scale(TOOLBAR_H, dpi);
+
+    let plan: Vec<(HWND, RECT, bool, bool)> = APP_STATE.with(|c| {
+        let b = c.borrow();
+        let Some(st) = b.as_ref() else {
+            return Vec::new();
+        };
+        if st.active_edits.is_empty() {
+            return Vec::new();
+        }
+        let alert_open = st.alert.is_some();
+        match st.overlay {
+            Some(OverlayKind::Add) => {
+                let lay = compute_add_layout(width, height, dpi);
+                st.active_edits
+                    .iter()
+                    .filter_map(|e| {
+                        let r = match e.id {
+                            ID_ADD_URL => lay.url_box,
+                            ID_ADD_HEADERS => lay.hdr_box,
+                            ID_ADD_DIR => lay.dir_box,
+                            ID_ADD_NAME => lay.name_box,
+                            ID_ADD_THREADS => lay.thr_box,
+                            _ => return None,
+                        };
+                        Some((e.hwnd, r, e.multiline, !alert_open))
+                    })
+                    .collect()
+            }
+            Some(OverlayKind::UpdateUrl(_)) => {
+                let lay = compute_update_url_layout(width, height, dpi);
+                st.active_edits
+                    .iter()
+                    .filter_map(|e| {
+                        if e.id == ID_UPD_URL {
+                            Some((e.hwnd, lay.url_box, e.multiline, !alert_open))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            }
+            None if st.view == ActiveView::Settings => {
+                let lay = compute_settings_layout(width, dpi, st.settings_scroll_y);
+                st.active_edits
+                    .iter()
+                    .filter_map(|e| {
+                        let r = match e.id {
+                            ID_SET_DIR => lay.dir_box,
+                            ID_SET_THREADS => lay.thr_box,
+                            ID_SET_CONCURRENT => lay.conc_box,
+                            ID_SET_SPEED => lay.spd_box,
+                            ID_SET_PROXY => lay.prx_box,
+                            _ => return None,
+                        };
+                        let vis = !alert_open && r.top >= th + scale(2, dpi) && r.bottom <= height;
+                        Some((e.hwnd, r, e.multiline, vis))
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        }
+    });
+
+    for (ed, box_r, multi, vis) in plan {
+        let (x, y, w, h) = edit_inner_rect(box_r, multi, dpi);
+        let _ = MoveWindow(ed, x, y, w, h, true);
+        let _ = ShowWindow(ed, if vis { SW_SHOW } else { SW_HIDE });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open / Close Embedded Settings & In-Window Overlays
+// ---------------------------------------------------------------------------
+
+unsafe fn open_settings_view(hwnd: HWND) {
+    destroy_active_edits();
+    let (cfg, dark_mode) = APP_STATE.with(|c| {
+        let mut b = c.borrow_mut();
+        let st = b.as_mut().unwrap();
+        st.overlay = None;
+        st.overlay_card_rect = None;
+        st.view = ActiveView::Settings;
+        st.settings_scroll_y = 0;
+        st.hovered_hit = None;
+        let cfg = st.manager.config();
+        st.settings_form = SettingsFormState {
+            theme: cfg.theme,
+            minimize_to_tray: cfg.minimize_to_tray,
+            language: cfg.language,
+        };
+        (cfg, st.dark_mode)
+    });
+
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let width = (rc.right - rc.left).max(1);
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let lay = compute_settings_layout(width, dpi, 0);
+    let font = create_ui_font_f(9.5, FW_NORMAL.0 as i32, dpi);
+
+    let mut edits = Vec::new();
+    for (id, rect, val, ph) in [
+        (ID_SET_DIR, lay.dir_box, cfg.default_dir.to_string_lossy().into_owned(), None),
+        (ID_SET_THREADS, lay.thr_box, cfg.default_connections.to_string(), None),
+        (ID_SET_CONCURRENT, lay.conc_box, cfg.max_concurrent_tasks.to_string(), None),
+        (ID_SET_SPEED, lay.spd_box, (cfg.speed_limit_bps / 1024).to_string(), None),
+        (
+            ID_SET_PROXY,
+            lay.prx_box,
+            cfg.proxy_url.unwrap_or_default(),
+            Some("http://127.0.0.1:7890 / socks5://127.0.0.1:1080"),
+        ),
+    ] {
+        if let Some(e) = spawn_child_edit(hwnd, font, dark_mode, dpi, rect, id, &val, false, ph) {
+            edits.push(e);
+        }
+    }
+
+    APP_STATE.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.active_edits = edits;
+            st.edit_font = Some(font);
+        }
+    });
+    sync_active_edits_layout(hwnd);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+unsafe fn close_settings_view(hwnd: HWND) {
+    destroy_active_edits();
+    APP_STATE.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.view = ActiveView::Tasks;
+            st.hovered_hit = None;
+        }
+    });
+    let _ = SetFocus(Some(hwnd));
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+unsafe fn open_add_overlay(hwnd: HWND, prefill: Option<String>) {
+    destroy_active_edits();
+    let (cfg, lang, dark_mode) = APP_STATE.with(|c| {
+        let mut b = c.borrow_mut();
+        let st = b.as_mut().unwrap();
+        st.view = ActiveView::Tasks;
+        st.overlay = Some(OverlayKind::Add);
+        st.hovered_hit = None;
+        let cfg = st.manager.config();
+        (cfg.clone(), cfg.language, st.dark_mode)
+    });
+    let s = tr(lang);
+    let initial_url =
+        prefill.or_else(|| read_clipboard_text(hwnd).and_then(|r| extract_http_urls(&r)));
+
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let width = (rc.right - rc.left).max(1);
+    let height = (rc.bottom - rc.top).max(1);
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let lay = compute_add_layout(width, height, dpi);
+    let font = create_ui_font_f(9.5, FW_NORMAL.0 as i32, dpi);
+
+    let mut edits = Vec::new();
+    let mut first_ed = None;
+    if let Some(e) = spawn_child_edit(
+        hwnd,
+        font,
+        dark_mode,
+        dpi,
+        lay.url_box,
+        ID_ADD_URL,
+        initial_url.as_deref().unwrap_or(""),
+        true,
+        None,
+    ) {
+        first_ed = Some(e.hwnd);
+        edits.push(e);
+    }
+    if let Some(e) = spawn_child_edit(hwnd, font, dark_mode, dpi, lay.hdr_box, ID_ADD_HEADERS, "", true, None) {
+        edits.push(e);
+    }
+    if let Some(e) = spawn_child_edit(
+        hwnd,
+        font,
+        dark_mode,
+        dpi,
+        lay.dir_box,
+        ID_ADD_DIR,
+        &cfg.default_dir.to_string_lossy(),
+        false,
+        None,
+    ) {
+        edits.push(e);
+    }
+    if let Some(e) = spawn_child_edit(
+        hwnd,
+        font,
+        dark_mode,
+        dpi,
+        lay.name_box,
+        ID_ADD_NAME,
+        "",
+        false,
+        Some(s.placeholder_filename),
+    ) {
+        edits.push(e);
+    }
+    if let Some(e) = spawn_child_edit(
+        hwnd,
+        font,
+        dark_mode,
+        dpi,
+        lay.thr_box,
+        ID_ADD_THREADS,
+        &cfg.default_connections.to_string(),
+        false,
+        None,
+    ) {
+        edits.push(e);
+    }
+
+    APP_STATE.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.active_edits = edits;
+            st.edit_font = Some(font);
+            st.focused_edit = Some(ID_ADD_URL);
+        }
+    });
+    if let Some(ed) = first_ed {
+        let _ = SetFocus(Some(ed));
+    }
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+unsafe fn open_update_url_overlay(hwnd: HWND, task_id: TaskId) {
+    let maybe_info = APP_STATE.with(|c| {
+        let b = c.borrow();
+        let st = b.as_ref()?;
+        let task = st.manager.get_task(task_id)?;
+        Some((task.url, st.dark_mode))
+    });
+    let Some((cur_url, dark_mode)) = maybe_info else {
+        return;
+    };
+    let prefill = read_clipboard_text(hwnd)
+        .and_then(|r| extract_http_urls(&r))
+        .unwrap_or(cur_url);
+
+    destroy_active_edits();
+    APP_STATE.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.view = ActiveView::Tasks;
+            st.overlay = Some(OverlayKind::UpdateUrl(task_id));
+            st.hovered_hit = None;
+        }
+    });
+
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let width = (rc.right - rc.left).max(1);
+    let height = (rc.bottom - rc.top).max(1);
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let lay = compute_update_url_layout(width, height, dpi);
+    let font = create_ui_font_f(9.5, FW_NORMAL.0 as i32, dpi);
+
+    let first_ed = spawn_child_edit(
+        hwnd,
+        font,
+        dark_mode,
+        dpi,
+        lay.url_box,
+        ID_UPD_URL,
+        &prefill,
+        false,
+        None,
+    );
+    let ed_hwnd = first_ed.as_ref().map(|e| e.hwnd);
+    APP_STATE.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.active_edits = first_ed.into_iter().collect();
+            st.edit_font = Some(font);
+            st.focused_edit = Some(ID_UPD_URL);
+        }
+    });
+    if let Some(ed) = ed_hwnd {
+        let _ = SetFocus(Some(ed));
+    }
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+unsafe fn close_overlay(hwnd: HWND) {
+    destroy_active_edits();
+    APP_STATE.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.overlay = None;
+            st.overlay_card_rect = None;
+            st.hovered_hit = None;
+        }
+    });
+    let _ = SetFocus(Some(hwnd));
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+unsafe fn open_alert_overlay(hwnd: HWND, alert: AlertOverlay) {
+    set_active_edits_visible(false);
+    APP_STATE.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.alert = Some(alert);
+            st.hovered_hit = None;
+        }
+    });
+    let _ = SetFocus(Some(hwnd));
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+unsafe fn dismiss_alert_overlay(hwnd: HWND, confirmed: bool) {
+    let action = APP_STATE.with(|c| {
+        let mut b = c.borrow_mut();
+        let st = b.as_mut()?;
+        st.alert_card_rect = None;
+        st.hovered_hit = None;
+        let a = st.alert.take()?;
+        if confirmed {
+            Some(a.action)
+        } else {
+            None
+        }
+    });
+
+    if let Some(act) = action {
+        match act {
+            AlertAction::None => {}
+            AlertAction::DeleteTaskWithFile(tid) => {
+                APP_STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        let _ = st.manager.remove(tid, true);
+                        st.snapshot = st.manager.snapshot();
+                    }
+                });
+            }
+            AlertAction::QuitApp => {
+                let _ = DestroyWindow(hwnd);
+                return;
+            }
+        }
+    }
+
+    sync_active_edits_layout(hwnd);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+// ---------------------------------------------------------------------------
+// Form Submission & Button Handlers
+// ---------------------------------------------------------------------------
+
+unsafe fn handle_form_button(hwnd: HWND, id: usize) {
+    match id {
+        ID_ADD_TORRENT => {
+            if let Some(path) = pick_torrent_file_windows(hwnd) {
+                if let Ok(ch) = GetDlgItem(Some(hwnd), ID_ADD_URL as i32) {
+                    let w = to_wide(&path.to_string_lossy());
+                    let _ = SetWindowTextW(ch, PCWSTR(w.as_ptr()));
+                }
+            }
+        }
+        ID_ADD_BROWSE => {
+            if let Some(dir) = pick_folder_windows(hwnd) {
+                if let Ok(ch) = GetDlgItem(Some(hwnd), ID_ADD_DIR as i32) {
+                    let w = to_wide(&dir.to_string_lossy());
+                    let _ = SetWindowTextW(ch, PCWSTR(w.as_ptr()));
+                }
+            }
+        }
+        ID_ADD_CANCEL => close_overlay(hwnd),
+        ID_ADD_OK => {
+            let url = get_control_text(hwnd, ID_ADD_URL);
+            let headers_raw = get_control_text(hwnd, ID_ADD_HEADERS);
+            let dir = get_control_text(hwnd, ID_ADD_DIR);
+            let name = get_control_text(hwnd, ID_ADD_NAME);
+            let threads = get_control_text(hwnd, ID_ADD_THREADS)
+                .trim()
+                .parse::<usize>()
+                .ok();
+            let extra_headers = parse_header_lines(&headers_raw);
+            let (ok, lang) = APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    let save_dir = if dir.trim().is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(dir.trim()))
+                    };
+                    let fname = if name.trim().is_empty() {
+                        None
+                    } else {
+                        Some(name.trim().to_string())
+                    };
+                    let res = st.manager.add_batch_with_headers(
+                        &url,
+                        &extra_headers,
+                        save_dir,
+                        fname,
+                        threads,
+                    );
+                    st.snapshot = st.manager.snapshot();
+                    (res.iter().any(|r| r.is_ok()), st.snapshot.config.language)
+                } else {
+                    (false, Language::ZhCn)
+                }
+            });
+            if ok {
+                close_overlay(hwnd);
+            } else {
+                let s = tr(lang);
+                open_alert_overlay(
+                    hwnd,
+                    AlertOverlay {
+                        kind: AlertKind::Warning,
+                        title: s.modal_new_title.to_string(),
+                        body: s.msg_invalid_url.to_string(),
+                        confirm_label: s.btn_close.to_string(),
+                        cancel_label: None,
+                        confirm_kind: BtnKind::Primary,
+                        default_confirm: true,
+                        action: AlertAction::None,
+                    },
+                );
+            }
+        }
+        ID_UPD_CANCEL => close_overlay(hwnd),
+        ID_UPD_OK => {
+            let raw = get_control_text(hwnd, ID_UPD_URL);
+            let ok = APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    if let Some(OverlayKind::UpdateUrl(tid)) = st.overlay {
+                        let res = st.manager.update_task_url(tid, &raw).is_ok();
+                        st.snapshot = st.manager.snapshot();
+                        return res;
+                    }
+                }
+                false
+            });
+            if ok {
+                close_overlay(hwnd);
+            }
+        }
+        ID_SET_BROWSE => {
+            if let Some(dir) = pick_folder_windows(hwnd) {
+                if let Ok(ch) = GetDlgItem(Some(hwnd), ID_SET_DIR as i32) {
+                    let w = to_wide(&dir.to_string_lossy());
+                    let _ = SetWindowTextW(ch, PCWSTR(w.as_ptr()));
+                }
+            }
+        }
+        ID_SET_CANCEL => close_settings_view(hwnd),
+        ID_SET_OK => {
+            let dir = get_control_text(hwnd, ID_SET_DIR);
+            let threads = get_control_text(hwnd, ID_SET_THREADS)
+                .trim()
+                .parse::<usize>()
+                .ok();
+            let conc = get_control_text(hwnd, ID_SET_CONCURRENT)
+                .trim()
+                .parse::<usize>()
+                .ok();
+            let speed_kb = get_control_text(hwnd, ID_SET_SPEED)
+                .trim()
+                .parse::<u64>()
+                .ok();
+            let proxy = get_control_text(hwnd, ID_SET_PROXY);
+
+            let next_dark = APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    let mut cfg = st.manager.config();
+                    if !dir.trim().is_empty() {
+                        cfg.default_dir = PathBuf::from(dir.trim());
+                    }
+                    if let Some(t) = threads {
+                        cfg.default_connections = t.clamp(1, 32);
+                    }
+                    if let Some(cc) = conc {
+                        cfg.max_concurrent_tasks = cc.clamp(1, 16);
+                    }
+                    if let Some(kb) = speed_kb {
+                        cfg.speed_limit_bps = kb.saturating_mul(1024);
+                    }
+                    cfg.proxy_url = if proxy.trim().is_empty() {
+                        None
+                    } else {
+                        Some(proxy.trim().to_string())
+                    };
+                    cfg.theme = st.settings_form.theme;
+                    cfg.minimize_to_tray = st.settings_form.minimize_to_tray;
+                    cfg.language = st.settings_form.language;
+                    st.dark_mode = resolve_dark_mode(cfg.theme);
+                    let _ = st.manager.update_config(cfg);
+                    st.snapshot = st.manager.snapshot();
+                    Some(st.dark_mode)
+                } else {
+                    None
+                }
+            });
+            if let Some(dark) = next_dark {
+                apply_window_theme(hwnd, dark);
+            }
+            close_settings_view(hwnd);
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing Helpers (Buttons, Inputs, Choice Chips, Floating Cards)
+// ---------------------------------------------------------------------------
+
+unsafe fn draw_button(
+    canvas: &mut Canvas,
+    rect: RECT,
+    label: &str,
+    kind: BtnKind,
+    hovered: bool,
+    pal: &Palette,
+    dpi: u32,
+    bw: f32,
+    f_normal: HFONT,
+    f_medium: HFONT,
+) {
+    let rad = scale_f(7.5, dpi);
+    match kind {
+        BtnKind::Primary => {
+            canvas.fill_round_rect(
+                rect,
+                rad,
+                if hovered { pal.accent_hover } else { pal.accent },
+                None,
+            );
+            canvas.draw_text(
+                label,
+                rect,
+                f_medium,
+                rgb(255, 255, 255),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        BtnKind::Danger => {
+            canvas.fill_round_rect(
+                rect,
+                rad,
+                if hovered { pal.danger_hover } else { pal.danger },
+                None,
+            );
+            canvas.draw_text(
+                label,
+                rect,
+                f_medium,
+                rgb(255, 255, 255),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        BtnKind::Secondary => {
+            canvas.fill_round_rect(
+                rect,
+                rad,
+                if hovered { pal.btn_sec_hover } else { pal.btn_sec_bg },
+                Some((if hovered { pal.border_strong } else { pal.border }, bw)),
+            );
+            canvas.draw_text(
+                label,
+                rect,
+                f_normal,
+                pal.text,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+    }
+}
+
+unsafe fn draw_input_box(
+    canvas: &mut Canvas,
+    box_rect: RECT,
+    focused: bool,
+    pal: &Palette,
+    dpi: u32,
+    bw: f32,
+) {
+    let border_col = if focused { pal.accent } else { pal.border };
+    let border_w = if focused {
+        scale_f(1.5, dpi).max(1.4)
+    } else {
+        bw
+    };
+    canvas.fill_round_rect(
+        box_rect,
+        scale_f(7.5, dpi),
+        pal.input_bg,
+        Some((border_col, border_w)),
+    );
+}
+
+unsafe fn draw_choice_chip(
+    canvas: &mut Canvas,
+    rect: RECT,
+    label: &str,
+    selected: bool,
+    hovered: bool,
+    pal: &Palette,
+    dpi: u32,
+    bw: f32,
+    f_normal: HFONT,
+    f_medium: HFONT,
+) {
+    let fill = if selected {
+        pal.chip_sel_bg
+    } else if hovered {
+        pal.btn_sec_hover
+    } else {
+        pal.input_bg
+    };
+    let bcol = if selected {
+        pal.chip_sel_border
+    } else if hovered {
+        pal.border_strong
+    } else {
+        pal.border
+    };
+    canvas.fill_round_rect(rect, scale_f(7.5, dpi), fill, Some((bcol, bw)));
+
+    let cx = rect.left as f32 + scale_f(15.0, dpi);
+    let cy = (rect.top + rect.bottom) as f32 * 0.5;
+    let r_outer = scale_f(5.5, dpi);
+    if selected {
+        canvas.fill_circle(cx, cy, r_outer, pal.accent, None);
+        canvas.fill_circle(cx, cy, scale_f(2.2, dpi), rgb(255, 255, 255), None);
+    } else {
+        canvas.fill_circle(
+            cx,
+            cy,
+            r_outer,
+            pal.input_bg,
+            Some((pal.border_strong, scale_f(1.2, dpi))),
+        );
+    }
+
+    canvas.draw_text(
+        label,
+        RECT {
+            left: rect.left + scale(27, dpi),
+            top: rect.top,
+            right: rect.right - scale(8, dpi),
+            bottom: rect.bottom,
+        },
+        if selected { f_medium } else { f_normal },
+        pal.text,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+}
+
+unsafe fn draw_close_button(
+    canvas: &mut Canvas,
+    rect: RECT,
+    hovered: bool,
+    pal: &Palette,
+    dpi: u32,
+) {
+    if hovered {
+        canvas.fill_round_rect(rect, scale_f(6.0, dpi), pal.pill_hover, None);
+    }
+    let cx = (rect.left + rect.right) as f32 * 0.5;
+    let cy = (rect.top + rect.bottom) as f32 * 0.5;
+    canvas.draw_close_x(
+        cx,
+        cy,
+        scale_f(4.6, dpi),
+        scale_f(1.4, dpi),
+        if hovered { pal.text } else { pal.text_muted },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Main Window Paint (Sidebar + Tasks/Settings + Floating Overlays + Alerts)
+// ---------------------------------------------------------------------------
 
 unsafe fn paint_main_window(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
@@ -719,14 +1908,18 @@ unsafe fn paint_main_window(hwnd: HWND) {
     let width = (rc.right - rc.left).max(1);
     let height = (rc.bottom - rc.top).max(1);
     let dpi = GetDpiForWindow(hwnd).max(96);
+    let bw = hairline_w(dpi);
+    let div_px = bw.round() as i32;
 
-    let mem_dc = CreateCompatibleDC(Some(hdc));
-    let mem_bmp = CreateCompatibleBitmap(hdc, width, height);
-    let old_bmp = SelectObject(mem_dc, HGDIOBJ(mem_bmp.0));
+    let Some(mut canvas) = Canvas::new(hdc, width, height) else {
+        let _ = EndPaint(hwnd, &ps);
+        return;
+    };
 
     let f_brand = create_ui_font(14, FW_SEMIBOLD.0 as i32, dpi);
+    let f_heading = create_ui_font_f(11.5, FW_SEMIBOLD.0 as i32, dpi);
     let f_title = create_ui_font(10, FW_SEMIBOLD.0 as i32, dpi);
-    let f_body = create_ui_font(10, FW_MEDIUM.0 as i32, dpi);
+    let f_body = create_ui_font_f(9.5, FW_MEDIUM.0 as i32, dpi);
     let f_meta = create_ui_font(9, FW_NORMAL.0 as i32, dpi);
     let f_badge = create_ui_font(8, FW_SEMIBOLD.0 as i32, dpi);
 
@@ -739,52 +1932,22 @@ unsafe fn paint_main_window(hwnd: HWND) {
         let snap = &st.snapshot;
         let lang = snap.config.language;
         let s = tr(lang);
+        let hovered_hit = st.hovered_hit;
+        let has_modal = st.overlay.is_some() || st.alert.is_some();
         let mut hits = Vec::new();
         let mut cards = Vec::new();
 
         let sw = scale(SIDEBAR_W, dpi);
         let th = scale(TOOLBAR_H, dpi);
 
-        let bg_brush = CreateSolidBrush(pal.bg);
-        FillRect(mem_dc, &rc, bg_brush);
-        let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+        // Background + Sidebar
+        canvas.clear(pal.bg);
+        canvas.fill_rect(rect_xywh(0, 0, sw, height), pal.sidebar_bg);
+        canvas.fill_rect(rect_xywh(sw - div_px, 0, div_px, height), pal.border);
+        canvas.fill_rect(rect_xywh(sw, th - div_px, width - sw, div_px), pal.border);
 
-        let sb_rect = RECT {
-            left: 0,
-            top: 0,
-            right: sw,
-            bottom: height,
-        };
-        let sb_brush = CreateSolidBrush(pal.sidebar_bg);
-        FillRect(mem_dc, &sb_rect, sb_brush);
-        let _ = DeleteObject(HGDIOBJ(sb_brush.0));
-
-        let div_brush = CreateSolidBrush(pal.border);
-        FillRect(
-            mem_dc,
-            &RECT {
-                left: sw - 1,
-                top: 0,
-                right: sw,
-                bottom: height,
-            },
-            div_brush,
-        );
-        FillRect(
-            mem_dc,
-            &RECT {
-                left: sw,
-                top: th - 1,
-                right: width,
-                bottom: th,
-            },
-            div_brush,
-        );
-        let _ = DeleteObject(HGDIOBJ(div_brush.0));
-
-        draw_velocity_bolt(mem_dc, scale(16, dpi), scale(20, dpi), scale(22, dpi));
-        draw_text_rect(
-            mem_dc,
+        canvas.draw_velocity_bolt(scale_f(16.0, dpi), scale_f(20.0, dpi), scale_f(22.0, dpi));
+        canvas.draw_text(
             "BoltDL",
             RECT {
                 left: scale(44, dpi),
@@ -796,8 +1959,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
             pal.text,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
-        draw_text_rect(
-            mem_dc,
+        canvas.draw_text(
             &format!("v{} · {:.0}ms", env!("CARGO_PKG_VERSION"), st.startup_ms),
             RECT {
                 left: scale(20, dpi),
@@ -823,13 +1985,15 @@ unsafe fn paint_main_window(hwnd: HWND) {
                 right: sw - scale(12, dpi),
                 bottom: ny + scale(34, dpi),
             };
-            let selected = tab == st.filter;
+            let selected = st.view == ActiveView::Tasks && tab == st.filter;
+            let is_hov = !has_modal && hovered_hit == Some(hits.len());
             if selected {
-                draw_round_box(mem_dc, r, scale(10, dpi), pal.accent_soft, None);
+                canvas.fill_round_rect(r, scale_f(8.0, dpi), pal.accent_soft, None);
+            } else if is_hov {
+                canvas.fill_round_rect(r, scale_f(8.0, dpi), pal.sidebar_hover, None);
             }
             let tc = if selected { pal.accent } else { pal.text };
-            draw_text_rect(
-                mem_dc,
+            canvas.draw_text(
                 label,
                 RECT {
                     left: r.left + scale(12, dpi),
@@ -841,8 +2005,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                 tc,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             );
-            draw_text_rect(
-                mem_dc,
+            canvas.draw_text(
                 &count.to_string(),
                 RECT {
                     left: r.right - scale(42, dpi),
@@ -854,10 +2017,13 @@ unsafe fn paint_main_window(hwnd: HWND) {
                 if selected { pal.accent } else { pal.text_muted },
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
             );
-            hits.push(HitZone {
-                rect: r,
-                action: HitAction::Tab(tab),
-            });
+            if !has_modal {
+                hits.push(HitZone {
+                    rect: r,
+                    action: HitAction::Tab(tab),
+                    pointer: true,
+                });
+            }
             ny += scale(40, dpi);
         }
 
@@ -867,8 +2033,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
         } else {
             pal.text_muted
         };
-        draw_text_rect(
-            mem_dc,
+        canvas.draw_text(
             &format!("↓ {}", format_speed(snap.total_speed_bps)),
             RECT {
                 left: scale(18, dpi),
@@ -885,26 +2050,29 @@ unsafe fn paint_main_window(hwnd: HWND) {
         let pill_h = scale(30, dpi);
         let half_w = (sw - scale(32, dpi)) / 2 - scale(4, dpi);
 
-        let theme_r = RECT {
-            left: scale(14, dpi),
-            top: pill_y,
-            right: scale(14, dpi) + half_w,
-            bottom: pill_y + pill_h,
-        };
-        draw_round_box(mem_dc, theme_r, scale(8, dpi), pal.pill_bg, Some(pal.border));
+        let theme_r = rect_xywh(scale(14, dpi), pill_y, half_w, pill_h);
+        let theme_hov = !has_modal && hovered_hit == Some(hits.len());
+        canvas.fill_round_rect(
+            theme_r,
+            scale_f(7.0, dpi),
+            if theme_hov { pal.pill_hover } else { pal.pill_bg },
+            Some((if theme_hov { pal.border_strong } else { pal.border }, bw)),
+        );
         let theme_label = theme_button_label(snap.config.theme, st.dark_mode, lang);
-        draw_text_rect(
-            mem_dc,
+        canvas.draw_text(
             &theme_label,
             theme_r,
             f_meta,
             pal.text,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
-        hits.push(HitZone {
-            rect: theme_r,
-            action: HitAction::ToggleTheme,
-        });
+        if !has_modal {
+            hits.push(HitZone {
+                rect: theme_r,
+                action: HitAction::ToggleTheme,
+                pointer: true,
+            });
+        }
 
         let set_r = RECT {
             left: theme_r.right + scale(8, dpi),
@@ -912,361 +2080,994 @@ unsafe fn paint_main_window(hwnd: HWND) {
             right: sw - scale(14, dpi),
             bottom: pill_y + pill_h,
         };
-        draw_round_box(mem_dc, set_r, scale(8, dpi), pal.pill_bg, Some(pal.border));
-        draw_text_rect(
-            mem_dc,
+        let in_settings = st.view == ActiveView::Settings;
+        let set_hov = !has_modal && hovered_hit == Some(hits.len());
+        canvas.fill_round_rect(
+            set_r,
+            scale_f(7.0, dpi),
+            if in_settings {
+                pal.accent_soft
+            } else if set_hov {
+                pal.pill_hover
+            } else {
+                pal.pill_bg
+            },
+            Some((
+                if in_settings {
+                    pal.chip_sel_border
+                } else if set_hov {
+                    pal.border_strong
+                } else {
+                    pal.border
+                },
+                bw,
+            )),
+        );
+        canvas.draw_text(
             &format!("⚙ {}", s.btn_settings),
             set_r,
             f_meta,
-            pal.text,
+            if in_settings { pal.accent } else { pal.text },
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
-        hits.push(HitZone {
-            rect: set_r,
-            action: HitAction::OpenSettings,
-        });
-
-        let btn_y = scale(13, dpi);
-        let btn_h = scale(30, dpi);
-        let mut bx = sw + scale(18, dpi);
-
-        let new_w = scale(104, dpi);
-        let new_r = RECT {
-            left: bx,
-            top: btn_y,
-            right: bx + new_w,
-            bottom: btn_y + btn_h,
-        };
-        draw_round_box(mem_dc, new_r, scale(8, dpi), pal.accent, None);
-        draw_text_rect(
-            mem_dc,
-            &format!("+ {}", s.btn_new_download),
-            new_r,
-            f_body,
-            rgb(255, 255, 255),
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-        hits.push(HitZone {
-            rect: new_r,
-            action: HitAction::NewDownload,
-        });
-        bx = new_r.right + scale(10, dpi);
-
-        for (label, bw, action) in [
-            (s.btn_pause_all, 84, HitAction::PauseAll),
-            (s.btn_resume_all, 84, HitAction::ResumeAll),
-            (s.btn_clear_done, 92, HitAction::ClearDone),
-        ] {
-            let r = RECT {
-                left: bx,
-                top: btn_y,
-                right: bx + scale(bw, dpi),
-                bottom: btn_y + btn_h,
-            };
-            draw_round_box(mem_dc, r, scale(8, dpi), pal.pill_bg, Some(pal.border));
-            draw_text_rect(
-                mem_dc,
-                label,
-                r,
-                f_meta,
-                pal.text,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            hits.push(HitZone { rect: r, action });
-            bx = r.right + scale(8, dpi);
+        if !has_modal {
+            hits.push(HitZone {
+                rect: set_r,
+                action: HitAction::ToggleSettings,
+                pointer: true,
+            });
         }
 
-        let tasks: Vec<&DownloadTask> = snap
-            .tasks
-            .iter()
-            .filter(|t| st.filter.matches(t))
-            .collect();
-
-        if tasks.is_empty() {
-            let cy = th + (height - th) / 2 - scale(14, dpi);
-            draw_velocity_bolt(
-                mem_dc,
-                sw + (width - sw - scale(44, dpi)) / 2,
-                cy - scale(50, dpi),
-                scale(44, dpi),
-            );
-            draw_text_rect(
-                mem_dc,
-                s.empty_title,
-                RECT {
-                    left: sw,
-                    top: cy,
-                    right: width,
-                    bottom: cy + scale(26, dpi),
-                },
-                f_brand,
-                pal.text,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            draw_text_rect(
-                mem_dc,
-                s.empty_subtitle_win,
-                RECT {
-                    left: sw,
-                    top: cy + scale(30, dpi),
-                    right: width,
-                    bottom: cy + scale(52, dpi),
-                },
-                f_meta,
-                pal.text_muted,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            st.max_scroll_y = 0;
-            st.scroll_y = 0;
-        } else {
-            let pad_x = scale(CARD_PAD_X, dpi);
-            let gap_y = scale(CARD_GAP_Y, dpi);
-            let card_left = sw + pad_x;
-            let card_right = (width - pad_x).max(card_left + scale(260, dpi));
-
-            let mut total_content_h = scale(28, dpi);
-            for t in &tasks {
-                let seg = t.segments.len() > 1
-                    && matches!(t.status, TaskStatus::Downloading | TaskStatus::Paused);
-                total_content_h +=
-                    scale(if seg { CARD_H_ACTIVE } else { CARD_H_COMPACT }, dpi) + gap_y;
-            }
+        // Right Pane: Embedded Settings Page OR Tasks View
+        if st.view == ActiveView::Settings {
             let view_h = (height - th).max(1);
-            st.max_scroll_y = (total_content_h - view_h).max(0);
-            st.scroll_y = st.scroll_y.clamp(0, st.max_scroll_y);
+            let probe_lay = compute_settings_layout(width, dpi, 0);
+            st.settings_max_scroll_y = (probe_lay.total_content_h - view_h).max(0);
+            st.settings_scroll_y = st.settings_scroll_y.clamp(0, st.settings_max_scroll_y);
+            let lay = compute_settings_layout(width, dpi, st.settings_scroll_y);
 
-            let mut y = th + scale(14, dpi) - st.scroll_y;
-            for task in tasks {
-                let show_seg = task.segments.len() > 1
-                    && matches!(task.status, TaskStatus::Downloading | TaskStatus::Paused);
-                let card_h = scale(if show_seg { CARD_H_ACTIVE } else { CARD_H_COMPACT }, dpi);
+            // Body cards first, then top bar on top so scrolling clips cleanly under top bar
+            canvas.fill_round_rect(lay.card1, scale_f(11.0, dpi), pal.card_bg, Some((pal.border, bw)));
+            canvas.fill_round_rect(lay.card2, scale_f(11.0, dpi), pal.card_bg, Some((pal.border, bw)));
 
-                if y + card_h >= th && y <= height {
-                    let card_r = RECT {
-                        left: card_left,
-                        top: y,
-                        right: card_right,
-                        bottom: y + card_h,
-                    };
-                    draw_round_box(mem_dc, card_r, scale(12, dpi), pal.card_bg, Some(pal.border));
-                    cards.push(CardZone {
-                        rect: card_r,
-                        id: task.id,
+            for (fid, lbl_r, box_r, lbl) in [
+                (ID_SET_DIR, lay.dir_label, lay.dir_box, s.label_save_dir),
+                (ID_SET_THREADS, lay.thr_label, lay.thr_box, s.label_threads),
+                (ID_SET_CONCURRENT, lay.conc_label, lay.conc_box, s.label_max_concurrent),
+                (ID_SET_SPEED, lay.spd_label, lay.spd_box, s.label_speed_limit),
+                (ID_SET_PROXY, lay.prx_label, lay.prx_box, s.label_proxy),
+            ] {
+                if box_r.bottom > th {
+                    canvas.draw_text(
+                        lbl,
+                        lbl_r,
+                        f_meta,
+                        pal.text_secondary,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    draw_input_box(&mut canvas, box_r, st.focused_edit == Some(fid), &pal, dpi, bw);
+                    if !has_modal && box_r.top >= th {
+                        hits.push(HitZone {
+                            rect: box_r,
+                            action: HitAction::FocusField(fid),
+                            pointer: false,
+                        });
+                    }
+                }
+            }
+
+            if lay.browse_btn.bottom > th {
+                let b_hov = !has_modal && hovered_hit == Some(hits.len());
+                draw_button(
+                    &mut canvas,
+                    lay.browse_btn,
+                    s.btn_browse,
+                    BtnKind::Secondary,
+                    b_hov,
+                    &pal,
+                    dpi,
+                    bw,
+                    f_meta,
+                    f_body,
+                );
+                if !has_modal && lay.browse_btn.top >= th {
+                    hits.push(HitZone {
+                        rect: lay.browse_btn,
+                        action: HitAction::FormBtn(ID_SET_BROWSE),
+                        pointer: true,
                     });
+                }
+            }
 
-                    let ext = task.extension_badge();
-                    let b_r = RECT {
-                        left: card_left + scale(14, dpi),
-                        top: y + scale(16, dpi),
-                        right: card_left + scale(54, dpi),
-                        bottom: y + scale(56, dpi),
-                    };
-                    draw_round_box(mem_dc, b_r, scale(10, dpi), pal.accent_soft, None);
-                    draw_text_rect(
-                        mem_dc,
-                        &ext,
-                        b_r,
-                        f_badge,
-                        pal.accent,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            let form = st.settings_form;
+            if lay.theme_label.bottom > th {
+                canvas.draw_text(s.label_theme, lay.theme_label, f_meta, pal.text_secondary, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+            for (cid, r, lbl, sel) in [
+                (lay.theme_chips[0].0, lay.theme_chips[0].1, s.theme_system, form.theme == ThemeMode::System),
+                (lay.theme_chips[1].0, lay.theme_chips[1].1, s.theme_light, form.theme == ThemeMode::Light),
+                (lay.theme_chips[2].0, lay.theme_chips[2].1, s.theme_dark, form.theme == ThemeMode::Dark),
+            ] {
+                if r.bottom > th {
+                    let hov = !has_modal && hovered_hit == Some(hits.len());
+                    draw_choice_chip(&mut canvas, r, lbl, sel, hov, &pal, dpi, bw, f_meta, f_body);
+                    if !has_modal && r.top >= th {
+                        hits.push(HitZone {
+                            rect: r,
+                            action: HitAction::SettingsChoice(cid),
+                            pointer: true,
+                        });
+                    }
+                }
+            }
+
+            if lay.close_label.bottom > th {
+                canvas.draw_text(s.label_close_action, lay.close_label, f_meta, pal.text_secondary, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+            for (cid, r, lbl, sel) in [
+                (lay.close_chips[0].0, lay.close_chips[0].1, s.close_minimize, form.minimize_to_tray),
+                (lay.close_chips[1].0, lay.close_chips[1].1, s.close_quit, !form.minimize_to_tray),
+            ] {
+                if r.bottom > th {
+                    let hov = !has_modal && hovered_hit == Some(hits.len());
+                    draw_choice_chip(&mut canvas, r, lbl, sel, hov, &pal, dpi, bw, f_meta, f_body);
+                    if !has_modal && r.top >= th {
+                        hits.push(HitZone {
+                            rect: r,
+                            action: HitAction::SettingsChoice(cid),
+                            pointer: true,
+                        });
+                    }
+                }
+            }
+
+            if lay.lang_label.bottom > th {
+                canvas.draw_text(s.label_language, lay.lang_label, f_meta, pal.text_secondary, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+            for (cid, r, lbl, sel) in [
+                (lay.lang_chips[0].0, lay.lang_chips[0].1, "简体中文", form.language == Language::ZhCn),
+                (lay.lang_chips[1].0, lay.lang_chips[1].1, "English", form.language == Language::EnUs),
+            ] {
+                if r.bottom > th {
+                    let hov = !has_modal && hovered_hit == Some(hits.len());
+                    draw_choice_chip(&mut canvas, r, lbl, sel, hov, &pal, dpi, bw, f_meta, f_body);
+                    if !has_modal && r.top >= th {
+                        hits.push(HitZone {
+                            rect: r,
+                            action: HitAction::SettingsChoice(cid),
+                            pointer: true,
+                        });
+                    }
+                }
+            }
+
+            // Sticky top bar over scrolled content
+            canvas.fill_rect(rect_xywh(sw, 0, width - sw, th - div_px), pal.bg);
+            canvas.fill_rect(rect_xywh(sw, th - div_px, width - sw, div_px), pal.border);
+            canvas.draw_text(
+                s.modal_settings_title,
+                lay.header_title,
+                f_heading,
+                pal.text,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+            let cancel_hov = !has_modal && hovered_hit == Some(hits.len());
+            draw_button(
+                &mut canvas,
+                lay.cancel_btn,
+                s.btn_close,
+                BtnKind::Secondary,
+                cancel_hov,
+                &pal,
+                dpi,
+                bw,
+                f_meta,
+                f_body,
+            );
+            if !has_modal {
+                hits.push(HitZone {
+                    rect: lay.cancel_btn,
+                    action: HitAction::FormBtn(ID_SET_CANCEL),
+                    pointer: true,
+                });
+            }
+            let save_hov = !has_modal && hovered_hit == Some(hits.len());
+            draw_button(
+                &mut canvas,
+                lay.save_btn,
+                s.btn_save,
+                BtnKind::Primary,
+                save_hov,
+                &pal,
+                dpi,
+                bw,
+                f_meta,
+                f_body,
+            );
+            if !has_modal {
+                hits.push(HitZone {
+                    rect: lay.save_btn,
+                    action: HitAction::FormBtn(ID_SET_OK),
+                    pointer: true,
+                });
+            }
+        } else {
+            // Tasks Top Toolbar
+            let btn_y = scale(13, dpi);
+            let btn_h = scale(30, dpi);
+            let mut bx = sw + scale(18, dpi);
+
+            let new_r = rect_xywh(bx, btn_y, scale(104, dpi), btn_h);
+            let new_hov = !has_modal && hovered_hit == Some(hits.len());
+            canvas.fill_round_rect(
+                new_r,
+                scale_f(8.0, dpi),
+                if new_hov { pal.accent_hover } else { pal.accent },
+                None,
+            );
+            canvas.draw_text(
+                &format!("+ {}", s.btn_new_download),
+                new_r,
+                f_body,
+                rgb(255, 255, 255),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            if !has_modal {
+                hits.push(HitZone {
+                    rect: new_r,
+                    action: HitAction::NewDownload,
+                    pointer: true,
+                });
+            }
+            bx = new_r.right + scale(10, dpi);
+
+            for (label, bw_btn, action) in [
+                (s.btn_pause_all, 84, HitAction::PauseAll),
+                (s.btn_resume_all, 84, HitAction::ResumeAll),
+                (s.btn_clear_done, 92, HitAction::ClearDone),
+            ] {
+                let r = rect_xywh(bx, btn_y, scale(bw_btn, dpi), btn_h);
+                let is_hov = !has_modal && hovered_hit == Some(hits.len());
+                canvas.fill_round_rect(
+                    r,
+                    scale_f(8.0, dpi),
+                    if is_hov { pal.pill_hover } else { pal.pill_bg },
+                    Some((if is_hov { pal.border_strong } else { pal.border }, bw)),
+                );
+                canvas.draw_text(
+                    label,
+                    r,
+                    f_meta,
+                    pal.text,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                if !has_modal {
+                    hits.push(HitZone {
+                        rect: r,
+                        action,
+                        pointer: true,
+                    });
+                }
+                bx = r.right + scale(8, dpi);
+            }
+
+            let tasks: Vec<&DownloadTask> = snap
+                .tasks
+                .iter()
+                .filter(|t| st.filter.matches(t))
+                .collect();
+
+            if tasks.is_empty() {
+                let cy = th + (height - th) / 2 - scale(14, dpi);
+                canvas.draw_velocity_bolt(
+                    (sw + (width - sw - scale(44, dpi)) / 2) as f32,
+                    (cy - scale(50, dpi)) as f32,
+                    scale_f(44.0, dpi),
+                );
+                canvas.draw_text(
+                    s.empty_title,
+                    RECT {
+                        left: sw,
+                        top: cy,
+                        right: width,
+                        bottom: cy + scale(26, dpi),
+                    },
+                    f_brand,
+                    pal.text,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                canvas.draw_text(
+                    s.empty_subtitle_win,
+                    RECT {
+                        left: sw,
+                        top: cy + scale(30, dpi),
+                        right: width,
+                        bottom: cy + scale(52, dpi),
+                    },
+                    f_meta,
+                    pal.text_muted,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                st.max_scroll_y = 0;
+                st.scroll_y = 0;
+            } else {
+                let pad_x = scale(CARD_PAD_X, dpi);
+                let gap_y = scale(CARD_GAP_Y, dpi);
+                let card_left = sw + pad_x;
+                let card_right = (width - pad_x).max(card_left + scale(260, dpi));
+
+                let mut total_content_h = scale(28, dpi);
+                for t in &tasks {
+                    let seg = t.segments.len() > 1
+                        && matches!(t.status, TaskStatus::Downloading | TaskStatus::Paused);
+                    total_content_h +=
+                        scale(if seg { CARD_H_ACTIVE } else { CARD_H_COMPACT }, dpi) + gap_y;
+                }
+                let view_h = (height - th).max(1);
+                st.max_scroll_y = (total_content_h - view_h).max(0);
+                st.scroll_y = st.scroll_y.clamp(0, st.max_scroll_y);
+
+                let mut y = th + scale(14, dpi) - st.scroll_y;
+                for task in tasks {
+                    let show_seg = task.segments.len() > 1
+                        && matches!(task.status, TaskStatus::Downloading | TaskStatus::Paused);
+                    let card_h = scale(if show_seg { CARD_H_ACTIVE } else { CARD_H_COMPACT }, dpi);
+
+                    if y + card_h >= th && y <= height {
+                        let card_r = RECT {
+                            left: card_left,
+                            top: y,
+                            right: card_right,
+                            bottom: y + card_h,
+                        };
+                        canvas.fill_round_rect(
+                            card_r,
+                            scale_f(11.0, dpi),
+                            pal.card_bg,
+                            Some((pal.border, bw)),
+                        );
+                        if !has_modal {
+                            cards.push(CardZone {
+                                rect: card_r,
+                                id: task.id,
+                            });
+                        }
+
+                        let ext = task.extension_badge();
+                        let b_r = rect_xywh(
+                            card_left + scale(14, dpi),
+                            y + scale(16, dpi),
+                            scale(40, dpi),
+                            scale(40, dpi),
+                        );
+                        canvas.fill_round_rect(b_r, scale_f(8.0, dpi), pal.accent_soft, None);
+                        canvas.draw_text(
+                            &ext,
+                            b_r,
+                            f_badge,
+                            pal.accent,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                        );
+
+                        let cx = card_left + scale(66, dpi);
+                        let cright = card_right - scale(16, dpi);
+                        let cw = (cright - cx).max(120);
+
+                        let right_s = format_task_right_status(task, lang);
+                        let right_col = match &task.status {
+                            TaskStatus::Downloading | TaskStatus::Probing => pal.accent,
+                            TaskStatus::Queued | TaskStatus::Canceled => pal.text_muted,
+                            TaskStatus::Paused => pal.orange,
+                            TaskStatus::Completed => pal.green,
+                            TaskStatus::Failed(_) => pal.red,
+                        };
+                        canvas.draw_text(
+                            &truncate_middle(&task.filename, 46),
+                            RECT {
+                                left: cx,
+                                top: y + scale(12, dpi),
+                                right: cright - scale(110, dpi),
+                                bottom: y + scale(32, dpi),
+                            },
+                            f_title,
+                            pal.text,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                        );
+                        canvas.draw_text(
+                            &right_s,
+                            RECT {
+                                left: cright - scale(120, dpi),
+                                top: y + scale(12, dpi),
+                                right: cright,
+                                bottom: y + scale(32, dpi),
+                            },
+                            f_title,
+                            right_col,
+                            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                        );
+
+                        let bar_y = y + scale(39, dpi);
+                        let bar_h = scale(6, dpi);
+                        let track_r = RECT {
+                            left: cx,
+                            top: bar_y,
+                            right: cright,
+                            bottom: bar_y + bar_h,
+                        };
+                        canvas.fill_round_rect(track_r, bar_h as f32 * 0.5, pal.track_bg, None);
+
+                        let ratio = task.progress_ratio();
+                        let fill_w = ((cw as f64) * ratio) as i32;
+                        if fill_w > 0 {
+                            let fill_col = match task.status {
+                                TaskStatus::Completed => pal.green,
+                                TaskStatus::Paused => pal.orange,
+                                TaskStatus::Failed(_) => pal.red,
+                                _ => pal.accent,
+                            };
+                            let fr = RECT {
+                                left: cx,
+                                top: bar_y,
+                                right: cx + fill_w.max(scale(4, dpi)).min(cw),
+                                bottom: bar_y + bar_h,
+                            };
+                            canvas.fill_round_rect(fr, bar_h as f32 * 0.5, fill_col, None);
+                        }
+
+                        if show_seg {
+                            if let Some(total) = task.total_size.filter(|&v| v > 0) {
+                                let sy = bar_y + scale(10, dpi);
+                                let sh = scale(4, dpi);
+                                canvas.fill_round_rect(
+                                    RECT {
+                                        left: cx,
+                                        top: sy,
+                                        right: cright,
+                                        bottom: sy + sh,
+                                    },
+                                    sh as f32 * 0.5,
+                                    pal.track_bg,
+                                    None,
+                                );
+                                for seg in &task.segments {
+                                    if seg.downloaded == 0 {
+                                        continue;
+                                    }
+                                    let sx =
+                                        cx + ((seg.start as f64 / total as f64) * cw as f64) as i32;
+                                    let sw_px = (((seg.downloaded as f64 / total as f64)
+                                        * cw as f64)
+                                        as i32)
+                                        .max(2);
+                                    let col = if seg.active {
+                                        pal.seg_active
+                                    } else {
+                                        pal.seg_done
+                                    };
+                                    canvas.fill_round_rect(
+                                        RECT {
+                                            left: sx,
+                                            top: sy,
+                                            right: (sx + sw_px).min(cright),
+                                            bottom: sy + sh,
+                                        },
+                                        sh as f32 * 0.5,
+                                        col,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+
+                        let meta_y = y + scale(if show_seg { 66 } else { 54 }, dpi);
+                        let meta_str = format_task_meta(task, lang, 48);
+
+                        let actions: Vec<(&str, HitAction)> = match task.status {
+                            TaskStatus::Downloading | TaskStatus::Probing | TaskStatus::Queued => {
+                                vec![
+                                    (s.btn_cancel, HitAction::Cancel(task.id)),
+                                    (s.btn_reveal, HitAction::Reveal(task.id)),
+                                    (s.btn_pause, HitAction::Pause(task.id)),
+                                ]
+                            }
+                            TaskStatus::Paused => vec![
+                                (s.btn_delete, HitAction::Delete(task.id)),
+                                (s.btn_reveal, HitAction::Reveal(task.id)),
+                                (s.btn_resume, HitAction::Resume(task.id)),
+                            ],
+                            TaskStatus::Failed(_) => vec![
+                                (s.btn_delete, HitAction::Delete(task.id)),
+                                (s.btn_reveal, HitAction::Reveal(task.id)),
+                                (s.btn_retry, HitAction::Resume(task.id)),
+                            ],
+                            TaskStatus::Canceled => vec![
+                                (s.btn_delete, HitAction::Delete(task.id)),
+                                (s.btn_retry, HitAction::Resume(task.id)),
+                            ],
+                            TaskStatus::Completed => vec![
+                                (s.btn_delete, HitAction::Delete(task.id)),
+                                (s.btn_reveal, HitAction::Reveal(task.id)),
+                                (s.btn_open, HitAction::Open(task.id)),
+                            ],
+                        };
+                        let mut rx_cur = cright;
+                        for (label, act) in actions {
+                            let pw = scale(54, dpi);
+                            let ph = scale(22, dpi);
+                            rx_cur -= pw;
+                            let pr = rect_xywh(rx_cur, meta_y, pw, ph);
+                            let is_hov = !has_modal && hovered_hit == Some(hits.len());
+                            canvas.fill_round_rect(
+                                pr,
+                                scale_f(6.0, dpi),
+                                if is_hov { pal.pill_hover } else { pal.pill_bg },
+                                Some((if is_hov { pal.border_strong } else { pal.border }, bw)),
+                            );
+                            canvas.draw_text(
+                                label,
+                                pr,
+                                f_meta,
+                                pal.text,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                            );
+                            if !has_modal {
+                                hits.push(HitZone {
+                                    rect: pr,
+                                    action: act,
+                                    pointer: true,
+                                });
+                            }
+                            rx_cur -= scale(6, dpi);
+                        }
+
+                        canvas.draw_text(
+                            &meta_str,
+                            RECT {
+                                left: cx,
+                                top: meta_y,
+                                right: (rx_cur - scale(4, dpi)).max(cx + scale(60, dpi)),
+                                bottom: meta_y + scale(22, dpi),
+                            },
+                            f_meta,
+                            pal.text_muted,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                    }
+
+                    y += card_h + gap_y;
+                }
+            }
+        }
+
+        // In-Window Floating Overlay Card (Add Download / Update URL)
+        st.overlay_card_rect = None;
+        if let Some(ov) = st.overlay {
+            let alert_on_top = st.alert.is_some();
+            canvas.dim_rect(rc, pal.scrim, pal.scrim_alpha);
+            let card_rad = scale_f(14.0, dpi);
+
+            match ov {
+                OverlayKind::Add => {
+                    let lay = compute_add_layout(width, height, dpi);
+                    st.overlay_card_rect = Some(lay.card);
+                    canvas.draw_drop_shadow(
+                        lay.card,
+                        card_rad,
+                        scale_f(26.0, dpi),
+                        scale_f(8.0, dpi),
+                        pal.shadow_alpha,
+                    );
+                    canvas.fill_round_rect(
+                        lay.card,
+                        card_rad,
+                        pal.overlay_bg,
+                        Some((pal.border, bw)),
+                    );
+                    // Subtle footer tint clipped inside card bottom
+                    let f_pad = scale(1, dpi);
+                    canvas.fill_round_rect(
+                        RECT {
+                            left: lay.card.left + f_pad,
+                            top: lay.footer_div_y,
+                            right: lay.card.right - f_pad,
+                            bottom: lay.card.bottom - f_pad,
+                        },
+                        card_rad - 1.0,
+                        pal.overlay_footer_bg,
+                        None,
+                    );
+                    canvas.fill_rect(
+                        RECT {
+                            left: lay.card.left + f_pad,
+                            top: lay.footer_div_y,
+                            right: lay.card.right - f_pad,
+                            bottom: lay.footer_div_y + scale(12, dpi),
+                        },
+                        pal.overlay_footer_bg,
+                    );
+                    canvas.fill_rect(
+                        RECT {
+                            left: lay.card.left + f_pad,
+                            top: lay.header_div_y,
+                            right: lay.card.right - f_pad,
+                            bottom: lay.header_div_y + div_px,
+                        },
+                        pal.border,
+                    );
+                    canvas.fill_rect(
+                        RECT {
+                            left: lay.card.left + f_pad,
+                            top: lay.footer_div_y,
+                            right: lay.card.right - f_pad,
+                            bottom: lay.footer_div_y + div_px,
+                        },
+                        pal.border,
                     );
 
-                    let cx = card_left + scale(66, dpi);
-                    let cright = card_right - scale(16, dpi);
-                    let cw = (cright - cx).max(120);
-
-                    let right_s = format_task_right_status(task, lang);
-                    let right_col = match &task.status {
-                        TaskStatus::Downloading | TaskStatus::Probing => pal.accent,
-                        TaskStatus::Queued | TaskStatus::Canceled => pal.text_muted,
-                        TaskStatus::Paused => pal.orange,
-                        TaskStatus::Completed => pal.green,
-                        TaskStatus::Failed(_) => pal.red,
-                    };
-                    draw_text_rect(
-                        mem_dc,
-                        &truncate_middle(&task.filename, 46),
-                        RECT {
-                            left: cx,
-                            top: y + scale(12, dpi),
-                            right: cright - scale(110, dpi),
-                            bottom: y + scale(32, dpi),
-                        },
-                        f_title,
+                    canvas.draw_text(
+                        s.modal_new_title,
+                        lay.title,
+                        f_heading,
                         pal.text,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                     );
-                    draw_text_rect(
-                        mem_dc,
-                        &right_s,
-                        RECT {
-                            left: cright - scale(120, dpi),
-                            top: y + scale(12, dpi),
-                            right: cright,
-                            bottom: y + scale(32, dpi),
-                        },
-                        f_title,
-                        right_col,
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-                    );
-
-                    let bar_y = y + scale(39, dpi);
-                    let bar_h = scale(6, dpi);
-                    let track_r = RECT {
-                        left: cx,
-                        top: bar_y,
-                        right: cright,
-                        bottom: bar_y + bar_h,
-                    };
-                    draw_round_box(mem_dc, track_r, bar_h, pal.track_bg, None);
-
-                    let ratio = task.progress_ratio();
-                    let fill_w = ((cw as f64) * ratio) as i32;
-                    if fill_w > 0 {
-                        let fill_col = match task.status {
-                            TaskStatus::Completed => pal.green,
-                            TaskStatus::Paused => pal.orange,
-                            TaskStatus::Failed(_) => pal.red,
-                            _ => pal.accent,
-                        };
-                        let fr = RECT {
-                            left: cx,
-                            top: bar_y,
-                            right: cx + fill_w.max(scale(4, dpi)).min(cw),
-                            bottom: bar_y + bar_h,
-                        };
-                        draw_round_box(mem_dc, fr, bar_h, fill_col, None);
+                    let close_hov = !alert_on_top && hovered_hit == Some(hits.len());
+                    draw_close_button(&mut canvas, lay.close_btn, close_hov, &pal, dpi);
+                    if !alert_on_top {
+                        hits.push(HitZone {
+                            rect: lay.close_btn,
+                            action: HitAction::CloseOverlay,
+                            pointer: true,
+                        });
                     }
 
-                    if show_seg {
-                        if let Some(total) = task.total_size.filter(|&v| v > 0) {
-                            let sy = bar_y + scale(10, dpi);
-                            let sh = scale(4, dpi);
-                            draw_round_box(
-                                mem_dc,
-                                RECT {
-                                    left: cx,
-                                    top: sy,
-                                    right: cright,
-                                    bottom: sy + sh,
-                                },
-                                sh,
-                                pal.track_bg,
-                                None,
-                            );
-                            for seg in &task.segments {
-                                if seg.downloaded == 0 {
-                                    continue;
-                                }
-                                let sx = cx + ((seg.start as f64 / total as f64) * cw as f64) as i32;
-                                let sw_px =
-                                    (((seg.downloaded as f64 / total as f64) * cw as f64) as i32)
-                                        .max(2);
-                                let col = if seg.active {
-                                    pal.seg_active
-                                } else {
-                                    pal.seg_done
-                                };
-                                draw_round_box(
-                                    mem_dc,
-                                    RECT {
-                                        left: sx,
-                                        top: sy,
-                                        right: (sx + sw_px).min(cright),
-                                        bottom: sy + sh,
-                                    },
-                                    sh,
-                                    col,
-                                    None,
-                                );
-                            }
+                    canvas.draw_text(
+                        s.label_url,
+                        lay.url_label,
+                        f_meta,
+                        pal.text_secondary,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    draw_input_box(&mut canvas, lay.url_box, st.focused_edit == Some(ID_ADD_URL), &pal, dpi, bw);
+
+                    canvas.draw_text(
+                        s.label_headers,
+                        lay.hdr_label,
+                        f_meta,
+                        pal.text_secondary,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    draw_input_box(&mut canvas, lay.hdr_box, st.focused_edit == Some(ID_ADD_HEADERS), &pal, dpi, bw);
+
+                    canvas.draw_text(
+                        s.label_save_dir,
+                        lay.dir_label,
+                        f_meta,
+                        pal.text_secondary,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    draw_input_box(&mut canvas, lay.dir_box, st.focused_edit == Some(ID_ADD_DIR), &pal, dpi, bw);
+
+                    canvas.draw_text(
+                        s.label_filename,
+                        lay.name_label,
+                        f_meta,
+                        pal.text_secondary,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    draw_input_box(&mut canvas, lay.name_box, st.focused_edit == Some(ID_ADD_NAME), &pal, dpi, bw);
+
+                    canvas.draw_text(
+                        s.label_threads,
+                        lay.thr_label,
+                        f_meta,
+                        pal.text_secondary,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    draw_input_box(&mut canvas, lay.thr_box, st.focused_edit == Some(ID_ADD_THREADS), &pal, dpi, bw);
+
+                    if !alert_on_top {
+                        for (fid, r) in [
+                            (ID_ADD_URL, lay.url_box),
+                            (ID_ADD_HEADERS, lay.hdr_box),
+                            (ID_ADD_DIR, lay.dir_box),
+                            (ID_ADD_NAME, lay.name_box),
+                            (ID_ADD_THREADS, lay.thr_box),
+                        ] {
+                            hits.push(HitZone {
+                                rect: r,
+                                action: HitAction::FocusField(fid),
+                                pointer: false,
+                            });
                         }
                     }
 
-                    let meta_y = y + scale(if show_seg { 66 } else { 54 }, dpi);
-                    let meta_str = format_task_meta(task, lang, 48);
+                    for (bid, r, lbl, kind) in [
+                        (ID_ADD_BROWSE, lay.browse_btn, s.btn_browse, BtnKind::Secondary),
+                        (ID_ADD_TORRENT, lay.torrent_btn, s.btn_open_torrent, BtnKind::Secondary),
+                        (ID_ADD_CANCEL, lay.cancel_btn, s.btn_close, BtnKind::Secondary),
+                        (ID_ADD_OK, lay.ok_btn, s.btn_start, BtnKind::Primary),
+                    ] {
+                        let hov = !alert_on_top && hovered_hit == Some(hits.len());
+                        draw_button(&mut canvas, r, lbl, kind, hov, &pal, dpi, bw, f_meta, f_body);
+                        if !alert_on_top {
+                            hits.push(HitZone {
+                                rect: r,
+                                action: HitAction::FormBtn(bid),
+                                pointer: true,
+                            });
+                        }
+                    }
+                }
+                OverlayKind::UpdateUrl(_) => {
+                    let lay = compute_update_url_layout(width, height, dpi);
+                    st.overlay_card_rect = Some(lay.card);
+                    canvas.draw_drop_shadow(
+                        lay.card,
+                        card_rad,
+                        scale_f(26.0, dpi),
+                        scale_f(8.0, dpi),
+                        pal.shadow_alpha,
+                    );
+                    canvas.fill_round_rect(
+                        lay.card,
+                        card_rad,
+                        pal.overlay_bg,
+                        Some((pal.border, bw)),
+                    );
+                    let f_pad = scale(1, dpi);
+                    canvas.fill_round_rect(
+                        RECT {
+                            left: lay.card.left + f_pad,
+                            top: lay.footer_div_y,
+                            right: lay.card.right - f_pad,
+                            bottom: lay.card.bottom - f_pad,
+                        },
+                        card_rad - 1.0,
+                        pal.overlay_footer_bg,
+                        None,
+                    );
+                    canvas.fill_rect(
+                        RECT {
+                            left: lay.card.left + f_pad,
+                            top: lay.footer_div_y,
+                            right: lay.card.right - f_pad,
+                            bottom: lay.footer_div_y + scale(12, dpi),
+                        },
+                        pal.overlay_footer_bg,
+                    );
+                    canvas.fill_rect(
+                        RECT {
+                            left: lay.card.left + f_pad,
+                            top: lay.header_div_y,
+                            right: lay.card.right - f_pad,
+                            bottom: lay.header_div_y + div_px,
+                        },
+                        pal.border,
+                    );
+                    canvas.fill_rect(
+                        RECT {
+                            left: lay.card.left + f_pad,
+                            top: lay.footer_div_y,
+                            right: lay.card.right - f_pad,
+                            bottom: lay.footer_div_y + div_px,
+                        },
+                        pal.border,
+                    );
 
-                    let actions: Vec<(&str, HitAction)> = match task.status {
-                        TaskStatus::Downloading | TaskStatus::Probing | TaskStatus::Queued => vec![
-                            (s.btn_cancel, HitAction::Cancel(task.id)),
-                            (s.btn_reveal, HitAction::Reveal(task.id)),
-                            (s.btn_pause, HitAction::Pause(task.id)),
-                        ],
-                        TaskStatus::Paused => vec![
-                            (s.btn_delete, HitAction::Delete(task.id)),
-                            (s.btn_reveal, HitAction::Reveal(task.id)),
-                            (s.btn_resume, HitAction::Resume(task.id)),
-                        ],
-                        TaskStatus::Failed(_) => vec![
-                            (s.btn_delete, HitAction::Delete(task.id)),
-                            (s.btn_reveal, HitAction::Reveal(task.id)),
-                            (s.btn_retry, HitAction::Resume(task.id)),
-                        ],
-                        TaskStatus::Canceled => vec![
-                            (s.btn_delete, HitAction::Delete(task.id)),
-                            (s.btn_retry, HitAction::Resume(task.id)),
-                        ],
-                        TaskStatus::Completed => vec![
-                            (s.btn_delete, HitAction::Delete(task.id)),
-                            (s.btn_reveal, HitAction::Reveal(task.id)),
-                            (s.btn_open, HitAction::Open(task.id)),
-                        ],
-                    };
-                    let mut rx_cur = cright;
-                    for (label, act) in actions {
-                        let pw = scale(54, dpi);
-                        let ph = scale(22, dpi);
-                        rx_cur -= pw;
-                        let pr = RECT {
-                            left: rx_cur,
-                            top: meta_y,
-                            right: rx_cur + pw,
-                            bottom: meta_y + ph,
-                        };
-                        draw_round_box(mem_dc, pr, scale(6, dpi), pal.pill_bg, Some(pal.border));
-                        draw_text_rect(
-                            mem_dc,
-                            label,
-                            pr,
-                            f_meta,
-                            pal.text,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                        );
+                    canvas.draw_text(
+                        s.modal_update_url_title,
+                        lay.title,
+                        f_heading,
+                        pal.text,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    let close_hov = !alert_on_top && hovered_hit == Some(hits.len());
+                    draw_close_button(&mut canvas, lay.close_btn, close_hov, &pal, dpi);
+                    if !alert_on_top {
                         hits.push(HitZone {
-                            rect: pr,
-                            action: act,
+                            rect: lay.close_btn,
+                            action: HitAction::CloseOverlay,
+                            pointer: true,
                         });
-                        rx_cur -= scale(6, dpi);
                     }
 
-                    draw_text_rect(
-                        mem_dc,
-                        &meta_str,
-                        RECT {
-                            left: cx,
-                            top: meta_y,
-                            right: (rx_cur - scale(4, dpi)).max(cx + scale(60, dpi)),
-                            bottom: meta_y + scale(22, dpi),
-                        },
+                    canvas.draw_text(
+                        s.modal_update_url_prompt,
+                        lay.prompt,
                         f_meta,
-                        pal.text_muted,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        pal.text_secondary,
+                        DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL,
                     );
-                }
+                    draw_input_box(&mut canvas, lay.url_box, st.focused_edit == Some(ID_UPD_URL), &pal, dpi, bw);
+                    if !alert_on_top {
+                        hits.push(HitZone {
+                            rect: lay.url_box,
+                            action: HitAction::FocusField(ID_UPD_URL),
+                            pointer: false,
+                        });
+                    }
 
-                y += card_h + gap_y;
+                    for (bid, r, lbl, kind) in [
+                        (ID_UPD_CANCEL, lay.cancel_btn, s.btn_close, BtnKind::Secondary),
+                        (ID_UPD_OK, lay.ok_btn, s.btn_save, BtnKind::Primary),
+                    ] {
+                        let hov = !alert_on_top && hovered_hit == Some(hits.len());
+                        draw_button(&mut canvas, r, lbl, kind, hov, &pal, dpi, bw, f_meta, f_body);
+                        if !alert_on_top {
+                            hits.push(HitZone {
+                                rect: r,
+                                action: HitAction::FormBtn(bid),
+                                pointer: true,
+                            });
+                        }
+                    }
+                }
             }
+        }
+
+        // Topmost Alert / Confirmation Floating Card
+        st.alert_card_rect = None;
+        if let Some(ref alert) = st.alert {
+            // Add subtle extra scrim if stacked over an overlay, or full scrim over main UI
+            canvas.dim_rect(
+                rc,
+                pal.scrim,
+                if st.overlay.is_some() { 0.28 } else { pal.scrim_alpha },
+            );
+
+            let pad = scale(22, dpi);
+            let cw = scale(420, dpi).min((width - scale(48, dpi)).max(scale(300, dpi)));
+            let icon_d = scale(36, dpi);
+            let text_w = cw - pad * 2 - icon_d - scale(14, dpi);
+            let title_h = measure_wrapped_text_height(hwnd, &alert.title, text_w, f_title);
+            let body_h = measure_wrapped_text_height(hwnd, &alert.body, text_w, f_meta)
+                .min(scale(220, dpi));
+            let content_h = (pad + title_h + scale(8, dpi) + body_h).max(pad + icon_d) + scale(20, dpi);
+            let footer_h = scale(56, dpi);
+            let ch = content_h + footer_h;
+            let cx = (width - cw) / 2;
+            let cy = ((height - ch) / 2).max(scale(16, dpi));
+            let card = rect_xywh(cx, cy, cw, ch);
+            st.alert_card_rect = Some(card);
+
+            let card_rad = scale_f(14.0, dpi);
+            canvas.draw_drop_shadow(
+                card,
+                card_rad,
+                scale_f(28.0, dpi),
+                scale_f(10.0, dpi),
+                pal.shadow_alpha,
+            );
+            canvas.fill_round_rect(card, card_rad, pal.overlay_bg, Some((pal.border, bw)));
+
+            let footer_y = cy + content_h;
+            let f_pad = scale(1, dpi);
+            canvas.fill_round_rect(
+                RECT {
+                    left: card.left + f_pad,
+                    top: footer_y,
+                    right: card.right - f_pad,
+                    bottom: card.bottom - f_pad,
+                },
+                card_rad - 1.0,
+                pal.overlay_footer_bg,
+                None,
+            );
+            canvas.fill_rect(
+                RECT {
+                    left: card.left + f_pad,
+                    top: footer_y,
+                    right: card.right - f_pad,
+                    bottom: footer_y + scale(12, dpi),
+                },
+                pal.overlay_footer_bg,
+            );
+            canvas.fill_rect(
+                RECT {
+                    left: card.left + f_pad,
+                    top: footer_y,
+                    right: card.right - f_pad,
+                    bottom: footer_y + div_px,
+                },
+                pal.border,
+            );
+
+            let (badge_bg, glyph_col) = match alert.kind {
+                AlertKind::Warning => (pal.warn_soft, pal.orange),
+                AlertKind::Danger => (pal.danger_soft, pal.danger),
+            };
+            let icx = (cx + pad) as f32 + icon_d as f32 * 0.5;
+            let icy = (cy + pad) as f32 + icon_d as f32 * 0.5;
+            canvas.fill_circle(icx, icy, icon_d as f32 * 0.5, badge_bg, None);
+            canvas.draw_text(
+                "!",
+                rect_xywh(cx + pad, cy + pad, icon_d, icon_d),
+                f_brand,
+                glyph_col,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            let tx = cx + pad + icon_d + scale(14, dpi);
+            canvas.draw_text(
+                &alert.title,
+                RECT {
+                    left: tx,
+                    top: cy + pad,
+                    right: card.right - pad,
+                    bottom: cy + pad + title_h + scale(2, dpi),
+                },
+                f_title,
+                pal.text,
+                DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL,
+            );
+            canvas.draw_text(
+                &alert.body,
+                RECT {
+                    left: tx,
+                    top: cy + pad + title_h + scale(8, dpi),
+                    right: card.right - pad,
+                    bottom: footer_y - scale(14, dpi),
+                },
+                f_meta,
+                pal.text_muted,
+                DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL,
+            );
+
+            let btn_h = scale(32, dpi);
+            let btn_y = footer_y + (footer_h - btn_h) / 2;
+            let btn_w = scale(90, dpi);
+            let ok_r = rect_xywh(card.right - pad - btn_w, btn_y, btn_w, btn_h);
+
+            if let Some(ref cancel_lbl) = alert.cancel_label {
+                let cancel_r = rect_xywh(ok_r.left - scale(10, dpi) - btn_w, btn_y, btn_w, btn_h);
+                let c_hov = hovered_hit == Some(hits.len());
+                draw_button(
+                    &mut canvas,
+                    cancel_r,
+                    cancel_lbl,
+                    BtnKind::Secondary,
+                    c_hov,
+                    &pal,
+                    dpi,
+                    bw,
+                    f_meta,
+                    f_body,
+                );
+                hits.push(HitZone {
+                    rect: cancel_r,
+                    action: HitAction::AlertCancel,
+                    pointer: true,
+                });
+            }
+
+            let ok_hov = hovered_hit == Some(hits.len());
+            draw_button(
+                &mut canvas,
+                ok_r,
+                &alert.confirm_label,
+                alert.confirm_kind,
+                ok_hov,
+                &pal,
+                dpi,
+                bw,
+                f_meta,
+                f_body,
+            );
+            hits.push(HitZone {
+                rect: ok_r,
+                action: HitAction::AlertConfirm,
+                pointer: true,
+            });
         }
 
         st.hits = hits;
         st.cards = cards;
     });
 
-    let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
-    SelectObject(mem_dc, old_bmp);
-    let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
-    let _ = DeleteDC(mem_dc);
+    canvas.blit_to(hdc);
     let _ = DeleteObject(HGDIOBJ(f_brand.0));
+    let _ = DeleteObject(HGDIOBJ(f_heading.0));
     let _ = DeleteObject(HGDIOBJ(f_title.0));
     let _ = DeleteObject(HGDIOBJ(f_body.0));
     let _ = DeleteObject(HGDIOBJ(f_meta.0));
@@ -1275,824 +3076,9 @@ unsafe fn paint_main_window(hwnd: HWND) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
-    let (cfg, lang, dark_mode) = APP_STATE.with(|c| {
-        let mut b = c.borrow_mut();
-        let st = b.as_mut().unwrap();
-        if let Some(old) = st.add_hwnd.take() {
-            let _ = DestroyWindow(old);
-        }
-        let cfg = st.manager.config();
-        (cfg.clone(), cfg.language, st.dark_mode)
-    });
-    let s = tr(lang);
-    let initial_url =
-        prefill.or_else(|| read_clipboard_text(parent).and_then(|r| extract_http_urls(&r)));
-
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let dpi = GetDpiForWindow(parent).max(96);
-    let w_px = scale(500, dpi);
-    let h_px = scale(410, dpi);
-    let (mx, my) = center_modal_on_parent(parent, w_px, h_px);
-    let title_w = to_wide(s.modal_new_title);
-
-    let Ok(hwnd) = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
-        w!("BoltAddModalClass"),
-        PCWSTR(title_w.as_ptr()),
-        WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        mx,
-        my,
-        w_px,
-        h_px,
-        Some(parent),
-        None,
-        Some(hinst.into()),
-        None,
-    ) else {
-        return;
-    };
-    apply_window_theme(hwnd, dark_mode);
-
-    let font = create_ui_font(9, FW_NORMAL.0 as i32, dpi);
-    let mk = |class: PCWSTR,
-              ex_style: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE,
-              text: &str,
-              style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
-              x: i32,
-              y: i32,
-              w: i32,
-              h: i32,
-              id: usize,
-              theme_ctrl: bool|
-     -> Option<HWND> {
-        let tw = to_wide(text);
-        let ch = CreateWindowExW(
-            ex_style,
-            class,
-            PCWSTR(tw.as_ptr()),
-            WS_CHILD | WS_VISIBLE | style,
-            scale(x, dpi),
-            scale(y, dpi),
-            scale(w, dpi),
-            scale(h, dpi),
-            Some(hwnd),
-            Some(HMENU(id as *mut std::ffi::c_void)),
-            Some(hinst.into()),
-            None,
-        )
-        .ok()?;
-        SendMessageW(
-            ch,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
-        );
-        if theme_ctrl {
-            apply_control_theme(ch, dark_mode, false);
-        }
-        Some(ch)
-    };
-
-    mk(w!("STATIC"), Default::default(), s.label_url, Default::default(), 18, 14, 450, 18, 0, false);
-    mk(
-        w!("EDIT"),
-        WS_EX_CLIENTEDGE,
-        initial_url.as_deref().unwrap_or(""),
-        WS_TABSTOP
-            | WS_VSCROLL
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-                (ES_MULTILINE | ES_WANTRETURN) as u32,
-            ),
-        18,
-        36,
-        450,
-        58,
-        ID_ADD_URL,
-        true,
-    );
-
-    mk(
-        w!("STATIC"),
-        Default::default(),
-        s.label_headers,
-        Default::default(),
-        18,
-        102,
-        450,
-        18,
-        0,
-        false,
-    );
-    mk(
-        w!("EDIT"),
-        WS_EX_CLIENTEDGE,
-        "",
-        WS_TABSTOP
-            | WS_VSCROLL
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-                (ES_MULTILINE | ES_WANTRETURN) as u32,
-            ),
-        18,
-        124,
-        450,
-        48,
-        ID_ADD_HEADERS,
-        true,
-    );
-
-    mk(
-        w!("STATIC"),
-        Default::default(),
-        s.label_save_dir,
-        Default::default(),
-        18,
-        182,
-        450,
-        18,
-        0,
-        false,
-    );
-    mk(
-        w!("EDIT"),
-        WS_EX_CLIENTEDGE,
-        &cfg.default_dir.to_string_lossy(),
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        18,
-        204,
-        362,
-        26,
-        ID_ADD_DIR,
-        true,
-    );
-    mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.btn_browse,
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        388,
-        203,
-        80,
-        28,
-        ID_ADD_BROWSE,
-        true,
-    );
-
-    mk(
-        w!("STATIC"),
-        Default::default(),
-        s.label_filename,
-        Default::default(),
-        18,
-        242,
-        300,
-        18,
-        0,
-        false,
-    );
-    if let Some(name_ed) = mk(
-        w!("EDIT"),
-        WS_EX_CLIENTEDGE,
-        "",
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        18,
-        264,
-        300,
-        26,
-        ID_ADD_NAME,
-        true,
-    ) {
-        set_edit_cue_banner(name_ed, s.placeholder_filename);
-    }
-
-    mk(
-        w!("STATIC"),
-        Default::default(),
-        s.label_threads,
-        Default::default(),
-        332,
-        242,
-        136,
-        18,
-        0,
-        false,
-    );
-    mk(
-        w!("EDIT"),
-        WS_EX_CLIENTEDGE,
-        &cfg.default_connections.to_string(),
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        332,
-        264,
-        136,
-        26,
-        ID_ADD_THREADS,
-        true,
-    );
-
-    mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.btn_open_torrent,
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        18,
-        316,
-        120,
-        30,
-        ID_ADD_TORRENT,
-        true,
-    );
-    mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.btn_close,
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        284,
-        316,
-        86,
-        30,
-        ID_ADD_CANCEL,
-        true,
-    );
-    mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.btn_start,
-        WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-        378,
-        316,
-        90,
-        30,
-        ID_ADD_OK,
-        true,
-    );
-
-    let _ = EnableWindow(parent, false);
-    APP_STATE.with(|c| {
-        if let Some(st) = c.borrow_mut().as_mut() {
-            st.add_hwnd = Some(hwnd);
-            st.add_font = Some(font);
-        }
-    });
-}
-
-unsafe fn open_update_url_modal(parent: HWND, task_id: TaskId) {
-    let maybe_info = APP_STATE.with(|c| {
-        let mut b = c.borrow_mut();
-        let st = b.as_mut()?;
-        if let Some(old) = st.update_url_hwnd.take() {
-            let _ = DestroyWindow(old);
-        }
-        let task = st.manager.get_task(task_id)?;
-        Some((task.url, st.manager.config().language, st.dark_mode))
-    });
-    let Some((cur_url, lang, dark_mode)) = maybe_info else {
-        return;
-    };
-    let s = tr(lang);
-    let prefill = read_clipboard_text(parent)
-        .and_then(|r| extract_http_urls(&r))
-        .unwrap_or(cur_url);
-
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let dpi = GetDpiForWindow(parent).max(96);
-    let w_px = scale(480, dpi);
-    let h_px = scale(196, dpi);
-    let (mx, my) = center_modal_on_parent(parent, w_px, h_px);
-    let title_w = to_wide(s.modal_update_url_title);
-
-    let Ok(hwnd) = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
-        w!("BoltUpdateUrlModalClass"),
-        PCWSTR(title_w.as_ptr()),
-        WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        mx,
-        my,
-        w_px,
-        h_px,
-        Some(parent),
-        None,
-        Some(hinst.into()),
-        None,
-    ) else {
-        return;
-    };
-    apply_window_theme(hwnd, dark_mode);
-
-    let font = create_ui_font(9, FW_NORMAL.0 as i32, dpi);
-    let mk = |class: PCWSTR,
-              ex_style: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE,
-              text: &str,
-              style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
-              x: i32,
-              y: i32,
-              w: i32,
-              h: i32,
-              id: usize,
-              theme_ctrl: bool| {
-        let tw = to_wide(text);
-        if let Ok(ch) = CreateWindowExW(
-            ex_style,
-            class,
-            PCWSTR(tw.as_ptr()),
-            WS_CHILD | WS_VISIBLE | style,
-            scale(x, dpi),
-            scale(y, dpi),
-            scale(w, dpi),
-            scale(h, dpi),
-            Some(hwnd),
-            Some(HMENU(id as *mut std::ffi::c_void)),
-            Some(hinst.into()),
-            None,
-        ) {
-            SendMessageW(
-                ch,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(1)),
-            );
-            if theme_ctrl {
-                apply_control_theme(ch, dark_mode, false);
-            }
-        }
-    };
-
-    mk(
-        w!("STATIC"),
-        Default::default(),
-        s.modal_update_url_prompt,
-        Default::default(),
-        18,
-        16,
-        430,
-        20,
-        0,
-        false,
-    );
-    mk(
-        w!("EDIT"),
-        WS_EX_CLIENTEDGE,
-        &prefill,
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        18,
-        42,
-        430,
-        28,
-        ID_UPD_URL,
-        true,
-    );
-    mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.btn_close,
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        268,
-        92,
-        86,
-        30,
-        ID_UPD_CANCEL,
-        true,
-    );
-    mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.btn_save,
-        WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-        362,
-        92,
-        86,
-        30,
-        ID_UPD_OK,
-        true,
-    );
-
-    let _ = EnableWindow(parent, false);
-    APP_STATE.with(|c| {
-        if let Some(st) = c.borrow_mut().as_mut() {
-            st.update_url_hwnd = Some(hwnd);
-            st.update_url_font = Some(font);
-            st.update_url_task_id = Some(task_id);
-        }
-    });
-}
-
-unsafe fn open_settings_modal(parent: HWND) {
-    let (cfg, lang, dark_mode) = APP_STATE.with(|c| {
-        let mut b = c.borrow_mut();
-        let st = b.as_mut().unwrap();
-        if let Some(old) = st.settings_hwnd.take() {
-            let _ = DestroyWindow(old);
-        }
-        let cfg = st.manager.config();
-        (cfg.clone(), cfg.language, st.dark_mode)
-    });
-    let s = tr(lang);
-
-    let hinst = GetModuleHandleW(None).unwrap_or_default();
-    let dpi = GetDpiForWindow(parent).max(96);
-    let w_px = scale(480, dpi);
-    let h_px = scale(490, dpi);
-    let (mx, my) = center_modal_on_parent(parent, w_px, h_px);
-    let title_w = to_wide(s.modal_settings_title);
-
-    let Ok(hwnd) = CreateWindowExW(
-        WS_EX_DLGMODALFRAME,
-        w!("BoltSettingsModalClass"),
-        PCWSTR(title_w.as_ptr()),
-        WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        mx,
-        my,
-        w_px,
-        h_px,
-        Some(parent),
-        None,
-        Some(hinst.into()),
-        None,
-    ) else {
-        return;
-    };
-    apply_window_theme(hwnd, dark_mode);
-
-    let font = create_ui_font(9, FW_NORMAL.0 as i32, dpi);
-    let mk = |class: PCWSTR,
-              ex_style: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE,
-              text: &str,
-              style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
-              x: i32,
-              y: i32,
-              w: i32,
-              h: i32,
-              id: usize,
-              theme_mode: u8|
-     -> Option<HWND> {
-        let tw = to_wide(text);
-        let ch = CreateWindowExW(
-            ex_style,
-            class,
-            PCWSTR(tw.as_ptr()),
-            WS_CHILD | WS_VISIBLE | style,
-            scale(x, dpi),
-            scale(y, dpi),
-            scale(w, dpi),
-            scale(h, dpi),
-            Some(hwnd),
-            Some(HMENU(id as *mut std::ffi::c_void)),
-            Some(hinst.into()),
-            None,
-        )
-        .ok()?;
-        SendMessageW(
-            ch,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
-        );
-        match theme_mode {
-            1 => apply_control_theme(ch, dark_mode, false),
-            2 => apply_control_theme(ch, dark_mode, true),
-            _ => {}
-        }
-        Some(ch)
-    };
-
-    mk(
-        w!("STATIC"),
-        Default::default(),
-        s.label_save_dir,
-        Default::default(),
-        18,
-        14,
-        430,
-        18,
-        0,
-        0,
-    );
-    mk(
-        w!("EDIT"),
-        WS_EX_CLIENTEDGE,
-        &cfg.default_dir.to_string_lossy(),
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        18,
-        36,
-        342,
-        26,
-        ID_SET_DIR,
-        1,
-    );
-    mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.btn_browse,
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        368,
-        35,
-        80,
-        28,
-        ID_SET_BROWSE,
-        1,
-    );
-
-    mk(
-        w!("STATIC"),
-        Default::default(),
-        s.label_threads,
-        Default::default(),
-        18,
-        74,
-        200,
-        18,
-        0,
-        0,
-    );
-    mk(
-        w!("EDIT"),
-        WS_EX_CLIENTEDGE,
-        &cfg.default_connections.to_string(),
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        18,
-        96,
-        200,
-        26,
-        ID_SET_THREADS,
-        1,
-    );
-
-    mk(
-        w!("STATIC"),
-        Default::default(),
-        s.label_max_concurrent,
-        Default::default(),
-        238,
-        74,
-        210,
-        18,
-        0,
-        0,
-    );
-    mk(
-        w!("EDIT"),
-        WS_EX_CLIENTEDGE,
-        &cfg.max_concurrent_tasks.to_string(),
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        238,
-        96,
-        210,
-        26,
-        ID_SET_CONCURRENT,
-        1,
-    );
-
-    mk(
-        w!("STATIC"),
-        Default::default(),
-        s.label_speed_limit,
-        Default::default(),
-        18,
-        134,
-        430,
-        18,
-        0,
-        0,
-    );
-    mk(
-        w!("EDIT"),
-        WS_EX_CLIENTEDGE,
-        &(cfg.speed_limit_bps / 1024).to_string(),
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        18,
-        156,
-        430,
-        26,
-        ID_SET_SPEED,
-        1,
-    );
-
-    mk(
-        w!("STATIC"),
-        Default::default(),
-        s.label_proxy,
-        Default::default(),
-        18,
-        194,
-        430,
-        18,
-        0,
-        0,
-    );
-    if let Some(proxy_ed) = mk(
-        w!("EDIT"),
-        WS_EX_CLIENTEDGE,
-        cfg.proxy_url.as_deref().unwrap_or(""),
-        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        18,
-        216,
-        430,
-        26,
-        ID_SET_PROXY,
-        1,
-    ) {
-        set_edit_cue_banner(proxy_ed, "http://127.0.0.1:7890 / socks5://127.0.0.1:1080");
-    }
-
-    mk(
-        w!("STATIC"),
-        Default::default(),
-        s.label_theme,
-        Default::default(),
-        18,
-        254,
-        430,
-        18,
-        0,
-        0,
-    );
-    if let Some(sys_btn) = mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.theme_system,
-        WS_GROUP
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-        18,
-        278,
-        112,
-        22,
-        ID_SET_THEME_SYSTEM,
-        2,
-    ) {
-        if cfg.theme == ThemeMode::System {
-            SendMessageW(sys_btn, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
-        }
-    }
-    if let Some(light_btn) = mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.theme_light,
-        WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-        136,
-        278,
-        90,
-        22,
-        ID_SET_THEME_LIGHT,
-        2,
-    ) {
-        if cfg.theme == ThemeMode::Light {
-            SendMessageW(light_btn, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
-        }
-    }
-    if let Some(dark_btn) = mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.theme_dark,
-        WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-        232,
-        278,
-        90,
-        22,
-        ID_SET_THEME_DARK,
-        2,
-    ) {
-        if cfg.theme == ThemeMode::Dark {
-            SendMessageW(dark_btn, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
-        }
-    }
-
-    mk(
-        w!("STATIC"),
-        Default::default(),
-        s.label_close_action,
-        Default::default(),
-        18,
-        314,
-        430,
-        18,
-        0,
-        0,
-    );
-    if let Some(c_min) = mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.close_minimize,
-        WS_GROUP
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-        18,
-        338,
-        196,
-        22,
-        ID_SET_CLOSE_MIN,
-        2,
-    ) {
-        if cfg.minimize_to_tray {
-            SendMessageW(c_min, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
-        }
-    }
-    if let Some(c_quit) = mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.close_quit,
-        WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-        220,
-        338,
-        140,
-        22,
-        ID_SET_CLOSE_QUIT,
-        2,
-    ) {
-        if !cfg.minimize_to_tray {
-            SendMessageW(c_quit, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
-        }
-    }
-
-    mk(
-        w!("STATIC"),
-        Default::default(),
-        s.label_language,
-        Default::default(),
-        18,
-        372,
-        120,
-        18,
-        0,
-        0,
-    );
-    if let Some(zh) = mk(
-        w!("BUTTON"),
-        Default::default(),
-        "简体中文",
-        WS_GROUP
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-        18,
-        396,
-        100,
-        22,
-        ID_SET_ZH,
-        2,
-    ) {
-        if cfg.language == Language::ZhCn {
-            SendMessageW(zh, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
-        }
-    }
-    if let Some(en) = mk(
-        w!("BUTTON"),
-        Default::default(),
-        "English",
-        WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
-        126,
-        396,
-        90,
-        22,
-        ID_SET_EN,
-        2,
-    ) {
-        if cfg.language == Language::EnUs {
-            SendMessageW(en, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
-        }
-    }
-
-    mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.btn_close,
-        WS_GROUP
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        270,
-        400,
-        84,
-        30,
-        ID_SET_CANCEL,
-        1,
-    );
-    mk(
-        w!("BUTTON"),
-        Default::default(),
-        s.btn_save,
-        WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-        362,
-        400,
-        86,
-        30,
-        ID_SET_OK,
-        1,
-    );
-
-    let _ = EnableWindow(parent, false);
-    APP_STATE.with(|c| {
-        if let Some(st) = c.borrow_mut().as_mut() {
-            st.settings_hwnd = Some(hwnd);
-            st.settings_font = Some(font);
-        }
-    });
-}
+// ---------------------------------------------------------------------------
+// Menus & Quit Confirmation
+// ---------------------------------------------------------------------------
 
 unsafe fn show_tray_popup_menu(hwnd: HWND) {
     let lang = APP_STATE.with(|c| {
@@ -2137,7 +3123,7 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
         CMD_TRAY_SHOW => restore_main_window(hwnd),
         CMD_TRAY_NEW => {
             restore_main_window(hwnd);
-            open_add_modal(hwnd, None);
+            open_add_overlay(hwnd, None);
         }
         CMD_TRAY_PAUSE_ALL => {
             APP_STATE.with(|c| {
@@ -2218,16 +3204,21 @@ unsafe fn show_card_context_menu(hwnd: HWND, task_id: TaskId) {
         CMD_CTX_OPEN => open_file(&task.final_path),
         CMD_CTX_REVEAL => reveal_task_in_folder(&task),
         CMD_CTX_COPY_URL => write_clipboard_text(hwnd, &task.url),
-        CMD_CTX_UPDATE_URL => open_update_url_modal(hwnd, task_id),
+        CMD_CTX_UPDATE_URL => open_update_url_overlay(hwnd, task_id),
         CMD_CTX_VIEW_ERROR => {
             if let TaskStatus::Failed(ref err) = task.status {
-                let title_w = to_wide(&task.filename);
-                let body_w = to_wide(&format!("{err}\n\nURL: {}", task.url));
-                let _ = MessageBoxW(
-                    Some(hwnd),
-                    PCWSTR(body_w.as_ptr()),
-                    PCWSTR(title_w.as_ptr()),
-                    MB_OK | MB_ICONWARNING,
+                open_alert_overlay(
+                    hwnd,
+                    AlertOverlay {
+                        kind: AlertKind::Warning,
+                        title: task.filename.clone(),
+                        body: format!("{err}\n\nURL: {}", task.url),
+                        confirm_label: s.btn_close.to_string(),
+                        cancel_label: None,
+                        confirm_kind: BtnKind::Primary,
+                        default_confirm: true,
+                        action: AlertAction::None,
+                    },
                 );
             }
         }
@@ -2241,23 +3232,19 @@ unsafe fn show_card_context_menu(hwnd: HWND, task_id: TaskId) {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         CMD_CTX_DELETE_FILE => {
-            let title_w = to_wide(s.confirm_delete_file_title);
-            let msg_w = to_wide(s.confirm_delete_file_msg);
-            let res = MessageBoxW(
-                Some(hwnd),
-                PCWSTR(msg_w.as_ptr()),
-                PCWSTR(title_w.as_ptr()),
-                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            open_alert_overlay(
+                hwnd,
+                AlertOverlay {
+                    kind: AlertKind::Danger,
+                    title: s.confirm_delete_file_title.to_string(),
+                    body: s.confirm_delete_file_msg.to_string(),
+                    confirm_label: s.btn_delete.to_string(),
+                    cancel_label: Some(s.btn_cancel.to_string()),
+                    confirm_kind: BtnKind::Danger,
+                    default_confirm: false,
+                    action: AlertAction::DeleteTaskWithFile(task_id),
+                },
             );
-            if res == IDYES {
-                APP_STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        let _ = st.manager.remove(task_id, true);
-                        st.snapshot = st.manager.snapshot();
-                    }
-                });
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
         }
         _ => {}
     }
@@ -2271,20 +3258,28 @@ unsafe fn request_app_quit(hwnd: HWND) {
     });
     if let Some((true, lang)) = active_and_lang {
         let s = tr(lang);
-        let msg_w = to_wide(s.confirm_quit_message);
-        let title_w = to_wide(s.confirm_quit_title);
-        let res = MessageBoxW(
-            Some(hwnd),
-            PCWSTR(msg_w.as_ptr()),
-            PCWSTR(title_w.as_ptr()),
-            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        restore_main_window(hwnd);
+        open_alert_overlay(
+            hwnd,
+            AlertOverlay {
+                kind: AlertKind::Warning,
+                title: s.confirm_quit_title.to_string(),
+                body: s.confirm_quit_message.to_string(),
+                confirm_label: s.btn_quit_confirm.to_string(),
+                cancel_label: Some(s.btn_cancel.to_string()),
+                confirm_kind: BtnKind::Danger,
+                default_confirm: false,
+                action: AlertAction::QuitApp,
+            },
         );
-        if res != IDYES {
-            return;
-        }
+        return;
     }
     let _ = DestroyWindow(hwnd);
 }
+
+// ---------------------------------------------------------------------------
+// Single Unified Main Window Procedure
+// ---------------------------------------------------------------------------
 
 unsafe extern "system" fn main_wnd_proc(
     hwnd: HWND,
@@ -2294,24 +3289,134 @@ unsafe extern "system" fn main_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+            let themed = APP_STATE.with(|c| {
+                let Ok(b) = c.try_borrow() else {
+                    return None;
+                };
+                let st = b.as_ref()?;
+                let pal = Palette::for_theme(st.dark_mode);
+                let brush = if st.dark_mode {
+                    st.edit_dark_brush
+                } else {
+                    st.edit_light_brush
+                };
+                Some((pal.input_bg, pal.text, brush))
+            });
+            if let Some((bg_col, text_col, brush)) = themed {
+                let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
+                SetTextColor(hdc, text_col);
+                SetBkColor(hdc, bg_col);
+                return LRESULT(brush.0 as isize);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                let changed = APP_STATE.with(|c| {
+                    let Ok(mut b) = c.try_borrow_mut() else {
+                        return false;
+                    };
+                    let Some(st) = b.as_mut() else {
+                        return false;
+                    };
+                    let next = if code == EN_SETFOCUS {
+                        Some(id)
+                    } else if st.focused_edit == Some(id) {
+                        None
+                    } else {
+                        st.focused_edit
+                    };
+                    if next != st.focused_edit {
+                        st.focused_edit = next;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if changed {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_PAINT => {
             paint_main_window(hwnd);
             LRESULT(0)
         }
         WM_SIZE => {
+            sync_active_edits_layout(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (need_track, changed) = APP_STATE.with(|c| {
+                let Ok(mut b) = c.try_borrow_mut() else {
+                    return (false, false);
+                };
+                let Some(st) = b.as_mut() else {
+                    return (false, false);
+                };
+                let need_track = !st.tracking_mouse;
+                if need_track {
+                    st.tracking_mouse = true;
+                }
+                let next_hov = st
+                    .hits
+                    .iter()
+                    .position(|h| h.pointer && pt_in_rect(x, y, h.rect));
+                let changed = next_hov != st.hovered_hit;
+                if changed {
+                    st.hovered_hit = next_hov;
+                }
+                (need_track, changed)
+            });
+            if need_track {
+                request_mouse_leave(hwnd);
+            }
+            if changed {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let changed = APP_STATE.with(|c| {
+                let Ok(mut b) = c.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(st) = b.as_mut() else {
+                    return false;
+                };
+                st.tracking_mouse = false;
+                st.hovered_hit.take().is_some()
+            });
+            if changed {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             LRESULT(0)
         }
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).into() {
-                    let over_hit = APP_STATE.with(|c| {
-                        c.borrow()
-                            .as_ref()
-                            .is_some_and(|st| st.hits.iter().any(|h| pt_in_rect(pt.x, pt.y, h.rect)))
+                    let over_ptr = APP_STATE.with(|c| {
+                        c.try_borrow()
+                            .ok()
+                            .and_then(|b| {
+                                b.as_ref().map(|st| {
+                                    st.hits
+                                        .iter()
+                                        .any(|h| h.pointer && pt_in_rect(pt.x, pt.y, h.rect))
+                                })
+                            })
+                            .unwrap_or(false)
                     });
-                    if over_hit {
+                    if over_ptr {
                         if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
                             SetCursor(Some(hand));
                             return LRESULT(1);
@@ -2336,6 +3441,15 @@ unsafe extern "system" fn main_wnd_proc(
             });
             if let Some(dark) = changed {
                 apply_window_theme(hwnd, dark);
+                let edits: Vec<HWND> = APP_STATE.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .map(|st| st.active_edits.iter().map(|e| e.hwnd).collect())
+                        .unwrap_or_default()
+                });
+                for ed in edits {
+                    apply_edit_theme(ed, dark);
+                }
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
@@ -2427,11 +3541,31 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as i32;
-            APP_STATE.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    st.scroll_y = (st.scroll_y - delta / 2).clamp(0, st.max_scroll_y);
+            let scrolled_settings = APP_STATE.with(|c| {
+                let mut b = c.borrow_mut();
+                let Some(st) = b.as_mut() else {
+                    return false;
+                };
+                if st.alert.is_some() || st.overlay.is_some() {
+                    return false;
+                }
+                match st.view {
+                    ActiveView::Tasks => {
+                        st.scroll_y = (st.scroll_y - delta / 2).clamp(0, st.max_scroll_y);
+                        false
+                    }
+                    ActiveView::Settings => {
+                        let next = (st.settings_scroll_y - delta / 2)
+                            .clamp(0, st.settings_max_scroll_y);
+                        let changed = next != st.settings_scroll_y;
+                        st.settings_scroll_y = next;
+                        changed
+                    }
                 }
             });
+            if scrolled_settings {
+                sync_active_edits_layout(hwnd);
+            }
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
@@ -2441,6 +3575,9 @@ unsafe extern "system" fn main_wnd_proc(
             let maybe_task = APP_STATE.with(|c| {
                 let b = c.borrow();
                 let st = b.as_ref()?;
+                if st.alert.is_some() || st.overlay.is_some() || st.view != ActiveView::Tasks {
+                    return None;
+                }
                 if st.hits.iter().any(|h| pt_in_rect(x, y, h.rect)) {
                     return None;
                 }
@@ -2465,6 +3602,9 @@ unsafe extern "system" fn main_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let card_id = APP_STATE.with(|c| {
                 c.borrow().as_ref().and_then(|st| {
+                    if st.alert.is_some() || st.overlay.is_some() || st.view != ActiveView::Tasks {
+                        return None;
+                    }
                     st.cards
                         .iter()
                         .find(|card| pt_in_rect(x, y, card.rect))
@@ -2479,30 +3619,98 @@ unsafe extern "system" fn main_wnd_proc(
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let action = APP_STATE.with(|c| {
-                c.borrow().as_ref().and_then(|st| {
-                    st.hits
-                        .iter()
-                        .find(|h| pt_in_rect(x, y, h.rect))
-                        .map(|h| h.action)
-                })
+            let (action, scrim_click) = APP_STATE.with(|c| {
+                let b = c.borrow();
+                let Some(st) = b.as_ref() else {
+                    return (None, 0u8);
+                };
+                if let Some(h) = st.hits.iter().find(|h| pt_in_rect(x, y, h.rect)) {
+                    return (Some(h.action), 0u8);
+                }
+                if let Some(ar) = st.alert_card_rect {
+                    if !pt_in_rect(x, y, ar) {
+                        return (None, 1u8); // clicked scrim outside alert
+                    }
+                } else if let Some(or) = st.overlay_card_rect {
+                    if !pt_in_rect(x, y, or) {
+                        return (None, 2u8); // clicked scrim outside overlay
+                    }
+                }
+                (None, 0u8)
             });
+
             if let Some(act) = action {
                 match act {
-                    HitAction::NewDownload => open_add_modal(hwnd, None),
-                    HitAction::OpenSettings => open_settings_modal(hwnd),
-                    other => {
+                    HitAction::AlertConfirm => dismiss_alert_overlay(hwnd, true),
+                    HitAction::AlertCancel => dismiss_alert_overlay(hwnd, false),
+                    HitAction::CloseOverlay => close_overlay(hwnd),
+                    HitAction::NewDownload => open_add_overlay(hwnd, None),
+                    HitAction::ToggleSettings => {
+                        let currently_settings = APP_STATE.with(|c| {
+                            c.borrow()
+                                .as_ref()
+                                .is_some_and(|st| st.view == ActiveView::Settings)
+                        });
+                        if currently_settings {
+                            close_settings_view(hwnd);
+                        } else {
+                            open_settings_view(hwnd);
+                        }
+                    }
+                    HitAction::FocusField(fid) => {
+                        if let Ok(ed) = GetDlgItem(Some(hwnd), fid as i32) {
+                            let _ = SetFocus(Some(ed));
+                        }
+                    }
+                    HitAction::FormBtn(bid) => handle_form_button(hwnd, bid),
+                    HitAction::SettingsChoice(cid) => {
                         APP_STATE.with(|c| {
                             if let Some(st) = c.borrow_mut().as_mut() {
+                                match cid {
+                                    ID_SET_THEME_SYSTEM => st.settings_form.theme = ThemeMode::System,
+                                    ID_SET_THEME_LIGHT => st.settings_form.theme = ThemeMode::Light,
+                                    ID_SET_THEME_DARK => st.settings_form.theme = ThemeMode::Dark,
+                                    ID_SET_CLOSE_MIN => st.settings_form.minimize_to_tray = true,
+                                    ID_SET_CLOSE_QUIT => st.settings_form.minimize_to_tray = false,
+                                    ID_SET_ZH => st.settings_form.language = Language::ZhCn,
+                                    ID_SET_EN => st.settings_form.language = Language::EnUs,
+                                    _ => {}
+                                }
+                            }
+                        });
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    HitAction::Tab(t) => {
+                        let leaving_settings = APP_STATE.with(|c| {
+                            c.borrow()
+                                .as_ref()
+                                .is_some_and(|st| st.view == ActiveView::Settings)
+                        });
+                        if leaving_settings {
+                            destroy_active_edits();
+                        }
+                        APP_STATE.with(|c| {
+                            if let Some(st) = c.borrow_mut().as_mut() {
+                                st.view = ActiveView::Tasks;
+                                st.filter = t;
+                                st.scroll_y = 0;
+                                st.hovered_hit = None;
+                            }
+                        });
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    other => {
+                        let theme_changed = APP_STATE.with(|c| {
+                            let mut changed_dark = None;
+                            if let Some(st) = c.borrow_mut().as_mut() {
                                 match other {
-                                    HitAction::Tab(t) => {
-                                        st.filter = t;
-                                        st.scroll_y = 0;
-                                    }
                                     HitAction::ToggleTheme => {
                                         let next = st.manager.toggle_theme(st.dark_mode);
                                         st.dark_mode = resolve_dark_mode(next);
-                                        apply_window_theme(hwnd, st.dark_mode);
+                                        if st.view == ActiveView::Settings {
+                                            st.settings_form.theme = next;
+                                        }
+                                        changed_dark = Some(st.dark_mode);
                                     }
                                     HitAction::PauseAll => st.manager.pause_all(),
                                     HitAction::ResumeAll => st.manager.resume_all(),
@@ -2529,25 +3737,47 @@ unsafe extern "system" fn main_wnd_proc(
                                             reveal_task_in_folder(&t);
                                         }
                                     }
-                                    HitAction::NewDownload | HitAction::OpenSettings => {}
+                                    _ => {}
                                 }
                                 st.snapshot = st.manager.snapshot();
                             }
+                            changed_dark
                         });
+                        if let Some(dark) = theme_changed {
+                            apply_window_theme(hwnd, dark);
+                            let edits: Vec<HWND> = APP_STATE.with(|c| {
+                                c.borrow()
+                                    .as_ref()
+                                    .map(|st| st.active_edits.iter().map(|e| e.hwnd).collect())
+                                    .unwrap_or_default()
+                            });
+                            for ed in edits {
+                                apply_edit_theme(ed, dark);
+                            }
+                        }
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
+            } else if scrim_click == 1 {
+                dismiss_alert_overlay(hwnd, false);
+            } else if scrim_click == 2 {
+                close_overlay(hwnd);
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
+            let has_modal = APP_STATE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .is_some_and(|st| st.alert.is_some() || st.overlay.is_some())
+            });
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-            if ctrl {
+            if ctrl && !has_modal {
                 match wparam.0 as u8 as char {
-                    'N' => open_add_modal(hwnd, None),
+                    'N' => open_add_overlay(hwnd, None),
                     'V' => {
                         let clip = read_clipboard_text(hwnd).and_then(|r| extract_http_urls(&r));
-                        open_add_modal(hwnd, clip);
+                        open_add_overlay(hwnd, clip);
                     }
                     'L' => {
                         APP_STATE.with(|c| {
@@ -2559,14 +3789,19 @@ unsafe extern "system" fn main_wnd_proc(
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     'T' => {
-                        APP_STATE.with(|c| {
+                        let next_dark = APP_STATE.with(|c| {
                             if let Some(st) = c.borrow_mut().as_mut() {
                                 let next = st.manager.toggle_theme(st.dark_mode);
                                 st.dark_mode = resolve_dark_mode(next);
-                                apply_window_theme(hwnd, st.dark_mode);
                                 st.snapshot = st.manager.snapshot();
+                                Some(st.dark_mode)
+                            } else {
+                                None
                             }
                         });
+                        if let Some(dark) = next_dark {
+                            apply_window_theme(hwnd, dark);
+                        }
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     _ => {}
@@ -2575,10 +3810,10 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            let decision = APP_STATE.with(|c| c.borrow().as_ref().map(|st| st.manager.close_decision()));
+            let decision =
+                APP_STATE.with(|c| c.borrow().as_ref().map(|st| st.manager.close_decision()));
             match decision {
                 Some(CloseDecision::Minimize) => {
-                    // Truly hide to System Tray (zero taskbar clutter, click tray icon to restore).
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 _ => request_app_quit(hwnd),
@@ -2587,17 +3822,9 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_DESTROY => {
             remove_tray_icon(hwnd);
+            destroy_active_edits();
             APP_STATE.with(|c| {
-                if let Some(mut st) = c.borrow_mut().take() {
-                    if let Some(f) = st.add_font.take() {
-                        let _ = DeleteObject(HGDIOBJ(f.0));
-                    }
-                    if let Some(f) = st.settings_font.take() {
-                        let _ = DeleteObject(HGDIOBJ(f.0));
-                    }
-                    if let Some(f) = st.update_url_font.take() {
-                        let _ = DeleteObject(HGDIOBJ(f.0));
-                    }
+                if let Some(st) = c.borrow_mut().take() {
                     let _ = st.app_icon;
                     st.manager.shutdown();
                 }
@@ -2609,326 +3836,118 @@ unsafe extern "system" fn main_wnd_proc(
     }
 }
 
-unsafe extern "system" fn add_modal_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if let Some(res) = handle_modal_theme_msg(hwnd, msg, wparam, lparam) {
-        return res;
+/// Intercepts Esc / Tab / Enter / Ctrl+A cleanly for embedded Settings & in-window Overlays.
+unsafe fn handle_form_key_event(main_hwnd: HWND, msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN {
+        return false;
     }
-    match msg {
-        WM_COMMAND => {
-            let id = wparam.0 & 0xFFFF;
-            match id {
-                ID_ADD_TORRENT => {
-                    if let Some(path) = pick_torrent_file_windows(hwnd) {
-                        if let Ok(ch) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                            Some(hwnd),
-                            ID_ADD_URL as i32,
-                        ) {
-                            let w = to_wide(&path.to_string_lossy());
-                            let _ = SetWindowTextW(ch, PCWSTR(w.as_ptr()));
-                        }
-                    }
-                    return LRESULT(0);
-                }
-                ID_ADD_BROWSE => {
-                    if let Some(dir) = pick_folder_windows(hwnd) {
-                        if let Ok(ch) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                            Some(hwnd),
-                            ID_ADD_DIR as i32,
-                        ) {
-                            let w = to_wide(&dir.to_string_lossy());
-                            let _ = SetWindowTextW(ch, PCWSTR(w.as_ptr()));
-                        }
-                    }
-                    return LRESULT(0);
-                }
-                ID_ADD_OK | CMD_IDOK => {
-                    let url = get_control_text(hwnd, ID_ADD_URL);
-                    let headers_raw = get_control_text(hwnd, ID_ADD_HEADERS);
-                    let dir = get_control_text(hwnd, ID_ADD_DIR);
-                    let name = get_control_text(hwnd, ID_ADD_NAME);
-                    let threads = get_control_text(hwnd, ID_ADD_THREADS)
-                        .trim()
-                        .parse::<usize>()
-                        .ok();
-                    let extra_headers = parse_header_lines(&headers_raw);
-                    let (ok, lang) = APP_STATE.with(|c| {
-                        if let Some(st) = c.borrow_mut().as_mut() {
-                            let save_dir = if dir.trim().is_empty() {
-                                None
-                            } else {
-                                Some(PathBuf::from(dir.trim()))
-                            };
-                            let fname = if name.trim().is_empty() {
-                                None
-                            } else {
-                                Some(name.trim().to_string())
-                            };
-                            let res = st.manager.add_batch_with_headers(
-                                &url,
-                                &extra_headers,
-                                save_dir,
-                                fname,
-                                threads,
-                            );
-                            st.snapshot = st.manager.snapshot();
-                            (
-                                res.iter().any(|r| r.is_ok()),
-                                st.snapshot.config.language,
-                            )
-                        } else {
-                            (false, Language::ZhCn)
-                        }
-                    });
-                    if ok {
-                        let _ = DestroyWindow(hwnd);
-                    } else {
-                        let s = tr(lang);
-                        let msg_w = to_wide(s.msg_invalid_url);
-                        let title_w = to_wide(s.app_name);
-                        let _ = MessageBoxW(
-                            Some(hwnd),
-                            PCWSTR(msg_w.as_ptr()),
-                            PCWSTR(title_w.as_ptr()),
-                            MB_OK | MB_ICONWARNING,
-                        );
-                    }
-                    return LRESULT(0);
-                }
-                ID_ADD_CANCEL | CMD_IDCANCEL => {
-                    let _ = DestroyWindow(hwnd);
-                    return LRESULT(0);
-                }
-                _ => {}
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            APP_STATE.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    st.add_hwnd = None;
-                    if let Some(f) = st.add_font.take() {
-                        let _ = DeleteObject(HGDIOBJ(f.0));
-                    }
-                    let _ = EnableWindow(st.hwnd, true);
-                    let _ = SetForegroundWindow(st.hwnd);
-                    let _ = InvalidateRect(Some(st.hwnd), None, false);
-                }
-            });
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
+    let vk = msg.wParam.0 as u16;
+    let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
 
-unsafe extern "system" fn update_url_modal_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if let Some(res) = handle_modal_theme_msg(hwnd, msg, wparam, lparam) {
-        return res;
+    if ctrl && vk == b'A' as u16 {
+        let focused = GetFocus();
+        let is_our_edit = APP_STATE.with(|c| {
+            c.borrow()
+                .as_ref()
+                .is_some_and(|st| st.active_edits.iter().any(|e| e.hwnd == focused))
+        });
+        if is_our_edit {
+            SendMessageW(focused, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            return true;
+        }
     }
-    match msg {
-        WM_COMMAND => {
-            let id = wparam.0 & 0xFFFF;
-            match id {
-                ID_UPD_OK | CMD_IDOK => {
-                    let raw = get_control_text(hwnd, ID_UPD_URL);
-                    let ok = APP_STATE.with(|c| {
-                        if let Some(st) = c.borrow_mut().as_mut() {
-                            if let Some(tid) = st.update_url_task_id {
-                                let res = st.manager.update_task_url(tid, &raw).is_ok();
-                                st.snapshot = st.manager.snapshot();
-                                return res;
-                            }
-                        }
-                        false
-                    });
-                    if ok {
-                        let _ = DestroyWindow(hwnd);
-                    }
-                    return LRESULT(0);
-                }
-                ID_UPD_CANCEL | CMD_IDCANCEL => {
-                    let _ = DestroyWindow(hwnd);
-                    return LRESULT(0);
-                }
-                _ => {}
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            APP_STATE.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    st.update_url_hwnd = None;
-                    st.update_url_task_id = None;
-                    if let Some(f) = st.update_url_font.take() {
-                        let _ = DeleteObject(HGDIOBJ(f.0));
-                    }
-                    let _ = EnableWindow(st.hwnd, true);
-                    let _ = SetForegroundWindow(st.hwnd);
-                    let _ = InvalidateRect(Some(st.hwnd), None, false);
-                }
-            });
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
 
-unsafe extern "system" fn settings_modal_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if let Some(res) = handle_modal_theme_msg(hwnd, msg, wparam, lparam) {
-        return res;
-    }
-    match msg {
-        WM_COMMAND => {
-            let id = wparam.0 & 0xFFFF;
-            match id {
-                ID_SET_BROWSE => {
-                    if let Some(dir) = pick_folder_windows(hwnd) {
-                        if let Ok(ch) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                            Some(hwnd),
-                            ID_SET_DIR as i32,
-                        ) {
-                            let w = to_wide(&dir.to_string_lossy());
-                            let _ = SetWindowTextW(ch, PCWSTR(w.as_ptr()));
-                        }
-                    }
-                    return LRESULT(0);
-                }
-                ID_SET_OK | CMD_IDOK => {
-                    let dir = get_control_text(hwnd, ID_SET_DIR);
-                    let threads = get_control_text(hwnd, ID_SET_THREADS)
-                        .trim()
-                        .parse::<usize>()
-                        .ok();
-                    let conc = get_control_text(hwnd, ID_SET_CONCURRENT)
-                        .trim()
-                        .parse::<usize>()
-                        .ok();
-                    let speed_kb = get_control_text(hwnd, ID_SET_SPEED)
-                        .trim()
-                        .parse::<u64>()
-                        .ok();
-                    let proxy = get_control_text(hwnd, ID_SET_PROXY);
-                    let is_theme_light = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                        Some(hwnd),
-                        ID_SET_THEME_LIGHT as i32,
-                    )
-                    .map(|ch| {
-                        SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1
-                    })
-                    .unwrap_or(false);
-                    let is_theme_dark = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                        Some(hwnd),
-                        ID_SET_THEME_DARK as i32,
-                    )
-                    .map(|ch| {
-                        SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1
-                    })
-                    .unwrap_or(false);
-                    let is_close_min = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                        Some(hwnd),
-                        ID_SET_CLOSE_MIN as i32,
-                    )
-                    .map(|ch| {
-                        SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1
-                    })
-                    .unwrap_or(true);
-                    let is_en = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
-                        Some(hwnd),
-                        ID_SET_EN as i32,
-                    )
-                    .map(|ch| {
-                        SendMessageW(ch, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1
-                    })
-                    .unwrap_or(false);
-
-                    APP_STATE.with(|c| {
-                        if let Some(st) = c.borrow_mut().as_mut() {
-                            let mut cfg = st.manager.config();
-                            if !dir.trim().is_empty() {
-                                cfg.default_dir = PathBuf::from(dir.trim());
-                            }
-                            if let Some(t) = threads {
-                                cfg.default_connections = t.clamp(1, 32);
-                            }
-                            if let Some(cc) = conc {
-                                cfg.max_concurrent_tasks = cc.clamp(1, 16);
-                            }
-                            if let Some(kb) = speed_kb {
-                                cfg.speed_limit_bps = kb.saturating_mul(1024);
-                            }
-                            cfg.proxy_url = if proxy.trim().is_empty() {
-                                None
-                            } else {
-                                Some(proxy.trim().to_string())
-                            };
-                            cfg.theme = if is_theme_light {
-                                ThemeMode::Light
-                            } else if is_theme_dark {
-                                ThemeMode::Dark
-                            } else {
-                                ThemeMode::System
-                            };
-                            cfg.minimize_to_tray = is_close_min;
-                            cfg.language = if is_en { Language::EnUs } else { Language::ZhCn };
-                            st.dark_mode = resolve_dark_mode(cfg.theme);
-                            apply_window_theme(st.hwnd, st.dark_mode);
-                            let _ = st.manager.update_config(cfg);
-                            st.snapshot = st.manager.snapshot();
-                        }
-                    });
-                    let _ = DestroyWindow(hwnd);
-                    return LRESULT(0);
-                }
-                ID_SET_CANCEL | CMD_IDCANCEL => {
-                    let _ = DestroyWindow(hwnd);
-                    return LRESULT(0);
-                }
-                _ => {}
+    if vk == VK_ESCAPE.0 {
+        let state_flag = APP_STATE.with(|c| {
+            let b = c.borrow();
+            let Some(st) = b.as_ref() else { return 0u8 };
+            if st.alert.is_some() {
+                1
+            } else if st.overlay.is_some() {
+                2
+            } else if st.view == ActiveView::Settings {
+                3
+            } else {
+                0
             }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+        });
+        match state_flag {
+            1 => {
+                dismiss_alert_overlay(main_hwnd, false);
+                return true;
+            }
+            2 => {
+                close_overlay(main_hwnd);
+                return true;
+            }
+            3 => {
+                close_settings_view(main_hwnd);
+                return true;
+            }
+            _ => {}
         }
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            APP_STATE.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    st.settings_hwnd = None;
-                    if let Some(f) = st.settings_font.take() {
-                        let _ = DeleteObject(HGDIOBJ(f.0));
-                    }
-                    let _ = EnableWindow(st.hwnd, true);
-                    let _ = SetForegroundWindow(st.hwnd);
-                    let _ = InvalidateRect(Some(st.hwnd), None, false);
-                }
-            });
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+
+    if vk == VK_TAB.0 {
+        let focused = GetFocus();
+        let next_ed = APP_STATE.with(|c| {
+            let b = c.borrow();
+            let st = b.as_ref()?;
+            if st.alert.is_some() || st.active_edits.is_empty() {
+                return None;
+            }
+            let len = st.active_edits.len();
+            let cur = st.active_edits.iter().position(|e| e.hwnd == focused);
+            let idx = match cur {
+                Some(i) if shift => (i + len - 1) % len,
+                Some(i) => (i + 1) % len,
+                None => 0,
+            };
+            Some(st.active_edits[idx].hwnd)
+        });
+        if let Some(ed) = next_ed {
+            let _ = SetFocus(Some(ed));
+            return true;
+        }
+    }
+
+    if vk == VK_RETURN.0 {
+        let focused = GetFocus();
+        let action = APP_STATE.with(|c| {
+            let b = c.borrow();
+            let st = b.as_ref()?;
+            if let Some(ref a) = st.alert {
+                return Some((1u8, if a.default_confirm { 1usize } else { 0usize }));
+            }
+            if st
+                .active_edits
+                .iter()
+                .any(|e| e.hwnd == focused && e.multiline)
+            {
+                return None; // let Enter insert newline inside multiline URL/Headers edit
+            }
+            match st.overlay {
+                Some(OverlayKind::Add) => Some((2u8, ID_ADD_OK)),
+                Some(OverlayKind::UpdateUrl(_)) => Some((2u8, ID_UPD_OK)),
+                None if st.view == ActiveView::Settings => Some((2u8, ID_SET_OK)),
+                None => None,
+            }
+        });
+        match action {
+            Some((1, ok)) => {
+                dismiss_alert_overlay(main_hwnd, ok == 1);
+                return true;
+            }
+            Some((2, btn_id)) => {
+                handle_form_button(main_hwnd, btn_id);
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    false
 }
 
 unsafe fn load_app_icon(hinst: HINSTANCE, cx: i32, cy: i32) -> HICON {
@@ -2984,31 +4003,9 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         };
         RegisterClassExW(&main_cls);
 
-        let bg_btnface = HBRUSH(
-            (windows::Win32::Graphics::Gdi::COLOR_BTNFACE.0 + 1) as *mut std::ffi::c_void,
-        );
-        for (cls_name, proc_fn) in [
-            (
-                w!("BoltAddModalClass"),
-                add_modal_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-            ),
-            (w!("BoltSettingsModalClass"), settings_modal_proc),
-            (w!("BoltUpdateUrlModalClass"), update_url_modal_proc),
-        ] {
-            let cls = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(proc_fn),
-                hInstance: hinstance,
-                hCursor: cursor,
-                hIcon: icon_big,
-                hIconSm: icon_small,
-                hbrBackground: bg_btnface,
-                lpszClassName: cls_name,
-                ..Default::default()
-            };
-            RegisterClassExW(&cls);
-        }
-
+        let sys_dpi = GetDpiForSystem().max(96);
+        let init_w = scale(940, sys_dpi);
+        let init_h = scale(620, sys_dpi);
         let hwnd = CreateWindowExW(
             Default::default(),
             w!("BoltDLMainWindow"),
@@ -3016,8 +4013,8 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            920,
-            600,
+            init_w,
+            init_h,
             None,
             None,
             Some(hinstance),
@@ -3031,35 +4028,43 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         DragAcceptFiles(hwnd, true);
         setup_tray_icon(hwnd, icon_small, "BoltDL");
 
-        let modal_light_bg = CreateSolidBrush(rgb(246, 248, 251));
-        let modal_light_edit = CreateSolidBrush(rgb(255, 255, 255));
-        let modal_dark_bg = CreateSolidBrush(rgb(30, 32, 38));
-        let modal_dark_edit = CreateSolidBrush(rgb(40, 43, 52));
+        let light_pal = Palette::for_theme(false);
+        let dark_pal = Palette::for_theme(true);
+        let edit_light_brush = CreateSolidBrush(light_pal.input_bg);
+        let edit_dark_brush = CreateSolidBrush(dark_pal.input_bg);
         let startup_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
+        let init_form = SettingsFormState {
+            theme: snap.config.theme,
+            minimize_to_tray: snap.config.minimize_to_tray,
+            language: snap.config.language,
+        };
         APP_STATE.with(|c| {
             *c.borrow_mut() = Some(WinAppState {
                 manager: manager.clone(),
-                hwnd,
                 app_icon: icon_small,
+                view: ActiveView::Tasks,
                 filter: FilterTab::All,
                 scroll_y: 0,
                 max_scroll_y: 0,
+                settings_scroll_y: 0,
+                settings_max_scroll_y: 0,
                 snapshot: snap,
                 hits: Vec::new(),
+                hovered_hit: None,
+                tracking_mouse: false,
                 cards: Vec::new(),
                 dark_mode,
                 startup_ms,
-                add_hwnd: None,
-                add_font: None,
-                settings_hwnd: None,
-                settings_font: None,
-                update_url_hwnd: None,
-                update_url_font: None,
-                update_url_task_id: None,
-                modal_light_bg,
-                modal_light_edit,
-                modal_dark_bg,
-                modal_dark_edit,
+                overlay: None,
+                overlay_card_rect: None,
+                alert: None,
+                alert_card_rect: None,
+                active_edits: Vec::new(),
+                edit_font: None,
+                focused_edit: None,
+                settings_form: init_form,
+                edit_light_brush,
+                edit_dark_brush,
                 last_tray_tip: "BoltDL".to_string(),
             });
         });
@@ -3086,24 +4091,15 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
-            let active_modal = APP_STATE.with(|c| {
-                c.borrow()
-                    .as_ref()
-                    .and_then(|st| st.add_hwnd.or(st.settings_hwnd).or(st.update_url_hwnd))
-            });
-            if let Some(modal) = active_modal {
-                if IsDialogMessageW(modal, &msg).as_bool() {
-                    continue;
-                }
+            if handle_form_key_event(hwnd, &msg) {
+                continue;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        let _ = DeleteObject(HGDIOBJ(modal_light_bg.0));
-        let _ = DeleteObject(HGDIOBJ(modal_light_edit.0));
-        let _ = DeleteObject(HGDIOBJ(modal_dark_bg.0));
-        let _ = DeleteObject(HGDIOBJ(modal_dark_edit.0));
+        let _ = DeleteObject(HGDIOBJ(edit_light_brush.0));
+        let _ = DeleteObject(HGDIOBJ(edit_dark_brush.0));
         CoUninitialize();
     }
 }

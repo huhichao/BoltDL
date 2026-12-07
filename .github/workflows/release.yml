@@ -36,7 +36,7 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           ./scripts/package-macos-dmg.sh \
             --bin "target/${{ matrix.target }}/release/boltdl" \
-            --version "${VERSION:-0.1.0}" \
+            --version "${VERSION:-0.2.0}" \
             --out "dist/BoltDL-macos-${{ matrix.arch }}.dmg"
           tar -C "target/${{ matrix.target }}/release" -czf "dist/boltdl-cli-macos-${{ matrix.arch }}.tar.gz" boltdl-cli
       - uses: actions/upload-artifact@v4

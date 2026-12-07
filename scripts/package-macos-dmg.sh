@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="BoltDL"
 BUNDLE_ID="com.boltdl.desktop"
 BIN_PATH="$ROOT_DIR/target/release/boltdl"
-VERSION="0.1.0"
+VERSION="0.2.0"
 OUT_DMG="$ROOT_DIR/target/release/BoltDL.dmg"
 
 while [[ $# -gt 0 ]]; do

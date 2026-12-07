@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "boltdl-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "boltdl-core",
  "tokio",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "boltdl-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "reqwest",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "boltdl-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "block2",
  "boltdl-core",

@@ -80,6 +80,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -87,6 +89,36 @@ jobs:
       - name: Generate SHA-256 checksums
         working-directory: release-assets
         run: sha256sum * > SHA256SUMS.txt
+      - name: Extract Release Notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'EOF'
+          import os, re, subprocess
+
+          tag = os.environ["TAG"]
+          notes = ""
+          if os.path.isfile("CHANGELOG.md"):
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+              m = re.search(rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+              if m:
+                  notes = m.group(1).strip()
+
+          if not notes:
+              prev = subprocess.run(
+                  ["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+                  capture_output=True, text=True
+              )
+              rev_range = f"{prev.stdout.strip()}..{tag}" if prev.returncode == 0 and prev.stdout.strip() else tag
+              log = subprocess.run(
+                  ["git", "log", "--no-merges", "--pretty=format:- %s (%h)", rev_range],
+                  capture_output=True, text=True
+              ).stdout.strip()
+              notes = f"### Changes\n\n{log}" if log else f"Release {tag}"
+
+          with open("release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes + "\n")
+          EOF
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -94,8 +126,9 @@ jobs:
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
           else
             gh release create "$TAG" release-assets/* \
               --title "BoltDL $TAG" \
-              --generate-notes
+              --notes-file release-notes.md
           fi

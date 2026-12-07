@@ -43,6 +43,12 @@ impl StateStore {
         self.path.is_some()
     }
 
+    pub fn data_dir(&self) -> Option<PathBuf> {
+        self.path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    }
+
     pub fn load(&self) -> PersistedState {
         let Some(ref path) = self.path else {
             return PersistedState::default();

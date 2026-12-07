@@ -5,17 +5,19 @@ pub mod probe;
 pub mod scheduler;
 pub mod storage;
 pub mod store;
+pub mod torrent;
 
 pub use engine::{CloseDecision, DownloadManager};
 pub use i18n::{
     format_bytes, format_eta, format_speed, theme_button_label, tr, Language, Strings,
 };
 pub use model::{
-    AppConfig, CoreError, CoreResult, DownloadRequest, DownloadTask, EngineEvent, EngineSnapshot,
-    SegmentProgress, TaskId, TaskStatus, ThemeMode,
+    AppConfig, BtPhase, CoreError, CoreResult, DownloadRequest, DownloadTask, EngineEvent,
+    EngineSnapshot, SegmentProgress, TaskId, TaskKind, TaskStatus, ThemeMode,
 };
 pub use probe::{
-    extract_clipboard_download_text, parse_curl_command, parse_download_inputs, parse_header_lines,
-    upsert_header,
+    decode_special_link, extract_clipboard_download_text, is_local_torrent_file,
+    parse_curl_command, parse_download_inputs, parse_header_lines, resolve_download_input,
+    upsert_header, ResolvedInput,
 };
 pub use storage::{compute_sha256, default_data_dir, default_downloads_dir};

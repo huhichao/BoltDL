@@ -1,5 +1,5 @@
 use boltdl_core::{
-    default_downloads_dir, format_bytes, format_eta, format_speed, tr, upsert_header,
+    default_downloads_dir, format_bytes, format_eta, format_speed, tr, upsert_header, BtPhase,
     DownloadManager, DownloadRequest, EngineEvent, Language, TaskId,
 };
 use std::io::{self, IsTerminal, Write};
@@ -12,7 +12,7 @@ fn print_usage(lang: Language) {
             println!("BoltDL v{} — 极速轻量纯 Rust 命令行下载器", env!("CARGO_PKG_VERSION"));
             println!();
             println!("用法:");
-            println!("  boltdl-cli <URL...> [选项]");
+            println!("  boltdl-cli <URL | magnet:? | thunder:// | file.torrent ...> [选项]");
             println!();
             println!("选项:");
             println!("  -d, -o, --output-dir <目录>    保存目录（默认: ~/Downloads）");
@@ -37,7 +37,7 @@ fn print_usage(lang: Language) {
             );
             println!();
             println!("Usage:");
-            println!("  boltdl-cli <URL...> [OPTIONS]");
+            println!("  boltdl-cli <URL | magnet:? | thunder:// | file.torrent ...> [OPTIONS]");
             println!();
             println!("Options:");
             println!("  -d, -o, --output-dir <DIR>     Save directory (default: ~/Downloads)");
@@ -310,17 +310,45 @@ fn main() {
                                         .total_size
                                         .map(format_bytes)
                                         .unwrap_or_else(|| s.unit_unknown_size.to_string());
-                                    print!(
-                                        "\r  {:.1}% | {} / {} | {} | {} {} | {} {}   ",
-                                        pct,
-                                        format_bytes(task.downloaded_bytes),
-                                        total_str,
-                                        format_speed(task.speed_bps),
-                                        s.unit_eta_prefix,
-                                        format_eta(task.eta_secs, lang),
-                                        task.active_workers.max(1),
-                                        s.unit_threads,
-                                    );
+                                    if task.is_torrent() {
+                                        let tail = match task.bt_phase {
+                                            BtPhase::ResolvingMetadata => {
+                                                s.msg_searching_peers.to_string()
+                                            }
+                                            BtPhase::CheckingFiles => {
+                                                s.status_checking_files.to_string()
+                                            }
+                                            _ if task.peers_connected > 0 => {
+                                                format!("{} {}", task.peers_connected, s.unit_peers)
+                                            }
+                                            _ => format!(
+                                                "0 {} ({})",
+                                                s.unit_peers, s.msg_searching_peers
+                                            ),
+                                        };
+                                        print!(
+                                            "\r  [BT] {:.1}% | {} / {} | {} | {} {} | {}   ",
+                                            pct,
+                                            format_bytes(task.downloaded_bytes),
+                                            total_str,
+                                            format_speed(task.speed_bps),
+                                            s.unit_eta_prefix,
+                                            format_eta(task.eta_secs, lang),
+                                            tail,
+                                        );
+                                    } else {
+                                        print!(
+                                            "\r  {:.1}% | {} / {} | {} | {} {} | {} {}   ",
+                                            pct,
+                                            format_bytes(task.downloaded_bytes),
+                                            total_str,
+                                            format_speed(task.speed_bps),
+                                            s.unit_eta_prefix,
+                                            format_eta(task.eta_secs, lang),
+                                            task.active_workers.max(1),
+                                            s.unit_threads,
+                                        );
+                                    }
                                     let _ = io::stdout().flush();
                                 }
                             } else {
@@ -353,7 +381,7 @@ fn main() {
                                         task.final_path.display()
                                     );
                                 }
-                                if compute_hash {
+                                if compute_hash && !task.is_directory {
                                     match mgr.verify_sha256_async(done_id).await {
                                         Ok(hash) => {
                                             if !quiet {

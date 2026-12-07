@@ -4,7 +4,7 @@ use reqwest::header::{
     CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE, RETRY_AFTER,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use url::Url;
 
 #[derive(Debug, Clone)]
@@ -198,6 +198,243 @@ pub fn status_error(resp: &Response) -> CoreError {
         url: resp.url().to_string(),
         retry_after_secs,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedInput {
+    Http(Url),
+    Magnet {
+        uri: String,
+        display_name: Option<String>,
+        info_hash: String,
+    },
+    TorrentFile {
+        path: PathBuf,
+        display_name: String,
+    },
+}
+
+/// Decodes proprietary wrapper links (`thunder://`, `qqdl://`, `flashget://`) into their
+/// underlying URL (e.g. `http://`, `https://`, `magnet:?...`).
+/// Returns `Ok(None)` if `raw` does not use a known wrapper scheme.
+pub fn decode_special_link(raw: &str) -> Result<Option<String>, String> {
+    let mut current = raw.trim().to_string();
+    let mut decoded_any = false;
+
+    for _ in 0..3 {
+        let lower = current.to_ascii_lowercase();
+        if lower.starts_with("thunder://") {
+            let payload = &current["thunder://".len()..];
+            let bytes = base64_decode_lenient(payload)
+                .ok_or_else(|| "Invalid Base64 in thunder:// link".to_string())?;
+            let text = bytes_to_url_string(&bytes);
+            let stripped = text
+                .trim()
+                .strip_prefix("AA")
+                .and_then(|s| s.strip_suffix("ZZ"))
+                .unwrap_or_else(|| text.trim());
+            if stripped.is_empty() {
+                return Err("Empty payload in thunder:// link".to_string());
+            }
+            current = stripped.to_string();
+            decoded_any = true;
+        } else if lower.starts_with("qqdl://") {
+            let payload = &current["qqdl://".len()..];
+            let bytes = base64_decode_lenient(payload)
+                .ok_or_else(|| "Invalid Base64 in qqdl:// link".to_string())?;
+            let text = bytes_to_url_string(&bytes);
+            let stripped = text.trim();
+            if stripped.is_empty() {
+                return Err("Empty payload in qqdl:// link".to_string());
+            }
+            current = stripped.to_string();
+            decoded_any = true;
+        } else if lower.starts_with("flashget://") {
+            let rest = &current["flashget://".len()..];
+            let payload = rest.split('&').next().unwrap_or(rest);
+            let bytes = base64_decode_lenient(payload)
+                .ok_or_else(|| "Invalid Base64 in flashget:// link".to_string())?;
+            let text = bytes_to_url_string(&bytes);
+            let stripped = text
+                .trim()
+                .strip_prefix("[FLASHGET]")
+                .and_then(|s| s.strip_suffix("[FLASHGET]"))
+                .unwrap_or_else(|| text.trim());
+            if stripped.is_empty() {
+                return Err("Empty payload in flashget:// link".to_string());
+            }
+            current = stripped.to_string();
+            decoded_any = true;
+        } else {
+            break;
+        }
+    }
+
+    if decoded_any {
+        Ok(Some(current))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Resolves any user download input (`http(s)://`, `magnet:?`, `thunder://`, `qqdl://`,
+/// `flashget://`, `file://.../*.torrent`, or a local `.torrent` path) into a normalized target.
+pub fn resolve_download_input(raw: &str) -> CoreResult<ResolvedInput> {
+    let trimmed = strip_matching_quotes(raw.trim());
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidUrl("Empty download input".to_string()));
+    }
+
+    let (effective, from_special) = match decode_special_link(trimmed) {
+        Ok(Some(decoded)) => (decoded, true),
+        Ok(None) => (trimmed.to_string(), false),
+        Err(e) => return Err(CoreError::InvalidUrl(e)),
+    };
+
+    let eff_trim = strip_matching_quotes(effective.trim());
+    let lower = eff_trim.to_ascii_lowercase();
+
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let parsed = validate_http_url(eff_trim)?;
+        return Ok(ResolvedInput::Http(parsed));
+    }
+
+    if lower.starts_with("magnet:") {
+        let magnet = librqbit::Magnet::parse(eff_trim)
+            .map_err(|e| CoreError::InvalidUrl(format!("Invalid magnet link: {e}")))?;
+        let id20 = magnet.as_id20().ok_or_else(|| {
+            CoreError::InvalidUrl(
+                "Magnet link is missing a valid BitTorrent v1 info-hash (xt=urn:btih:...)".to_string(),
+            )
+        })?;
+        let info_hash = id20.as_string();
+        let display_name = magnet
+            .name
+            .as_deref()
+            .map(|n| percent_decode(&n.replace('+', " ")))
+            .map(|n| sanitize_filename(&n))
+            .filter(|n| !n.is_empty() && n != "download.bin");
+        return Ok(ResolvedInput::Magnet {
+            uri: eff_trim.to_string(),
+            display_name,
+            info_hash,
+        });
+    }
+
+    if lower.starts_with("file://") {
+        if let Ok(file_url) = Url::parse(eff_trim) {
+            if let Ok(path) = file_url.to_file_path() {
+                if is_local_torrent_file(&path) {
+                    let display_name = torrent_display_name_from_path(&path);
+                    return Ok(ResolvedInput::TorrentFile { path, display_name });
+                }
+            }
+        }
+    }
+
+    let as_path = Path::new(eff_trim);
+    if is_local_torrent_file(as_path) {
+        let display_name = torrent_display_name_from_path(as_path);
+        return Ok(ResolvedInput::TorrentFile {
+            path: as_path.to_path_buf(),
+            display_name,
+        });
+    }
+
+    if let Some((scheme, _)) = eff_trim.split_once("://") {
+        if from_special {
+            return Err(CoreError::InvalidUrl(format!(
+                "Decoded link uses unsupported protocol '{scheme}://' (supported: http/https/magnet)"
+            )));
+        }
+        return Err(CoreError::InvalidUrl(format!(
+            "Unsupported protocol '{scheme}://' (supported: http://, https://, magnet:?, thunder://, .torrent)"
+        )));
+    }
+
+    Err(CoreError::InvalidUrl(
+        "Only http://, https://, magnet:?, thunder://, qqdl://, flashget:// links or .torrent files are supported".to_string(),
+    ))
+}
+
+pub fn is_local_torrent_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("torrent"))
+        && path.is_file()
+}
+
+fn torrent_display_name_from_path(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(sanitize_filename)
+        .filter(|s| !s.is_empty() && s != "download.bin")
+        .unwrap_or_else(|| "torrent".to_string())
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn bytes_to_url_string(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => {
+            // Preserve legacy non-UTF-8 (e.g. GBK) bytes in thunder:// URLs as percent-encoding.
+            let mut out = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                if b.is_ascii() {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+            out
+        }
+    }
+}
+
+fn base64_decode_lenient(input: &str) -> Option<Vec<u8>> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' => vals.push(b - b'A'),
+            b'a'..=b'z' => vals.push(b - b'a' + 26),
+            b'0'..=b'9' => vals.push(b - b'0' + 52),
+            b'+' | b'-' => vals.push(62),
+            b'/' | b'_' => vals.push(63),
+            b'=' | b' ' | b'\t' | b'\r' | b'\n' => {}
+            _ => return None,
+        }
+    }
+    if vals.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    let mut chunks = vals.chunks_exact(4);
+    for c in &mut chunks {
+        out.push((c[0] << 2) | (c[1] >> 4));
+        out.push((c[1] << 4) | (c[2] >> 2));
+        out.push((c[2] << 6) | c[3]);
+    }
+    let rem = chunks.remainder();
+    match rem.len() {
+        2 => {
+            out.push((rem[0] << 2) | (rem[1] >> 4));
+        }
+        3 => {
+            out.push((rem[0] << 2) | (rem[1] >> 4));
+            out.push((rem[1] << 4) | (rem[2] >> 2));
+        }
+        _ => {}
+    }
+    Some(out)
 }
 
 pub fn validate_http_url(raw_url: &str) -> CoreResult<Url> {
@@ -648,7 +885,8 @@ pub fn parse_download_inputs(
         .collect()
 }
 
-/// Extracts clipboard/dragged content if it contains either `curl ...` or `http(s)://...` links.
+/// Extracts clipboard/dragged content if it contains `curl ...`, `http(s)://`, `magnet:?`,
+/// `thunder://`, `qqdl://`, `flashget://` links, or local `.torrent` file paths.
 pub fn extract_clipboard_download_text(raw: &str) -> Option<String> {
     if parse_curl_command(raw).is_some() {
         return Some(raw.trim().to_string());
@@ -656,17 +894,41 @@ pub fn extract_clipboard_download_text(raw: &str) -> Option<String> {
     let valid: Vec<&str> = raw
         .lines()
         .map(str::trim)
-        .filter(|l| {
-            l.starts_with("http://")
-                || l.starts_with("https://")
-                || parse_curl_command(l).is_some()
-        })
+        .filter(|l| is_supported_download_line(l))
         .collect();
     if valid.is_empty() {
         None
     } else {
         Some(valid.join("\n"))
     }
+}
+
+pub fn is_supported_download_line(line: &str) -> bool {
+    let trimmed = strip_matching_quotes(line.trim());
+    if trimmed.is_empty() {
+        return false;
+    }
+    if parse_curl_command(trimmed).is_some() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("magnet:")
+        || lower.starts_with("thunder://")
+        || lower.starts_with("qqdl://")
+        || lower.starts_with("flashget://")
+    {
+        return true;
+    }
+    if lower.starts_with("file://") {
+        if let Ok(u) = Url::parse(trimmed) {
+            if let Ok(p) = u.to_file_path() {
+                return is_local_torrent_file(&p);
+            }
+        }
+    }
+    is_local_torrent_file(Path::new(trimmed))
 }
 
 fn unfold_line_continuations(raw: &str) -> String {
@@ -849,5 +1111,47 @@ mod tests {
             .headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("user-agent") && v == "Mozilla/5.0 TestBrowser"));
+    }
+
+    #[test]
+    fn test_decode_thunder_qqdl_flashget_links() {
+        let http_orig = "https://example.com/files/archive.zip?token=123";
+        let thunder = format!("thunder://{}", base64_encode(format!("AA{http_orig}ZZ").as_bytes()));
+        assert_eq!(decode_special_link(&thunder).unwrap().as_deref(), Some(http_orig));
+        assert!(matches!(resolve_download_input(&thunder).unwrap(), ResolvedInput::Http(u) if u.as_str() == http_orig));
+
+        let qqdl = format!("qqdl://{}", base64_encode(http_orig.as_bytes()));
+        assert_eq!(decode_special_link(&qqdl).unwrap().as_deref(), Some(http_orig));
+
+        let flashget = format!(
+            "flashget://{}&12345",
+            base64_encode(format!("[FLASHGET]{http_orig}[FLASHGET]").as_bytes())
+        );
+        assert_eq!(decode_special_link(&flashget).unwrap().as_deref(), Some(http_orig));
+
+        // Thunder wrapping a magnet link resolves directly to ResolvedInput::Magnet!
+        let magnet = "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862&dn=Ubuntu+ISO";
+        let thunder_magnet = format!("thunder://{}", base64_encode(format!("AA{magnet}ZZ").as_bytes()));
+        match resolve_download_input(&thunder_magnet).unwrap() {
+            ResolvedInput::Magnet { uri, display_name, info_hash } => {
+                assert_eq!(uri, magnet);
+                assert_eq!(display_name.as_deref(), Some("Ubuntu ISO"));
+                assert_eq!(info_hash, "cab507494d02ebb1178b38f2e9d7be299c86b862");
+            }
+            other => panic!("expected Magnet, got {other:?}"),
+        }
+
+        // Unsupported ed2k inside thunder:// gives clear diagnostic
+        let ed2k = "ed2k://|file|movie.mkv|12345|abcdef|/";
+        let thunder_ed2k = format!("thunder://{}", base64_encode(format!("AA{ed2k}ZZ").as_bytes()));
+        let err = resolve_download_input(&thunder_ed2k).unwrap_err().to_string();
+        assert!(err.contains("ed2k://"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_clipboard_extracts_magnet_and_thunder() {
+        let clip = "hello\nmagnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862\nthunder://QUFodHRwczovL2V4YW1wbGUuY29tL2EuenlwWlo=\nnot a link";
+        let extracted = extract_clipboard_download_text(clip).expect("should match");
+        assert_eq!(extracted.lines().count(), 2);
     }
 }

@@ -1,10 +1,10 @@
 use crate::platform::{
-    extract_http_urls, open_file, reveal_task_in_folder, truncate_middle, FilterTab,
+    extract_http_urls, format_task_meta, format_task_right_status, open_file,
+    reveal_task_in_folder, truncate_middle, FilterTab,
 };
 use boltdl_core::{
-    format_bytes, format_eta, format_speed, parse_header_lines, theme_button_label, tr,
-    CloseDecision, DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId,
-    TaskStatus, ThemeMode,
+    format_speed, parse_header_lines, theme_button_label, tr, CloseDecision, DownloadManager,
+    DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus, ThemeMode,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
@@ -16,8 +16,9 @@ use objc2_app_kit::{
     NSBezelStyle, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
     NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName,
-    NSMenu, NSMenuItem, NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeString,
-    NSPasteboardTypeURL, NSRunningApplication, NSScrollView, NSStatusBar, NSStatusItem,
+    NSMenu, NSMenuItem, NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeFileURL,
+    NSPasteboardTypeString, NSPasteboardTypeURL, NSRunningApplication, NSScrollView, NSStatusBar,
+    NSStatusItem,
     NSStringDrawing, NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
     NSWindowTitleVisibility,
@@ -184,6 +185,24 @@ fn copy_to_pasteboard(text: &str) {
 }
 
 fn read_pasteboard_download(pb: &NSPasteboard) -> Option<String> {
+    if let Some(items) = pb.pasteboardItems() {
+        let mut files = Vec::new();
+        for item in items.iter() {
+            if let Some(s) = unsafe { item.stringForType(NSPasteboardTypeFileURL) } {
+                if let Some(u) = extract_http_urls(&s.to_string()) {
+                    files.push(u);
+                }
+            }
+        }
+        if !files.is_empty() {
+            return Some(files.join("\n"));
+        }
+    }
+    if let Some(s) = unsafe { pb.stringForType(NSPasteboardTypeFileURL) } {
+        if let Some(u) = extract_http_urls(&s.to_string()) {
+            return Some(u);
+        }
+    }
     if let Some(s) = unsafe { pb.stringForType(NSPasteboardTypeURL) } {
         if let Some(u) = extract_http_urls(&s.to_string()) {
             return Some(u);
@@ -316,6 +335,7 @@ fn is_effective_dark(mtm: MainThreadMarker) -> bool {
 
 fn badge_color(ext: &str) -> Retained<NSColor> {
     match ext {
+        "BT" => NSColor::colorWithSRGBRed_green_blue_alpha(0.08, 0.72, 0.56, 0.20),
         "ZIP" | "RAR" | "7Z" | "GZ" | "TAR" | "XZ" => {
             NSColor::colorWithSRGBRed_green_blue_alpha(0.88, 0.56, 0.14, 0.18)
         }
@@ -334,6 +354,7 @@ fn badge_color(ext: &str) -> Retained<NSColor> {
 
 fn badge_text_color(ext: &str) -> Retained<NSColor> {
     match ext {
+        "BT" => NSColor::systemTealColor(),
         "ZIP" | "RAR" | "7Z" | "GZ" | "TAR" | "XZ" => NSColor::systemOrangeColor(),
         "DMG" | "PKG" | "ISO" | "EXE" | "MSI" => NSColor::systemBlueColor(),
         "MP4" | "MKV" | "MOV" | "AVI" | "MP3" | "FLAC" => NSColor::systemPurpleColor(),
@@ -935,24 +956,13 @@ define_class!(
                 let content_right = CARD_PAD_X + card_w - 16.0;
                 let content_w = (content_right - content_x).max(160.0);
 
-                let (right_text, right_col) = match &task.status {
-                    TaskStatus::Downloading => (format_speed(task.speed_bps), accent_blue()),
-                    TaskStatus::Probing => (s.status_probing.to_string(), accent_blue()),
-                    TaskStatus::Queued => {
-                        (s.status_queued.to_string(), NSColor::secondaryLabelColor())
-                    }
-                    TaskStatus::Paused => {
-                        (s.status_paused.to_string(), NSColor::systemOrangeColor())
-                    }
-                    TaskStatus::Completed => {
-                        (s.status_completed.to_string(), NSColor::systemGreenColor())
-                    }
-                    TaskStatus::Failed(_) => {
-                        (s.status_failed.to_string(), NSColor::systemRedColor())
-                    }
-                    TaskStatus::Canceled => {
-                        (s.status_canceled.to_string(), NSColor::secondaryLabelColor())
-                    }
+                let right_text = format_task_right_status(task, lang);
+                let right_col = match &task.status {
+                    TaskStatus::Downloading | TaskStatus::Probing => accent_blue(),
+                    TaskStatus::Queued | TaskStatus::Canceled => NSColor::secondaryLabelColor(),
+                    TaskStatus::Paused => NSColor::systemOrangeColor(),
+                    TaskStatus::Completed => NSColor::systemGreenColor(),
+                    TaskStatus::Failed(_) => NSColor::systemRedColor(),
                 };
                 let rsz = measure_text(&right_text, &speed_font);
                 draw_text(
@@ -1023,51 +1033,7 @@ define_class!(
                 }
 
                 let meta_y = if show_segments { y + 66.0 } else { y + 54.0 };
-                let meta_str = match &task.status {
-                    TaskStatus::Failed(err) => truncate_middle(err, 52),
-                    TaskStatus::Completed => {
-                        if let Some(ref h) = task.sha256 {
-                            format!(
-                                "{} · SHA-256: {}…",
-                                format_bytes(task.total_size.unwrap_or(task.downloaded_bytes)),
-                                &h[..h.len().min(12)]
-                            )
-                        } else {
-                            format!(
-                                "{} · 100%",
-                                format_bytes(task.total_size.unwrap_or(task.downloaded_bytes))
-                            )
-                        }
-                    }
-                    _ => {
-                        let total_s = task
-                            .total_size
-                            .map(format_bytes)
-                            .unwrap_or_else(|| s.unit_unknown_size.to_string());
-                        let pct = task.progress_ratio() * 100.0;
-                        let threads =
-                            task.active_workers.max(if task.status.is_active() { 1 } else { 0 });
-                        if threads > 0 {
-                            format!(
-                                "{} / {} · {:.1}% · {} {} · {} {}",
-                                format_bytes(task.downloaded_bytes),
-                                total_s,
-                                pct,
-                                s.unit_eta_prefix,
-                                format_eta(task.eta_secs, lang),
-                                threads,
-                                s.unit_threads
-                            )
-                        } else {
-                            format!(
-                                "{} / {} · {:.1}%",
-                                format_bytes(task.downloaded_bytes),
-                                total_s,
-                                pct
-                            )
-                        }
-                    }
-                };
+                let meta_str = format_task_meta(task, lang, 52);
 
                 let actions: Vec<(&str, CardAction)> = match task.status {
                     TaskStatus::Downloading | TaskStatus::Probing | TaskStatus::Queued => vec![
@@ -1265,7 +1231,7 @@ define_class!(
                     copy_u.setTarget(Some(target));
                     menu.addItem(&copy_u);
 
-                    if !matches!(task.status, TaskStatus::Completed) {
+                    if !matches!(task.status, TaskStatus::Completed) && !task.is_torrent() {
                         let upd = NSMenuItem::initWithTitle_action_keyEquivalent(
                             mtm.alloc(),
                             &ns_str(s.menu_update_url),
@@ -1276,7 +1242,7 @@ define_class!(
                         menu.addItem(&upd);
                     }
 
-                    if matches!(task.status, TaskStatus::Completed) {
+                    if matches!(task.status, TaskStatus::Completed) && !task.is_directory {
                         let sha = NSMenuItem::initWithTitle_action_keyEquivalent(
                             mtm.alloc(),
                             &ns_str(s.menu_copy_sha256),
@@ -1342,8 +1308,13 @@ impl TaskListView {
         view.ivars().delegate_ptr.set(delegate_ptr);
         let _ = view.ivars().on_refresh.set(on_refresh);
         let _ = view.ivars().on_drop_url.set(on_drop_url);
-        let drag_types =
-            unsafe { NSArray::from_slice(&[NSPasteboardTypeURL, NSPasteboardTypeString]) };
+        let drag_types = unsafe {
+            NSArray::from_slice(&[
+                NSPasteboardTypeFileURL,
+                NSPasteboardTypeURL,
+                NSPasteboardTypeString,
+            ])
+        };
         view.registerForDraggedTypes(&drag_types);
         view
     }
@@ -1842,6 +1813,16 @@ define_class!(
         }
 
         // ---------- Modal Handlers ----------
+
+        #[unsafe(method(onAddPickTorrent:))]
+        fn on_add_pick_torrent(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            if let Some(path) = pick_torrent_file(mtm) {
+                if let Some(h) = self.ivars().add_panel.borrow().as_ref() {
+                    h.url_field.setStringValue(&ns_str(&path.to_string_lossy()));
+                }
+            }
+        }
 
         #[unsafe(method(onAddBrowseDir:))]
         fn on_add_browse_dir(&self, _sender: Option<&AnyObject>) {
@@ -2608,6 +2589,21 @@ impl AppDelegate {
         threads_field.setStringValue(&ns_str(&cfg.default_connections.to_string()));
         content.addSubview(&threads_field);
 
+        let torrent_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &ns_str(s.btn_open_torrent),
+                Some(self),
+                Some(sel!(onAddPickTorrent:)),
+                mtm,
+            )
+        };
+        torrent_btn.setFrame(CGRect::new(
+            CGPoint::new(20.0, 20.0),
+            CGSize::new(124.0, 32.0),
+        ));
+        torrent_btn.setBezelStyle(NSBezelStyle::Push);
+        content.addSubview(&torrent_btn);
+
         let cancel_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
                 &ns_str(s.btn_close),
@@ -2930,6 +2926,21 @@ impl AppDelegate {
             lang_zh_btn,
             lang_en_btn,
         });
+    }
+}
+
+fn pick_torrent_file(mtm: MainThreadMarker) -> Option<PathBuf> {
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(false);
+    if panel.runModal() == 1 {
+        panel
+            .URL()
+            .and_then(|u| u.path())
+            .map(|p| PathBuf::from(p.to_string()))
+    } else {
+        None
     }
 }
 

@@ -1,4 +1,7 @@
-use boltdl_core::{extract_clipboard_download_text, DownloadTask, TaskStatus};
+use boltdl_core::{
+    extract_clipboard_download_text, format_bytes, format_eta, format_speed, tr, BtPhase,
+    DownloadTask, Language, TaskStatus,
+};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +152,123 @@ pub fn reveal_task_in_folder(task: &DownloadTask) {
     }
 }
 
+pub fn format_task_right_status(task: &DownloadTask, lang: Language) -> String {
+    let s = tr(lang);
+    match &task.status {
+        TaskStatus::Downloading => format_speed(task.speed_bps),
+        TaskStatus::Probing => {
+            if task.is_torrent() {
+                match task.bt_phase {
+                    BtPhase::ResolvingMetadata => s.status_resolving_meta.to_string(),
+                    BtPhase::CheckingFiles => s.status_checking_files.to_string(),
+                    _ => s.status_probing.to_string(),
+                }
+            } else {
+                s.status_probing.to_string()
+            }
+        }
+        TaskStatus::Queued => s.status_queued.to_string(),
+        TaskStatus::Paused => s.status_paused.to_string(),
+        TaskStatus::Completed => s.status_completed.to_string(),
+        TaskStatus::Failed(_) => s.status_failed.to_string(),
+        TaskStatus::Canceled => s.status_canceled.to_string(),
+    }
+}
+
+pub fn format_task_meta(task: &DownloadTask, lang: Language, max_err_chars: usize) -> String {
+    let s = tr(lang);
+    match &task.status {
+        TaskStatus::Failed(err) => truncate_middle(err, max_err_chars),
+        TaskStatus::Completed => {
+            if let Some(ref h) = task.sha256 {
+                format!(
+                    "{} · SHA-256: {}…",
+                    format_bytes(task.total_size.unwrap_or(task.downloaded_bytes)),
+                    &h[..h.len().min(12)]
+                )
+            } else {
+                format!(
+                    "{} · 100%",
+                    format_bytes(task.total_size.unwrap_or(task.downloaded_bytes))
+                )
+            }
+        }
+        _ => {
+            let total_s = task
+                .total_size
+                .map(format_bytes)
+                .unwrap_or_else(|| s.unit_unknown_size.to_string());
+            let pct = task.progress_ratio() * 100.0;
+
+            if task.is_torrent() {
+                if matches!(task.bt_phase, BtPhase::ResolvingMetadata) {
+                    return format!("P2P · {}", s.msg_searching_peers);
+                }
+                if matches!(task.bt_phase, BtPhase::CheckingFiles) {
+                    return format!(
+                        "{} / {} · {:.1}% · {}",
+                        format_bytes(task.downloaded_bytes),
+                        total_s,
+                        pct,
+                        s.status_checking_files
+                    );
+                }
+                if task.status.is_active() {
+                    if task.peers_connected > 0 {
+                        return format!(
+                            "{} / {} · {:.1}% · {} {} · {} {}",
+                            format_bytes(task.downloaded_bytes),
+                            total_s,
+                            pct,
+                            s.unit_eta_prefix,
+                            format_eta(task.eta_secs, lang),
+                            task.peers_connected,
+                            s.unit_peers
+                        );
+                    }
+                    return format!(
+                        "{} / {} · {:.1}% · 0 {} · {}",
+                        format_bytes(task.downloaded_bytes),
+                        total_s,
+                        pct,
+                        s.unit_peers,
+                        s.msg_searching_peers
+                    );
+                }
+                return format!(
+                    "{} / {} · {:.1}%",
+                    format_bytes(task.downloaded_bytes),
+                    total_s,
+                    pct
+                );
+            }
+
+            let threads = task
+                .active_workers
+                .max(if task.status.is_active() { 1 } else { 0 });
+            if threads > 0 {
+                format!(
+                    "{} / {} · {:.1}% · {} {} · {} {}",
+                    format_bytes(task.downloaded_bytes),
+                    total_s,
+                    pct,
+                    s.unit_eta_prefix,
+                    format_eta(task.eta_secs, lang),
+                    threads,
+                    s.unit_threads
+                )
+            } else {
+                format!(
+                    "{} / {} · {:.1}%",
+                    format_bytes(task.downloaded_bytes),
+                    total_s,
+                    pct
+                )
+            }
+        }
+    }
+}
+
 pub fn truncate_middle(text: &str, max_chars: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max_chars || max_chars < 8 {
@@ -170,6 +290,7 @@ pub fn truncate_middle(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use boltdl_core::TaskKind;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -178,10 +299,12 @@ mod tests {
         let part_path = save_dir.join(format!("{filename}.boltdl.part"));
         DownloadTask {
             id: 1,
+            kind: TaskKind::Http,
             url: "https://example.com/file.zip".to_string(),
             final_url: None,
             filename: filename.to_string(),
             custom_filename: false,
+            is_directory: false,
             headers: Vec::new(),
             save_dir,
             final_path,
@@ -193,6 +316,9 @@ mod tests {
             last_modified: None,
             connections: 4,
             active_workers: 4,
+            peers_connected: 0,
+            peers_seen: 0,
+            bt_phase: BtPhase::None,
             status: TaskStatus::Downloading,
             segments: Vec::new(),
             speed_bps: 0,

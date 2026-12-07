@@ -147,14 +147,35 @@ impl SegmentProgress {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    #[default]
+    Http,
+    Torrent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BtPhase {
+    #[default]
+    None,
+    ResolvingMetadata,
+    CheckingFiles,
+    Downloading,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadTask {
     pub id: TaskId,
+    #[serde(default)]
+    pub kind: TaskKind,
     pub url: String,
     pub final_url: Option<String>,
     pub filename: String,
     #[serde(default)]
     pub custom_filename: bool,
+    #[serde(default)]
+    pub is_directory: bool,
     #[serde(default)]
     pub headers: Vec<(String, String)>,
     pub save_dir: PathBuf,
@@ -167,6 +188,12 @@ pub struct DownloadTask {
     pub last_modified: Option<String>,
     pub connections: usize,
     pub active_workers: usize,
+    #[serde(skip)]
+    pub peers_connected: usize,
+    #[serde(skip)]
+    pub peers_seen: usize,
+    #[serde(skip)]
+    pub bt_phase: BtPhase,
     pub status: TaskStatus,
     pub segments: Vec<SegmentProgress>,
     #[serde(skip)]
@@ -179,6 +206,10 @@ pub struct DownloadTask {
 }
 
 impl DownloadTask {
+    pub fn is_torrent(&self) -> bool {
+        matches!(self.kind, TaskKind::Torrent)
+    }
+
     pub fn progress_ratio(&self) -> f64 {
         match self.total_size {
             Some(total) if total > 0 => {
@@ -195,6 +226,9 @@ impl DownloadTask {
     }
 
     pub fn extension_badge(&self) -> String {
+        if self.is_torrent() {
+            return "BT".to_string();
+        }
         self.filename
             .rsplit('.')
             .next()

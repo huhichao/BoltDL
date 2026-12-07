@@ -1,12 +1,12 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use crate::platform::{
-    extract_http_urls, open_file, reveal_task_in_folder, truncate_middle, FilterTab,
+    extract_http_urls, format_task_meta, format_task_right_status, open_file,
+    reveal_task_in_folder, truncate_middle, FilterTab,
 };
 use boltdl_core::{
-    format_bytes, format_eta, format_speed, parse_header_lines, theme_button_label, tr,
-    CloseDecision, DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId,
-    TaskStatus, ThemeMode,
+    format_speed, parse_header_lines, theme_button_label, tr, CloseDecision, DownloadManager,
+    DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus, ThemeMode,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -44,9 +44,11 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, VK_CONTROL};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, Shell_NotifyIconW, FOS_PICKFOLDERS, NIF_ICON, NIF_MESSAGE,
-    NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH,
+    DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog,
+    Shell_NotifyIconW, FOS_PICKFOLDERS, HDROP, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -60,7 +62,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO,
     MF_SEPARATOR, MF_STRING, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE,
     SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
     WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_GROUP, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
@@ -84,6 +86,7 @@ const ID_ADD_THREADS: usize = 1005;
 const ID_ADD_OK: usize = 1006;
 const ID_ADD_CANCEL: usize = 1007;
 const ID_ADD_HEADERS: usize = 1008;
+const ID_ADD_TORRENT: usize = 1009;
 
 const ID_SET_DIR: usize = 2001;
 const ID_SET_BROWSE: usize = 2002;
@@ -402,6 +405,32 @@ fn get_control_text(parent: HWND, id: usize) -> String {
         let mut buf = vec![0u16; (len + 1) as usize];
         let copied = GetWindowTextW(child, &mut buf);
         String::from_utf16_lossy(&buf[..copied as usize])
+    }
+}
+
+fn pick_torrent_file_windows(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let filters = [
+            COMDLG_FILTERSPEC {
+                pszName: w!("BitTorrent (*.torrent)"),
+                pszSpec: w!("*.torrent"),
+            },
+            COMDLG_FILTERSPEC {
+                pszName: w!("All Files (*.*)"),
+                pszSpec: w!("*.*"),
+            },
+        ];
+        let _ = dialog.SetFileTypes(&filters);
+        let _ = dialog.SetFileTypeIndex(1);
+        if dialog.Show(Some(owner)).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path_str = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void));
+        path_str.map(PathBuf::from)
     }
 }
 
@@ -944,14 +973,13 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     let cright = card_right - scale(16, dpi);
                     let cw = (cright - cx).max(120);
 
-                    let (right_s, right_col) = match &task.status {
-                        TaskStatus::Downloading => (format_speed(task.speed_bps), pal.accent),
-                        TaskStatus::Probing => (s.status_probing.to_string(), pal.accent),
-                        TaskStatus::Queued => (s.status_queued.to_string(), pal.text_muted),
-                        TaskStatus::Paused => (s.status_paused.to_string(), pal.orange),
-                        TaskStatus::Completed => (s.status_completed.to_string(), pal.green),
-                        TaskStatus::Failed(_) => (s.status_failed.to_string(), pal.red),
-                        TaskStatus::Canceled => (s.status_canceled.to_string(), pal.text_muted),
+                    let right_s = format_task_right_status(task, lang);
+                    let right_col = match &task.status {
+                        TaskStatus::Downloading | TaskStatus::Probing => pal.accent,
+                        TaskStatus::Queued | TaskStatus::Canceled => pal.text_muted,
+                        TaskStatus::Paused => pal.orange,
+                        TaskStatus::Completed => pal.green,
+                        TaskStatus::Failed(_) => pal.red,
                     };
                     draw_text_rect(
                         mem_dc,
@@ -1054,52 +1082,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     }
 
                     let meta_y = y + scale(if show_seg { 66 } else { 54 }, dpi);
-                    let meta_str = match &task.status {
-                        TaskStatus::Failed(err) => truncate_middle(err, 48),
-                        TaskStatus::Completed => {
-                            if let Some(ref h) = task.sha256 {
-                                format!(
-                                    "{} · SHA-256: {}…",
-                                    format_bytes(task.total_size.unwrap_or(task.downloaded_bytes)),
-                                    &h[..h.len().min(12)]
-                                )
-                            } else {
-                                format!(
-                                    "{} · 100%",
-                                    format_bytes(task.total_size.unwrap_or(task.downloaded_bytes))
-                                )
-                            }
-                        }
-                        _ => {
-                            let total_s = task
-                                .total_size
-                                .map(format_bytes)
-                                .unwrap_or_else(|| s.unit_unknown_size.to_string());
-                            let pct = task.progress_ratio() * 100.0;
-                            let threads = task
-                                .active_workers
-                                .max(if task.status.is_active() { 1 } else { 0 });
-                            if threads > 0 {
-                                format!(
-                                    "{} / {} · {:.1}% · {} {} · {} {}",
-                                    format_bytes(task.downloaded_bytes),
-                                    total_s,
-                                    pct,
-                                    s.unit_eta_prefix,
-                                    format_eta(task.eta_secs, lang),
-                                    threads,
-                                    s.unit_threads
-                                )
-                            } else {
-                                format!(
-                                    "{} / {} · {:.1}%",
-                                    format_bytes(task.downloaded_bytes),
-                                    total_s,
-                                    pct
-                                )
-                            }
-                        }
-                    };
+                    let meta_str = format_task_meta(task, lang, 48);
 
                     let actions: Vec<(&str, HitAction)> = match task.status {
                         TaskStatus::Downloading | TaskStatus::Probing | TaskStatus::Queued => vec![
@@ -1383,6 +1366,16 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         ID_ADD_THREADS,
     );
 
+    mk(
+        w!("BUTTON"),
+        s.btn_open_torrent,
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        18,
+        316,
+        120,
+        30,
+        ID_ADD_TORRENT,
+    );
     mk(
         w!("BUTTON"),
         s.btn_close,
@@ -2005,10 +1998,10 @@ unsafe fn show_card_context_menu(hwnd: HWND, task_id: TaskId) {
     add_item(CMD_CTX_REVEAL, s.btn_reveal);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     add_item(CMD_CTX_COPY_URL, s.btn_copy_url);
-    if !matches!(task.status, TaskStatus::Completed) {
+    if !matches!(task.status, TaskStatus::Completed) && !task.is_torrent() {
         add_item(CMD_CTX_UPDATE_URL, s.menu_update_url);
     }
-    if matches!(task.status, TaskStatus::Completed) {
+    if matches!(task.status, TaskStatus::Completed) && !task.is_directory {
         add_item(CMD_CTX_COPY_SHA256, s.menu_copy_sha256);
     }
     if matches!(task.status, TaskStatus::Failed(_)) {
@@ -2198,6 +2191,36 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_APP_SHOW => {
             restore_main_window(hwnd);
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut std::ffi::c_void);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut dropped_torrents = Vec::new();
+            for idx in 0..count {
+                let len = DragQueryFileW(hdrop, idx, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let copied = DragQueryFileW(hdrop, idx, Some(&mut buf));
+                    if copied > 0 {
+                        let path_str = String::from_utf16_lossy(&buf[..copied as usize]);
+                        if path_str.to_ascii_lowercase().ends_with(".torrent") {
+                            dropped_torrents.push(path_str);
+                        }
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !dropped_torrents.is_empty() {
+                let joined = dropped_torrents.join("\n");
+                APP_STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        let _ = st.manager.add_batch_urls(&joined, None, None, None);
+                        st.snapshot = st.manager.snapshot();
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             LRESULT(0)
         }
         WM_COPYDATA => {
@@ -2484,6 +2507,18 @@ unsafe extern "system" fn add_modal_proc(
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             match id {
+                ID_ADD_TORRENT => {
+                    if let Some(path) = pick_torrent_file_windows(hwnd) {
+                        if let Ok(ch) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
+                            Some(hwnd),
+                            ID_ADD_URL as i32,
+                        ) {
+                            let w = to_wide(&path.to_string_lossy());
+                            let _ = SetWindowTextW(ch, PCWSTR(w.as_ptr()));
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 ID_ADD_BROWSE => {
                     if let Some(dir) = pick_folder_windows(hwnd) {
                         if let Ok(ch) = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(
@@ -2867,6 +2902,7 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         let snap = manager.snapshot();
         let dark_mode = resolve_dark_mode(snap.config.theme);
         apply_window_theme(hwnd, dark_mode);
+        DragAcceptFiles(hwnd, true);
         setup_tray_icon(hwnd, icon_small, "BoltDL");
 
         let startup_ms = start_instant.elapsed().as_secs_f64() * 1000.0;

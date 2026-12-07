@@ -39,7 +39,7 @@
 - **不到 2 MB 的超小体积**：macOS 安装包仅 **1.45 MB**（`.dmg`），Windows 单文件仅 **1.63 MB**（`.exe`），轻巧干净、随下随用。
 - **毫秒级启动（`~5 ms`）**：Windows 桌面端实测 **~5 ms** 启动、**4.1 MB** 内存占用；独立命令行版 `boltdl-cli` 同样毫秒级瞬启。
 - **纯正原生质感 & 零空闲 CPU**：macOS 配备原生毛玻璃侧边栏、`NSStatusItem` 顶部菜单栏实时网速与零轮询事件推送（0% 空闲 CPU）；Windows 原生深浅标题栏、清晰字体与系统托盘常驻。
-- **日常与鉴权下载超顺手**：多线程跑满宽带、**直接粘贴浏览器 `curl` 命令自动带齐 Cookie / Referer 防盗链请求头**、右键支持刷新过期直链续传与 SHA-256 校验、**下载过程中随时打开所在目录**，内置 **简体中文 / English** 双语。
+- **日常、鉴权与 P2P 下载一网打尽**：多线程 HTTP 跑满宽带、**原生支持 `magnet:?` 磁力链 / `.torrent` 种子 P2P 下载**（DHT + PEX + uTP + UPnP + 公共 Tracker，**平时零启动/零内存开销，下载完成后自动停止做种**）、**自动解码 `thunder://` / `qqdl://` / `flashget://` 专链**、**直接粘贴浏览器 `curl` 命令自动带齐 Cookie / Referer 防盗链请求头**、右键支持刷新过期直链续传与 SHA-256 校验、**下载过程中随时打开所在目录**，内置 **简体中文 / English** 双语。
 
 | 实测指标 | **BoltDL（纯 Rust 原生）** | 常见套壳下载器 |
 | :--- | :--- | :--- |
@@ -108,6 +108,11 @@ boltdl-cli https://example.com/large-file.zip -c 16 -d ~/Downloads
 
 # 携带 Referer / Cookie 请求头并自动校验 SHA-256
 boltdl-cli https://example.com/private.tar.gz -e https://example.com -b "sid=xxx" --sha256
+
+# 下载磁力链、本地 .torrent 种子或迅雷 thunder:// 链接
+boltdl-cli "magnet:?xt=urn:btih:..." -d ~/Downloads
+boltdl-cli ./ubuntu.torrent -d ~/Downloads
+boltdl-cli "thunder://QUFodHRwczovL2V4YW1wbGUuY29tL2ZpbGUuemlwWlo="
 ```
 
 ---

@@ -39,7 +39,7 @@
 - **Tiny ~2 MB Package**: Just **1.45 MB** (`.dmg` on macOS) and **1.63 MB** (`.exe` on Windows) — lightweight, single-file, and instant to download.
 - **Millisecond Startup (`~5 ms`)**: Measured **~5 ms** cold startup and **4.1 MB** RAM on Windows, with equally instant `boltdl-cli` initialization.
 - **True Native Feel & 0% Idle CPU**: Translucent vibrancy sidebar, `NSStatusItem` live menu bar speed, and event-driven wakeups (0% idle CPU) on macOS; crisp ClearType UI, dark/light titlebar, and system tray on Windows.
-- **Built for Real-World & Authenticated Downloads**: Multi-connection acceleration, **paste browser "Copy as cURL" snippets directly** (auto-extracting `Cookie`, `Referer`, `Authorization` headers), right-click to refresh expired signed URLs without losing progress, SHA-256 verification, and **English / 简体中文** UI.
+- **Built for Real-World, Authenticated & P2P Downloads**: Multi-connection HTTP acceleration, **direct `magnet:?` / `.torrent` BitTorrent P2P** (DHT + PEX + uTP + UPnP + public trackers, lazily initialized with zero idle overhead and auto-stop seeding on completion), **automatic `thunder://` / `qqdl://` / `flashget://` decoding**, **paste browser "Copy as cURL" snippets directly** (auto-extracting `Cookie`, `Referer`, `Authorization` headers), right-click to refresh expired signed URLs without losing progress, SHA-256 verification, and **English / 简体中文** UI.
 
 | Metric (Measured) | **BoltDL (Pure Rust Native)** | Typical Web-Wrapped Downloaders |
 | :--- | :--- | :--- |
@@ -108,6 +108,11 @@ boltdl-cli https://example.com/large-file.zip -c 16 -d ~/Downloads
 
 # Pass Referer / Cookie headers and verify SHA-256
 boltdl-cli https://example.com/private.tar.gz -e https://example.com -b "sid=xxx" --sha256
+
+# Download a magnet link, local .torrent file, or thunder:// link
+boltdl-cli "magnet:?xt=urn:btih:..." -d ~/Downloads
+boltdl-cli ./ubuntu.torrent -d ~/Downloads
+boltdl-cli "thunder://QUFodHRwczovL2V4YW1wbGUuY29tL2ZpbGUuemlwWlo="
 ```
 
 ---

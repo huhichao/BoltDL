@@ -1,10 +1,10 @@
 use crate::model::{
-    now_unix_secs, AppConfig, CoreError, CoreResult, DownloadRequest, DownloadTask, EngineEvent,
-    EngineSnapshot, SegmentProgress, TaskId, TaskStatus, ThemeMode,
+    now_unix_secs, AppConfig, BtPhase, CoreError, CoreResult, DownloadRequest, DownloadTask,
+    EngineEvent, EngineSnapshot, SegmentProgress, TaskId, TaskKind, TaskStatus, ThemeMode,
 };
 use crate::probe::{
     apply_custom_headers, open_initial_stream, parse_curl_command, parse_download_inputs,
-    sanitize_filename, status_error, validate_http_url,
+    resolve_download_input, sanitize_filename, status_error, validate_http_url, ResolvedInput,
 };
 use crate::scheduler::{DynamicScheduler, SegmentHandle};
 use crate::storage::{
@@ -12,6 +12,10 @@ use crate::storage::{
     part_path_for, PositionalFile,
 };
 use crate::store::{PartResumeMeta, PersistedState, StateStore};
+use crate::torrent::{
+    detach_torrent, inspect_local_torrent_file, inspect_torrent_bytes, resolve_magnet_metadata,
+    resolve_torrent_paths, start_torrent_from_bytes, BtRuntime,
+};
 use reqwest::header::{IF_RANGE, RANGE};
 use reqwest::{Client, Proxy, Response, StatusCode};
 use std::collections::{HashMap, HashSet};
@@ -292,6 +296,7 @@ struct ManagerInner {
     controls: Mutex<HashMap<TaskId, Arc<TaskControl>>>,
     clients: Mutex<Arc<HttpClients>>,
     limiter: Arc<RateLimiter>,
+    bt: Arc<BtRuntime>,
     events: broadcast::Sender<EngineEvent>,
     wake_ticker: Notify,
     save_notify: Notify,
@@ -357,6 +362,7 @@ impl DownloadManager {
                 .or_else(|_| HttpClients::build(None))?,
         );
         let limiter = Arc::new(RateLimiter::new(persisted.config.speed_limit_bps));
+        let bt = BtRuntime::new(store.data_dir(), rt_handle.clone());
         let (events, _) = broadcast::channel(256);
 
         let inner = Arc::new(ManagerInner {
@@ -365,6 +371,7 @@ impl DownloadManager {
             controls: Mutex::new(HashMap::new()),
             clients: Mutex::new(clients),
             limiter,
+            bt,
             events,
             wake_ticker: Notify::new(),
             save_notify: Notify::new(),
@@ -439,6 +446,7 @@ impl DownloadManager {
         }
 
         self.inner.limiter.set_limit(new_cfg.speed_limit_bps);
+        self.inner.bt.set_speed_limit(new_cfg.speed_limit_bps);
 
         {
             let mut st = self.inner.state.lock().unwrap();
@@ -541,114 +549,191 @@ impl DownloadManager {
             req.headers = merged;
         }
 
-        let trimmed = req.url.trim().to_string();
-        let parsed = validate_http_url(&trimmed)?;
+        let resolved = resolve_download_input(&req.url)?;
 
-        let id = {
-            let mut st = self.inner.state.lock().unwrap();
-            let id = st.next_id;
-            st.next_id += 1;
+        let id = match resolved {
+            ResolvedInput::Http(parsed) => {
+                let trimmed = parsed.to_string();
+                let mut st = self.inner.state.lock().unwrap();
+                let id = st.next_id;
+                st.next_id += 1;
 
-            let save_dir = req.save_dir.unwrap_or_else(|| st.config.default_dir.clone());
-            let has_custom_name = req
-                .filename
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            let initial_name = req
-                .filename
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(sanitize_filename)
-                .unwrap_or_else(|| {
-                    parsed
-                        .path_segments()
-                        .and_then(|mut s| s.next_back())
-                        .filter(|s| !s.is_empty())
-                        .map(|s| sanitize_filename(&crate::probe::percent_decode(s)))
-                        .unwrap_or_else(|| "download.bin".to_string())
-                });
-            let connections = req
-                .connections
-                .unwrap_or(st.config.default_connections)
-                .clamp(1, 32);
+                let save_dir = req.save_dir.unwrap_or_else(|| st.config.default_dir.clone());
+                let has_custom_name = req
+                    .filename
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                let initial_name = req
+                    .filename
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(sanitize_filename)
+                    .unwrap_or_else(|| {
+                        parsed
+                            .path_segments()
+                            .and_then(|mut s| s.next_back())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| sanitize_filename(&crate::probe::percent_decode(s)))
+                            .unwrap_or_else(|| "download.bin".to_string())
+                    });
+                let connections = req
+                    .connections
+                    .unwrap_or(st.config.default_connections)
+                    .clamp(1, 32);
 
-            let reserved = collect_reserved_paths(&st.tasks, None);
+                let reserved = collect_reserved_paths(&st.tasks, None);
 
-            // In ephemeral CLI mode, check if an interrupted `.boltdl.part` + `.meta` for this URL
-            // already exists on disk so re-running the same CLI command seamlessly resumes!
-            let direct_final = save_dir.join(&initial_name);
-            let direct_part = part_path_for(&direct_final);
-            let resumed_sidecar = if !self.inner.store.is_persistent()
-                && !reserved.contains(&direct_part)
-                && direct_part.exists()
-            {
-                PartResumeMeta::load(&direct_part).filter(|m| {
-                    m.url == trimmed
-                        || m.final_url.as_deref() == Some(trimmed.as_str())
-                        || has_custom_name
-                })
-            } else {
-                None
-            };
+                // In ephemeral CLI mode, check if an interrupted `.boltdl.part` + `.meta` for this URL
+                // already exists on disk so re-running the same CLI command seamlessly resumes!
+                let direct_final = save_dir.join(&initial_name);
+                let direct_part = part_path_for(&direct_final);
+                let resumed_sidecar = if !self.inner.store.is_persistent()
+                    && !reserved.contains(&direct_part)
+                    && direct_part.exists()
+                {
+                    PartResumeMeta::load(&direct_part).filter(|m| {
+                        m.url == trimmed
+                            || m.final_url.as_deref() == Some(trimmed.as_str())
+                            || has_custom_name
+                    })
+                } else {
+                    None
+                };
 
-            let task = if let Some(meta) = resumed_sidecar {
-                let downloaded: u64 = meta.segments.iter().map(|s| s.downloaded).sum();
-                let mut merged_headers = meta.headers;
-                for (k, v) in req.headers {
-                    crate::probe::upsert_header(&mut merged_headers, k, v);
-                }
-                DownloadTask {
+                let task = if let Some(meta) = resumed_sidecar {
+                    let downloaded: u64 = meta.segments.iter().map(|s| s.downloaded).sum();
+                    let mut merged_headers = meta.headers;
+                    for (k, v) in req.headers {
+                        crate::probe::upsert_header(&mut merged_headers, k, v);
+                    }
+                    DownloadTask {
+                        id,
+                        kind: TaskKind::Http,
+                        url: trimmed,
+                        final_url: meta.final_url,
+                        filename: initial_name,
+                        custom_filename: has_custom_name,
+                        is_directory: false,
+                        headers: merged_headers,
+                        save_dir,
+                        final_path: direct_final,
+                        part_path: direct_part,
+                        total_size: meta.total_size,
+                        downloaded_bytes: downloaded,
+                        supports_range: meta.supports_range,
+                        etag: meta.etag,
+                        last_modified: meta.last_modified,
+                        connections,
+                        active_workers: 0,
+                        peers_connected: 0,
+                        peers_seen: 0,
+                        bt_phase: BtPhase::None,
+                        status: TaskStatus::Queued,
+                        segments: meta.segments,
+                        speed_bps: 0,
+                        eta_secs: None,
+                        created_at: now_unix_secs(),
+                        completed_at: None,
+                        sha256: None,
+                    }
+                } else {
+                    let (final_path, part_path) =
+                        deduplicate_path_with_reserved(&save_dir, &initial_name, &reserved);
+                    let final_name = final_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(initial_name);
+
+                    DownloadTask {
+                        id,
+                        kind: TaskKind::Http,
+                        url: trimmed,
+                        final_url: None,
+                        filename: final_name,
+                        custom_filename: has_custom_name,
+                        is_directory: false,
+                        headers: req.headers,
+                        save_dir,
+                        final_path,
+                        part_path,
+                        total_size: None,
+                        downloaded_bytes: 0,
+                        supports_range: false,
+                        etag: None,
+                        last_modified: None,
+                        connections,
+                        active_workers: 0,
+                        peers_connected: 0,
+                        peers_seen: 0,
+                        bt_phase: BtPhase::None,
+                        status: TaskStatus::Queued,
+                        segments: Vec::new(),
+                        speed_bps: 0,
+                        eta_secs: None,
+                        created_at: now_unix_secs(),
+                        completed_at: None,
+                        sha256: None,
+                    }
+                };
+
+                st.tasks.insert(0, task);
+                id
+            }
+            ResolvedInput::Magnet {
+                uri,
+                display_name,
+                info_hash,
+            } => {
+                let mut st = self.inner.state.lock().unwrap();
+                let id = st.next_id;
+                st.next_id += 1;
+
+                let save_dir = req.save_dir.unwrap_or_else(|| st.config.default_dir.clone());
+                let has_custom_name = req
+                    .filename
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                let short_hash = &info_hash[..info_hash.len().min(8)];
+                let initial_name = req
+                    .filename
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(sanitize_filename)
+                    .or(display_name)
+                    .unwrap_or_else(|| format!("magnet-{short_hash}"));
+
+                let final_path = save_dir.join(&initial_name);
+                let part_path = save_dir.join(format!(
+                    ".boltdl-bt-{}",
+                    &info_hash[..info_hash.len().min(12)]
+                ));
+
+                let task = DownloadTask {
                     id,
-                    url: trimmed,
-                    final_url: meta.final_url,
+                    kind: TaskKind::Torrent,
+                    url: uri,
+                    final_url: None,
                     filename: initial_name,
                     custom_filename: has_custom_name,
-                    headers: merged_headers,
-                    save_dir,
-                    final_path: direct_final,
-                    part_path: direct_part,
-                    total_size: meta.total_size,
-                    downloaded_bytes: downloaded,
-                    supports_range: meta.supports_range,
-                    etag: meta.etag,
-                    last_modified: meta.last_modified,
-                    connections,
-                    active_workers: 0,
-                    status: TaskStatus::Queued,
-                    segments: meta.segments,
-                    speed_bps: 0,
-                    eta_secs: None,
-                    created_at: now_unix_secs(),
-                    completed_at: None,
-                    sha256: None,
-                }
-            } else {
-                let (final_path, part_path) =
-                    deduplicate_path_with_reserved(&save_dir, &initial_name, &reserved);
-                let final_name = final_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or(initial_name);
-
-                DownloadTask {
-                    id,
-                    url: trimmed,
-                    final_url: None,
-                    filename: final_name,
-                    custom_filename: has_custom_name,
-                    headers: req.headers,
+                    is_directory: false,
+                    headers: Vec::new(),
                     save_dir,
                     final_path,
                     part_path,
                     total_size: None,
                     downloaded_bytes: 0,
-                    supports_range: false,
-                    etag: None,
+                    supports_range: true,
+                    etag: Some(info_hash),
                     last_modified: None,
-                    connections,
+                    connections: 1,
                     active_workers: 0,
+                    peers_connected: 0,
+                    peers_seen: 0,
+                    bt_phase: BtPhase::None,
                     status: TaskStatus::Queued,
                     segments: Vec::new(),
                     speed_bps: 0,
@@ -656,11 +741,81 @@ impl DownloadManager {
                     created_at: now_unix_secs(),
                     completed_at: None,
                     sha256: None,
-                }
-            };
+                };
+                st.tasks.insert(0, task);
+                id
+            }
+            ResolvedInput::TorrentFile { path, display_name } => {
+                let abs_path = fs::canonicalize(&path).unwrap_or(path);
+                let summary = inspect_local_torrent_file(&abs_path)?;
 
-            st.tasks.insert(0, task);
-            id
+                let mut st = self.inner.state.lock().unwrap();
+                let id = st.next_id;
+                st.next_id += 1;
+
+                let save_dir = req.save_dir.unwrap_or_else(|| st.config.default_dir.clone());
+                let has_custom_name = req
+                    .filename
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                let effective_name = req
+                    .filename
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(sanitize_filename)
+                    .unwrap_or_else(|| {
+                        if summary.display_name.is_empty() {
+                            display_name
+                        } else {
+                            summary.display_name.clone()
+                        }
+                    });
+                let (_output_folder, final_path) = resolve_torrent_paths(
+                    &save_dir,
+                    &effective_name,
+                    summary.is_directory,
+                    summary.single_file_rel.as_deref(),
+                );
+                let part_path = save_dir.join(format!(
+                    ".boltdl-bt-{}",
+                    &summary.info_hash[..summary.info_hash.len().min(12)]
+                ));
+
+                let task = DownloadTask {
+                    id,
+                    kind: TaskKind::Torrent,
+                    url: abs_path.to_string_lossy().into_owned(),
+                    final_url: None,
+                    filename: effective_name,
+                    custom_filename: has_custom_name,
+                    is_directory: summary.is_directory,
+                    headers: Vec::new(),
+                    save_dir,
+                    final_path,
+                    part_path,
+                    total_size: Some(summary.total_size),
+                    downloaded_bytes: 0,
+                    supports_range: true,
+                    etag: Some(summary.info_hash),
+                    last_modified: None,
+                    connections: 1,
+                    active_workers: 0,
+                    peers_connected: 0,
+                    peers_seen: 0,
+                    bt_phase: BtPhase::None,
+                    status: TaskStatus::Queued,
+                    segments: Vec::new(),
+                    speed_bps: 0,
+                    eta_secs: None,
+                    created_at: now_unix_secs(),
+                    completed_at: None,
+                    sha256: None,
+                };
+                st.tasks.insert(0, task);
+                id
+            }
         };
 
         self.schedule_persist();
@@ -706,7 +861,13 @@ impl DownloadManager {
         let (new_url, curl_headers) = if let Some(c) = parse_curl_command(raw_input) {
             (c.url, c.headers)
         } else {
-            (raw_input.trim().to_string(), Vec::new())
+            let trimmed = raw_input.trim();
+            let decoded = match crate::probe::decode_special_link(trimmed) {
+                Ok(Some(u)) => u,
+                Ok(None) => trimmed.to_string(),
+                Err(e) => return Err(CoreError::InvalidUrl(e)),
+            };
+            (decoded, Vec::new())
         };
         validate_http_url(&new_url)?;
 
@@ -757,6 +918,9 @@ impl DownloadManager {
                 task.speed_bps = 0;
                 task.eta_secs = None;
                 task.active_workers = 0;
+                task.peers_connected = 0;
+                task.peers_seen = 0;
+                task.bt_phase = BtPhase::None;
             }
         }
         self.schedule_persist();
@@ -795,7 +959,7 @@ impl DownloadManager {
             false
         };
 
-        let part_to_remove = {
+        let (part_to_remove, bt_partial_to_remove) = {
             let mut st = self.inner.state.lock().unwrap();
             let task = st
                 .tasks
@@ -806,15 +970,29 @@ impl DownloadManager {
             task.speed_bps = 0;
             task.eta_secs = None;
             task.active_workers = 0;
+            task.peers_connected = 0;
+            task.peers_seen = 0;
+            task.bt_phase = BtPhase::None;
             task.downloaded_bytes = 0;
             task.segments.clear();
-            task.part_path.clone()
+            let bt_cleanup = if task.is_torrent()
+                && task.final_path != task.save_dir
+                && task.final_path.starts_with(&task.save_dir)
+            {
+                Some(task.final_path.clone())
+            } else {
+                None
+            };
+            (task.part_path.clone(), bt_cleanup)
         };
         self.schedule_persist();
 
         PartResumeMeta::remove(&part_to_remove);
         if !was_running {
             let _ = fs::remove_file(&part_to_remove);
+            if let Some(bt_path) = bt_partial_to_remove {
+                remove_file_or_dir(&bt_path);
+            }
         }
         let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
         self.pump_queue();
@@ -845,9 +1023,16 @@ impl DownloadManager {
         if !matches!(removed.status, TaskStatus::Completed) {
             if !was_running {
                 let _ = fs::remove_file(&removed.part_path);
+                if removed.is_torrent()
+                    && delete_file
+                    && removed.final_path != removed.save_dir
+                    && removed.final_path.starts_with(&removed.save_dir)
+                {
+                    remove_file_or_dir(&removed.final_path);
+                }
             }
-        } else if delete_file {
-            let _ = fs::remove_file(&removed.final_path);
+        } else if delete_file && removed.final_path != removed.save_dir {
+            remove_file_or_dir(&removed.final_path);
         }
         let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
         self.pump_queue();
@@ -953,6 +1138,7 @@ impl DownloadManager {
             }
         };
         let _ = tokio::time::timeout(Duration::from_millis(1500), wait_all).await;
+        self.inner.bt.shutdown_now().await;
 
         let snapshot_to_save = {
             let mut st = self.inner.state.lock().unwrap();
@@ -1091,6 +1277,9 @@ impl DownloadManager {
                                 t.speed_bps = 0;
                                 t.eta_secs = None;
                                 t.active_workers = 0;
+                                t.peers_connected = 0;
+                                t.peers_seen = 0;
+                                t.bt_phase = BtPhase::None;
                             }
                         }
                     }
@@ -1107,6 +1296,252 @@ impl DownloadManager {
         });
     }
 
+    async fn run_torrent_task(
+        &self,
+        id: TaskId,
+        task: DownloadTask,
+        ctrl: Arc<TaskControl>,
+    ) -> CoreResult<()> {
+        let (proxy_url, speed_limit_bps) = {
+            let st = self.inner.state.lock().unwrap();
+            (st.config.proxy_url.clone(), st.config.speed_limit_bps)
+        };
+
+        let is_magnet = task.url.trim().to_ascii_lowercase().starts_with("magnet:");
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                t.status = TaskStatus::Probing;
+                t.bt_phase = if is_magnet {
+                    BtPhase::ResolvingMetadata
+                } else {
+                    BtPhase::CheckingFiles
+                };
+                t.speed_bps = 0;
+                t.eta_secs = None;
+                t.peers_connected = 0;
+                t.peers_seen = 0;
+            }
+        }
+        let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+
+        let lease = tokio::select! {
+            res = self.inner.bt.acquire_session(task.save_dir.clone(), proxy_url.as_deref(), speed_limit_bps) => res?,
+            _ = ctrl.notify.notified() => return Ok(()),
+        };
+        if ctrl.is_stopped() {
+            return Ok(());
+        }
+
+        let (torrent_bytes, initial_peers) = if is_magnet {
+            let list = tokio::select! {
+                res = resolve_magnet_metadata(&lease.session, &task.url) => res?,
+                _ = ctrl.notify.notified() => return Ok(()),
+            };
+            if ctrl.is_stopped() {
+                return Ok(());
+            }
+            (list.torrent_bytes.to_vec(), Some(list.seen_peers))
+        } else {
+            let bytes = tokio::fs::read(&task.url).await.map_err(|e| {
+                CoreError::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("Failed to read .torrent file '{}': {e}", task.url),
+                ))
+            })?;
+            (bytes, None)
+        };
+
+        let summary = inspect_torrent_bytes(&torrent_bytes)?;
+        let required_bytes = summary.total_size.saturating_sub(task.downloaded_bytes);
+        check_disk_space(&task.save_dir, required_bytes)?;
+
+        let effective_name = if task.custom_filename && !task.filename.trim().is_empty() {
+            task.filename.clone()
+        } else {
+            summary.display_name.clone()
+        };
+        let (output_folder, final_path) = resolve_torrent_paths(
+            &task.save_dir,
+            &effective_name,
+            summary.is_directory,
+            summary.single_file_rel.as_deref(),
+        );
+        fs::create_dir_all(&output_folder)?;
+
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                t.filename = effective_name.clone();
+                t.total_size = Some(summary.total_size);
+                t.is_directory = summary.is_directory;
+                t.final_path = final_path.clone();
+                t.etag = Some(summary.info_hash.clone());
+                t.bt_phase = BtPhase::CheckingFiles;
+            }
+        }
+        self.schedule_persist();
+        let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+
+        let (torrent_id, handle) = tokio::select! {
+            res = start_torrent_from_bytes(&lease.session, torrent_bytes, &output_folder, initial_peers) => res?,
+            _ = ctrl.notify.notified() => return Ok(()),
+        };
+
+        if ctrl.is_stopped() {
+            let delete_files = ctrl.reason() == Some(StopReason::Cancel);
+            detach_torrent(&lease.session, torrent_id, delete_files).await;
+            return Ok(());
+        }
+
+        let mut last_persist = Instant::now();
+        loop {
+            let stats = handle.stats();
+            let total = if stats.total_bytes > 0 {
+                stats.total_bytes
+            } else {
+                summary.total_size
+            };
+            let progress = stats.progress_bytes.min(total);
+
+            match stats.state {
+                librqbit::TorrentStatsState::Error => {
+                    detach_torrent(&lease.session, torrent_id, false).await;
+                    let msg = stats
+                        .error
+                        .unwrap_or_else(|| "BitTorrent download failed".to_string());
+                    return Err(CoreError::Protocol(msg));
+                }
+                librqbit::TorrentStatsState::Initializing { .. } => {
+                    let mut st = self.inner.state.lock().unwrap();
+                    if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                        t.status = TaskStatus::Probing;
+                        t.bt_phase = BtPhase::CheckingFiles;
+                        t.downloaded_bytes = progress;
+                        t.total_size = Some(total);
+                        t.speed_bps = 0;
+                        t.eta_secs = None;
+                    }
+                }
+                librqbit::TorrentStatsState::Live => {
+                    let (speed_bps, peers_connected, peers_seen) = if let Some(ref live) = stats.live
+                    {
+                        (
+                            live.download_speed.as_bytes(),
+                            live.snapshot.peer_stats.live as usize,
+                            live.snapshot.peer_stats.seen as usize,
+                        )
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let eta_secs = if speed_bps > 0 && total > progress {
+                        Some((total - progress) / speed_bps)
+                    } else {
+                        None
+                    };
+
+                    if stats.finished {
+                        // Immediately stop seeding on completion so zero background upload or
+                        // PCDN bandwidth is consumed once the user has their files.
+                        detach_torrent(&lease.session, torrent_id, false).await;
+                        {
+                            let mut st = self.inner.state.lock().unwrap();
+                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                                t.status = TaskStatus::Completed;
+                                t.downloaded_bytes = total;
+                                t.total_size = Some(total);
+                                t.speed_bps = 0;
+                                t.eta_secs = None;
+                                t.active_workers = 0;
+                                t.peers_connected = 0;
+                                t.peers_seen = 0;
+                                t.bt_phase = BtPhase::None;
+                                t.completed_at = Some(now_unix_secs());
+                            }
+                        }
+                        self.schedule_persist();
+                        let _ = self.inner.events.send(EngineEvent::TaskCompleted {
+                            id,
+                            filename: effective_name,
+                        });
+                        let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+                        return Ok(());
+                    }
+
+                    let mut st = self.inner.state.lock().unwrap();
+                    if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                        t.status = TaskStatus::Downloading;
+                        t.bt_phase = BtPhase::Downloading;
+                        t.downloaded_bytes = progress;
+                        t.total_size = Some(total);
+                        t.speed_bps = speed_bps;
+                        t.eta_secs = eta_secs;
+                        t.peers_connected = peers_connected;
+                        t.peers_seen = peers_seen;
+                        t.active_workers = peers_connected;
+                    }
+                }
+                librqbit::TorrentStatsState::Paused => {
+                    if stats.finished {
+                        detach_torrent(&lease.session, torrent_id, false).await;
+                        {
+                            let mut st = self.inner.state.lock().unwrap();
+                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                                t.status = TaskStatus::Completed;
+                                t.downloaded_bytes = total;
+                                t.total_size = Some(total);
+                                t.speed_bps = 0;
+                                t.eta_secs = None;
+                                t.active_workers = 0;
+                                t.peers_connected = 0;
+                                t.peers_seen = 0;
+                                t.bt_phase = BtPhase::None;
+                                t.completed_at = Some(now_unix_secs());
+                            }
+                        }
+                        self.schedule_persist();
+                        let _ = self.inner.events.send(EngineEvent::TaskCompleted {
+                            id,
+                            filename: effective_name,
+                        });
+                        let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+                        return Ok(());
+                    }
+                }
+            }
+
+            if last_persist.elapsed() >= Duration::from_secs(2) {
+                self.schedule_persist();
+                last_persist = Instant::now();
+            }
+            let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+
+            tokio::select! {
+                _ = ctrl.notify.notified() => {
+                    let delete_files = ctrl.reason() == Some(StopReason::Cancel);
+                    detach_torrent(&lease.session, torrent_id, delete_files).await;
+                    if delete_files && summary.is_directory && final_path != task.save_dir {
+                        remove_file_or_dir(&final_path);
+                    }
+                    {
+                        let mut st = self.inner.state.lock().unwrap();
+                        if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                            t.speed_bps = 0;
+                            t.eta_secs = None;
+                            t.active_workers = 0;
+                            t.peers_connected = 0;
+                            t.peers_seen = 0;
+                            t.bt_phase = BtPhase::None;
+                        }
+                    }
+                    self.schedule_persist();
+                    return Ok(());
+                }
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    }
+
     async fn run_task(&self, id: TaskId, ctrl: Arc<TaskControl>) -> CoreResult<()> {
         let (task, min_split_bytes) = {
             let st = self.inner.state.lock().unwrap();
@@ -1118,6 +1553,10 @@ impl DownloadManager {
                 .ok_or(CoreError::NotFound(id))?;
             (t, st.config.min_split_bytes)
         };
+
+        if task.is_torrent() {
+            return self.run_torrent_task(id, task, ctrl).await;
+        }
 
         let clients = self.inner.clients.lock().unwrap().clone();
 
@@ -1638,6 +2077,9 @@ impl DownloadManager {
                             .map(|s| (s.snapshot(), s.active_worker_count()));
 
                         if let Some(t) = st.tasks.iter_mut().find(|t| t.id == *id) {
+                            if t.is_torrent() {
+                                continue;
+                            }
                             t.downloaded_bytes = match t.total_size {
                                 Some(total) => cur_bytes.min(total),
                                 None => cur_bytes,
@@ -1679,6 +2121,14 @@ impl DownloadManager {
                 let _ = inner.events.send(EngineEvent::SnapshotUpdated);
             }
         });
+    }
+}
+
+fn remove_file_or_dir(path: &std::path::Path) {
+    if path.is_dir() {
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -2549,5 +2999,229 @@ mod tests {
         assert_eq!(mgr2.verify_sha256_async(id2).await.unwrap(), expected_hash);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_thunder_link_e2e_download_keeps_bt_lazy() {
+        let size = 384 * 1024 + 19;
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 29 + 11) % 256) as u8).collect();
+        let expected_hash = {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(&payload);
+            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+
+        let http_url = spawn_mock_range_server(Arc::new(payload), true).await;
+        let wrapped = format!("AA{http_url}ZZ");
+        // Standard Base64 encode for thunder://
+        const TBL: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for chunk in wrapped.as_bytes().chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(TBL[((n >> 18) & 0x3F) as usize] as char);
+            b64.push(TBL[((n >> 12) & 0x3F) as usize] as char);
+            b64.push(if chunk.len() > 1 {
+                TBL[((n >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                TBL[(n & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        let thunder_url = format!("thunder://{b64}");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "boltdl_test_thunder_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mgr =
+            DownloadManager::with_ephemeral_runtime(tokio::runtime::Handle::current()).unwrap();
+        let mut rx = mgr.subscribe();
+        let id = mgr
+            .add_download(DownloadRequest {
+                url: thunder_url,
+                save_dir: Some(tmp_dir.clone()),
+                filename: Some("thunder_out.bin".into()),
+                connections: Some(4),
+                headers: Vec::new(),
+            })
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await {
+                    Ok(EngineEvent::TaskCompleted { id: done_id, .. }) if done_id == id => break,
+                    Ok(EngineEvent::TaskFailed { id: fid, error }) if fid == id => {
+                        panic!("thunder download failed: {error}");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("thunder download timed out");
+
+        assert_eq!(mgr.verify_sha256_async(id).await.unwrap(), expected_hash);
+        // Crucial invariant: HTTP / thunder-HTTP downloads must NEVER initialize the BT session!
+        assert!(!mgr.inner.bt.has_active_session());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_p2p_torrent_e2e_download_from_local_seeder() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("boltdl_test_p2p_{uniq}"));
+        let seed_dir = root.join("seeder");
+        let dl_dir = root.join("downloader");
+        fs::create_dir_all(&seed_dir).unwrap();
+        fs::create_dir_all(&dl_dir).unwrap();
+
+        let size = 256 * 1024 + 513;
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 37 + 3) % 256) as u8).collect();
+        let expected_hash = {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(&payload);
+            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let src_file = seed_dir.join("p2p_payload.bin");
+        fs::write(&src_file, &payload).unwrap();
+
+        // 1. Start a local BitTorrent seeder listening on 127.0.0.1:<random_port>
+        let seeder = librqbit::Session::new_with_opts(
+            seed_dir.clone(),
+            librqbit::SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                listen: Some(librqbit::ListenerOptions {
+                    mode: librqbit::ListenerMode::TcpOnly,
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    enable_upnp_port_forwarding: false,
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                ipv4_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seeder session init failed");
+
+        let seeder_port = seeder.listen_addr().expect("seeder listen addr").port();
+
+        // 2. Start a minimal localhost HTTP tracker advertising the local seeder peer
+        let tracker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker_port = tracker_listener.local_addr().unwrap().port();
+        let tracker_task = tokio::spawn(async move {
+            let mut peer_compact = [0u8; 6];
+            peer_compact[0..4].copy_from_slice(&[127, 0, 0, 1]);
+            peer_compact[4..6].copy_from_slice(&seeder_port.to_be_bytes());
+            let mut body = Vec::new();
+            body.extend_from_slice(b"d8:intervali30e5:peers6:");
+            body.extend_from_slice(&peer_compact);
+            body.push(b'e');
+            let resp_hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            loop {
+                let Ok((mut sock, _)) = tracker_listener.accept().await else {
+                    break;
+                };
+                let hdr = resp_hdr.clone();
+                let b = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&b).await;
+                });
+            }
+        });
+
+        let tracker_url = format!("http://127.0.0.1:{tracker_port}/announce");
+        let (created, _seed_handle) = seeder
+            .create_and_serve_torrent(
+                &src_file,
+                librqbit::CreateTorrentOptions {
+                    name: Some("p2p_payload.bin"),
+                    trackers: vec![tracker_url],
+                    piece_length: Some(16384),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create_and_serve_torrent failed");
+
+        let torrent_path = root.join("p2p_payload.torrent");
+        fs::write(&torrent_path, created.as_bytes().unwrap()).unwrap();
+
+        // 3. Download via BoltDL's DownloadManager using the local .torrent file!
+        let mgr =
+            DownloadManager::with_ephemeral_runtime(tokio::runtime::Handle::current()).unwrap();
+        assert!(!mgr.inner.bt.has_active_session());
+
+        let mut rx = mgr.subscribe();
+        let id = mgr
+            .add_download(DownloadRequest {
+                url: torrent_path.to_string_lossy().into_owned(),
+                save_dir: Some(dl_dir.clone()),
+                filename: None,
+                connections: None,
+                headers: Vec::new(),
+            })
+            .unwrap();
+
+        let initial_task = mgr.get_task(id).unwrap();
+        assert!(initial_task.is_torrent());
+        assert_eq!(initial_task.extension_badge(), "BT");
+        assert_eq!(initial_task.total_size, Some(size as u64));
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(t) = mgr.get_task(id) {
+                    if matches!(t.status, TaskStatus::Completed) {
+                        break;
+                    }
+                }
+                match rx.recv().await {
+                    Ok(EngineEvent::TaskCompleted { id: done_id, .. }) if done_id == id => break,
+                    Ok(EngineEvent::TaskFailed { id: fid, error }) if fid == id => {
+                        panic!("P2P torrent download failed: {error}");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("P2P torrent download timed out");
+
+        let done_task = mgr.get_task(id).unwrap();
+        assert_eq!(done_task.status, TaskStatus::Completed);
+        assert_eq!(done_task.downloaded_bytes, size as u64);
+        assert_eq!(done_task.final_path, dl_dir.join("p2p_payload.bin"));
+        assert_eq!(mgr.verify_sha256_async(id).await.unwrap(), expected_hash);
+
+        mgr.shutdown_async().await;
+        assert!(!mgr.inner.bt.has_active_session());
+        seeder.stop().await;
+        tracker_task.abort();
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -142,6 +142,15 @@ pub struct Strings {
     pub unit_unknown_size: &'static str,
     pub msg_invalid_url: &'static str,
     pub msg_done_notify: &'static str,
+    pub btn_about: &'static str,
+    pub btn_about_updates: &'static str,
+    pub modal_about_title: &'static str,
+    pub about_tagline: &'static str,
+    pub about_desc: &'static str,
+    pub about_author_label: &'static str,
+    pub about_license_label: &'static str,
+    pub btn_github: &'static str,
+    pub btn_check_updates: &'static str,
 }
 
 pub const ZH_CN: Strings = Strings {
@@ -224,6 +233,15 @@ pub const ZH_CN: Strings = Strings {
     unit_unknown_size: "未知大小",
     msg_invalid_url: "请输入有效的 http(s)://、magnet:?、thunder:// 链接或 .torrent 文件",
     msg_done_notify: "下载完成",
+    btn_about: "关于",
+    btn_about_updates: "关于与更新",
+    modal_about_title: "关于 BoltDL",
+    about_tagline: "纯 Rust 打造的原生极速下载器",
+    about_desc: "零 Electron、极低内存占用，支持 HTTP/HTTPS 多线程分片续传与 BitTorrent / 磁力链下载，专注 macOS 与 Windows 原生体验。",
+    about_author_label: "作者",
+    about_license_label: "开源协议",
+    btn_github: "前往 GitHub",
+    btn_check_updates: "检查更新",
 };
 
 pub const EN_US: Strings = Strings {
@@ -306,6 +324,15 @@ pub const EN_US: Strings = Strings {
     unit_unknown_size: "Unknown size",
     msg_invalid_url: "Please enter a valid http(s)://, magnet:?, thunder:// link or .torrent file",
     msg_done_notify: "Download Complete",
+    btn_about: "About",
+    btn_about_updates: "About & Updates",
+    modal_about_title: "About BoltDL",
+    about_tagline: "Ultra-fast, pure-Rust native download manager",
+    about_desc: "Zero Electron and tiny memory footprint. Supports multi-segment HTTP/HTTPS resume and BitTorrent / Magnet downloads natively on macOS & Windows.",
+    about_author_label: "Author",
+    about_license_label: "License",
+    btn_github: "GitHub",
+    btn_check_updates: "Check Updates",
 };
 
 pub fn tr(lang: Language) -> &'static Strings {

@@ -21,8 +21,43 @@ impl FilterTab {
     }
 }
 
+pub const GITHUB_REPO_URL: &str = "https://github.com/huhichao/BoltDL";
+pub const GITHUB_RELEASES_URL: &str = "https://github.com/huhichao/BoltDL/releases";
+pub const APP_AUTHOR: &str = "huhichao";
+pub const APP_LICENSE: &str = "MIT";
+
 pub fn extract_http_urls(raw: &str) -> Option<String> {
     extract_clipboard_download_text(raw)
+}
+
+pub fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let wide: Vec<u16> = OsStr::new(url)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
 }
 
 pub fn open_file(path: &Path) {

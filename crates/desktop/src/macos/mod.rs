@@ -1,6 +1,7 @@
 use crate::platform::{
-    extract_http_urls, format_task_meta, format_task_right_status, open_file,
-    reveal_task_in_folder, truncate_middle, FilterTab,
+    extract_http_urls, format_task_meta, format_task_right_status, open_file, open_url,
+    reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE,
+    GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
     format_speed, parse_header_lines, theme_button_label, tr, CloseDecision, DownloadManager,
@@ -20,7 +21,8 @@ use objc2_app_kit::{
     NSImage, NSMenu, NSMenuItem, NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeFileURL,
     NSPasteboardTypeString, NSPasteboardTypeURL, NSRunningApplication, NSScrollView, NSStatusBar,
     NSStatusItem,
-    NSStringDrawing, NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSStringDrawing, NSTextAlignment, NSTextField, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
     NSWindowTitleVisibility,
 };
@@ -70,6 +72,7 @@ enum SidebarAction {
     Tab(FilterTab),
     ToggleTheme,
     OpenSettings,
+    OpenAbout,
 }
 
 #[derive(Clone, Copy)]
@@ -411,6 +414,7 @@ struct SidebarIvars {
     shared: OnceCell<Arc<SharedUi>>,
     hits: RefCell<Vec<SidebarHit>>,
     on_settings: OnceCell<Box<dyn Fn()>>,
+    on_about: OnceCell<Box<dyn Fn()>>,
     on_refresh: OnceCell<Box<dyn Fn()>>,
 }
 
@@ -420,6 +424,7 @@ impl Default for SidebarIvars {
             shared: OnceCell::new(),
             hits: RefCell::new(Vec::new()),
             on_settings: OnceCell::new(),
+            on_about: OnceCell::new(),
             on_refresh: OnceCell::new(),
         }
     }
@@ -456,6 +461,15 @@ define_class!(
             let cur_tab = *shared.filter.borrow();
             let bounds = self.bounds();
             let mut hits = Vec::new();
+
+            let brand_rect = CGRect::new(
+                CGPoint::new(10.0, 34.0),
+                CGSize::new(bounds.size.width - 20.0, 52.0),
+            );
+            hits.push(SidebarHit {
+                rect: brand_rect,
+                action: SidebarAction::OpenAbout,
+            });
 
             draw_velocity_bolt(CGPoint::new(16.0, 41.0), 22.0, None);
             let brand_font = NSFont::systemFontOfSize_weight(17.0, unsafe { NSFontWeightSemibold });
@@ -633,6 +647,11 @@ define_class!(
                                 cb();
                             }
                         }
+                        SidebarAction::OpenAbout => {
+                            if let Some(cb) = self.ivars().on_about.get() {
+                                cb();
+                            }
+                        }
                     }
                 }
             }
@@ -646,13 +665,141 @@ impl SidebarView {
         frame: CGRect,
         shared: Arc<SharedUi>,
         on_settings: Box<dyn Fn()>,
+        on_about: Box<dyn Fn()>,
         on_refresh: Box<dyn Fn()>,
     ) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(SidebarIvars::default());
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         let _ = view.ivars().shared.set(shared);
         let _ = view.ivars().on_settings.set(on_settings);
+        let _ = view.ivars().on_about.set(on_about);
         let _ = view.ivars().on_refresh.set(on_refresh);
+        view
+    }
+}
+
+// ---------- About Brand Header View ----------
+
+#[derive(Default)]
+struct AboutHeroIvars {
+    lang: Cell<Option<Language>>,
+}
+
+define_class!(
+    #[unsafe(super = NSView)]
+    #[name = "BoltAboutHeroView"]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = AboutHeroIvars]
+    struct AboutHeroView;
+
+    impl AboutHeroView {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: CGRect) {
+            let bounds = self.bounds();
+            let w = bounds.size.width;
+            let lang = self.ivars().lang.get().unwrap_or(Language::ZhCn);
+            let s = tr(lang);
+
+            // Centered squircle emblem with Velocity Bolt vector mark
+            let badge_sz = 58.0;
+            let badge_rect = CGRect::new(
+                CGPoint::new((w - badge_sz) / 2.0, 20.0),
+                CGSize::new(badge_sz, badge_sz),
+            );
+            let badge_bg = NSColor::controlAccentColor().colorWithAlphaComponent(0.11);
+            let badge_border = NSColor::controlAccentColor().colorWithAlphaComponent(0.24);
+            draw_rounded_rect(badge_rect, 15.0, Some(&badge_bg), Some(&badge_border));
+            let bolt_sz = 36.0;
+            draw_velocity_bolt(
+                CGPoint::new(
+                    badge_rect.origin.x + (badge_sz - bolt_sz) / 2.0,
+                    badge_rect.origin.y + (badge_sz - bolt_sz) / 2.0,
+                ),
+                bolt_sz,
+                None,
+            );
+
+            // Brand title
+            let title_font = NSFont::systemFontOfSize_weight(20.0, unsafe { NSFontWeightSemibold });
+            let title_sz = measure_text(s.app_name, &title_font);
+            draw_text(
+                s.app_name,
+                CGPoint::new((w - title_sz.width) / 2.0, 88.0),
+                &title_font,
+                &NSColor::labelColor(),
+            );
+
+            // Version pill
+            let ver_str = format!("v{}", env!("CARGO_PKG_VERSION"));
+            let ver_font =
+                NSFont::monospacedDigitSystemFontOfSize_weight(11.0, unsafe { NSFontWeightMedium });
+            let ver_sz = measure_text(&ver_str, &ver_font);
+            let pill_w = ver_sz.width + 18.0;
+            let pill_h = 20.0;
+            let pill_rect = CGRect::new(
+                CGPoint::new((w - pill_w) / 2.0, 117.0),
+                CGSize::new(pill_w, pill_h),
+            );
+            let pill_bg = NSColor::controlAccentColor().colorWithAlphaComponent(0.12);
+            draw_rounded_rect(pill_rect, 10.0, Some(&pill_bg), None);
+            draw_text(
+                &ver_str,
+                CGPoint::new(
+                    pill_rect.origin.x + (pill_w - ver_sz.width) / 2.0,
+                    pill_rect.origin.y + 3.0,
+                ),
+                &ver_font,
+                &NSColor::controlAccentColor(),
+            );
+
+            // Tagline
+            let tag_font = NSFont::systemFontOfSize_weight(13.0, unsafe { NSFontWeightMedium });
+            let tag_sz = measure_text(s.about_tagline, &tag_font);
+            draw_text(
+                s.about_tagline,
+                CGPoint::new((w - tag_sz.width) / 2.0, 149.0),
+                &tag_font,
+                &NSColor::labelColor(),
+            );
+
+            // Metadata card (Author · License · Pure Rust)
+            let meta_rect = CGRect::new(CGPoint::new(24.0, 228.0), CGSize::new(w - 48.0, 32.0));
+            let meta_bg = NSColor::labelColor().colorWithAlphaComponent(0.04);
+            let meta_border = NSColor::separatorColor();
+            draw_rounded_rect(meta_rect, 8.0, Some(&meta_bg), Some(&meta_border));
+            let meta_str = format!(
+                "{}: {}  ·  {}: {}  ·  Pure Rust",
+                s.about_author_label, APP_AUTHOR, s.about_license_label, APP_LICENSE
+            );
+            let meta_font = NSFont::systemFontOfSize_weight(11.5, unsafe { NSFontWeightRegular });
+            let meta_sz = measure_text(&meta_str, &meta_font);
+            draw_text(
+                &meta_str,
+                CGPoint::new(
+                    meta_rect.origin.x + (meta_rect.size.width - meta_sz.width) / 2.0,
+                    meta_rect.origin.y + 8.5,
+                ),
+                &meta_font,
+                &NSColor::secondaryLabelColor(),
+            );
+
+            // Footer divider
+            let div = CGRect::new(CGPoint::new(0.0, bounds.size.height - 1.0), CGSize::new(w, 1.0));
+            draw_rounded_rect(div, 0.0, Some(&NSColor::separatorColor()), None);
+        }
+    }
+);
+
+impl AboutHeroView {
+    fn new(mtm: MainThreadMarker, frame: CGRect, lang: Language) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(AboutHeroIvars::default());
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        view.ivars().lang.set(Some(lang));
         view
     }
 }
@@ -1390,6 +1537,7 @@ struct AppDelegateIvars {
     task_list: OnceCell<Retained<TaskListView>>,
     add_panel: RefCell<Option<AddModalHandles>>,
     settings_panel: RefCell<Option<SettingsModalHandles>>,
+    about_panel: RefCell<Option<Retained<NSPanel>>>,
 }
 
 struct AddModalHandles {
@@ -1437,6 +1585,7 @@ impl Default for AppDelegateIvars {
             task_list: OnceCell::new(),
             add_panel: RefCell::new(None),
             settings_panel: RefCell::new(None),
+            about_panel: RefCell::new(None),
         }
     }
 }
@@ -1594,6 +1743,23 @@ define_class!(
             let mtm = MainThreadMarker::from(self);
             self.show_main_window();
             self.open_settings_modal(mtm);
+        }
+
+        #[unsafe(method(onOpenAbout:))]
+        fn on_open_about(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            self.show_main_window();
+            self.open_about_modal(mtm);
+        }
+
+        #[unsafe(method(onAboutOpenGitHub:))]
+        fn on_about_open_github(&self, _sender: Option<&AnyObject>) {
+            open_url(GITHUB_REPO_URL);
+        }
+
+        #[unsafe(method(onAboutCheckUpdates:))]
+        fn on_about_check_updates(&self, _sender: Option<&AnyObject>) {
+            open_url(GITHUB_RELEASES_URL);
         }
 
         #[unsafe(method(onToggleLanguage:))]
@@ -2135,6 +2301,17 @@ impl AppDelegate {
         main_menu.addItem(&app_item);
         let app_menu = NSMenu::new(mtm);
         unsafe {
+            let about = NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &ns_str("About BoltDL / 关于 BoltDL"),
+                Some(sel!(onOpenAbout:)),
+                &ns_str(""),
+            );
+            about.setTarget(Some(self));
+            app_menu.addItem(&about);
+
+            app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+
             let prefs = NSMenuItem::initWithTitle_action_keyEquivalent(
                 mtm.alloc(),
                 &ns_str("Preferences / 设置..."),
@@ -2276,6 +2453,11 @@ impl AppDelegate {
             let mtm = MainThreadMarker::from(del);
             del.open_settings_modal(mtm);
         });
+        let on_about = Box::new(move || unsafe {
+            let del = &*(self_ptr as *const AppDelegate);
+            let mtm = MainThreadMarker::from(del);
+            del.open_about_modal(mtm);
+        });
         let on_refresh_1 = Box::new(move || unsafe {
             let del = &*(self_ptr as *const AppDelegate);
             del.redraw_all();
@@ -2285,6 +2467,7 @@ impl AppDelegate {
             CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(SIDEBAR_W, 590.0)),
             shared.clone(),
             on_settings,
+            on_about,
             on_refresh_1,
         );
         sidebar_effect.addSubview(&sidebar);
@@ -2619,7 +2802,7 @@ impl AppDelegate {
         let s = tr(cfg.language);
 
         let panel_w = 460.0;
-        let panel_h = 456.0;
+        let panel_h = 498.0;
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
@@ -2644,10 +2827,10 @@ impl AppDelegate {
             content.addSubview(&lbl);
         };
 
-        add_label(s.label_save_dir, 20.0, 416.0, panel_w - 40.0);
+        add_label(s.label_save_dir, 20.0, 458.0, panel_w - 40.0);
         let dir_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 386.0), CGSize::new(panel_w - 130.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 428.0), CGSize::new(panel_w - 130.0, 24.0)),
         );
         dir_field.setStringValue(&ns_str(&cfg.default_dir.to_string_lossy()));
         content.addSubview(&dir_field);
@@ -2661,40 +2844,40 @@ impl AppDelegate {
             )
         };
         browse_btn.setFrame(CGRect::new(
-            CGPoint::new(panel_w - 102.0, 382.0),
+            CGPoint::new(panel_w - 102.0, 424.0),
             CGSize::new(82.0, 32.0),
         ));
         browse_btn.setBezelStyle(NSBezelStyle::Push);
         content.addSubview(&browse_btn);
 
-        add_label(s.label_threads, 20.0, 354.0, 200.0);
+        add_label(s.label_threads, 20.0, 396.0, 200.0);
         let threads_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 324.0), CGSize::new(195.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 366.0), CGSize::new(195.0, 24.0)),
         );
         threads_field.setStringValue(&ns_str(&cfg.default_connections.to_string()));
         content.addSubview(&threads_field);
 
-        add_label(s.label_max_concurrent, 235.0, 354.0, 205.0);
+        add_label(s.label_max_concurrent, 235.0, 396.0, 205.0);
         let concurrent_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(235.0, 324.0), CGSize::new(205.0, 24.0)),
+            CGRect::new(CGPoint::new(235.0, 366.0), CGSize::new(205.0, 24.0)),
         );
         concurrent_field.setStringValue(&ns_str(&cfg.max_concurrent_tasks.to_string()));
         content.addSubview(&concurrent_field);
 
-        add_label(s.label_speed_limit, 20.0, 292.0, panel_w - 40.0);
+        add_label(s.label_speed_limit, 20.0, 334.0, panel_w - 40.0);
         let speed_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 262.0), CGSize::new(panel_w - 40.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 304.0), CGSize::new(panel_w - 40.0, 24.0)),
         );
         speed_field.setStringValue(&ns_str(&(cfg.speed_limit_bps / 1024).to_string()));
         content.addSubview(&speed_field);
 
-        add_label(s.label_proxy, 20.0, 232.0, panel_w - 40.0);
+        add_label(s.label_proxy, 20.0, 274.0, panel_w - 40.0);
         let proxy_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 202.0), CGSize::new(panel_w - 40.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 244.0), CGSize::new(panel_w - 40.0, 24.0)),
         );
         proxy_field.setPlaceholderString(Some(&ns_str(s.placeholder_proxy)));
         if let Some(p) = &cfg.proxy_url {
@@ -2702,7 +2885,7 @@ impl AppDelegate {
         }
         content.addSubview(&proxy_field);
 
-        add_label(s.label_theme, 20.0, 172.0, panel_w - 40.0);
+        add_label(s.label_theme, 20.0, 214.0, panel_w - 40.0);
         let theme_system_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
                 &ns_str(s.theme_system),
@@ -2712,7 +2895,7 @@ impl AppDelegate {
             )
         };
         theme_system_btn.setFrame(CGRect::new(
-            CGPoint::new(20.0, 144.0),
+            CGPoint::new(20.0, 186.0),
             CGSize::new(112.0, 22.0),
         ));
         theme_system_btn.setState(if cfg.theme == ThemeMode::System {
@@ -2731,7 +2914,7 @@ impl AppDelegate {
             )
         };
         theme_light_btn.setFrame(CGRect::new(
-            CGPoint::new(138.0, 144.0),
+            CGPoint::new(138.0, 186.0),
             CGSize::new(88.0, 22.0),
         ));
         theme_light_btn.setState(if cfg.theme == ThemeMode::Light {
@@ -2750,7 +2933,7 @@ impl AppDelegate {
             )
         };
         theme_dark_btn.setFrame(CGRect::new(
-            CGPoint::new(232.0, 144.0),
+            CGPoint::new(232.0, 186.0),
             CGSize::new(88.0, 22.0),
         ));
         theme_dark_btn.setState(if cfg.theme == ThemeMode::Dark {
@@ -2760,7 +2943,7 @@ impl AppDelegate {
         });
         content.addSubview(&theme_dark_btn);
 
-        add_label(s.label_close_action, 20.0, 112.0, panel_w - 40.0);
+        add_label(s.label_close_action, 20.0, 154.0, panel_w - 40.0);
         let close_min_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
                 &ns_str(s.close_minimize),
@@ -2770,7 +2953,7 @@ impl AppDelegate {
             )
         };
         close_min_btn.setFrame(CGRect::new(
-            CGPoint::new(20.0, 84.0),
+            CGPoint::new(20.0, 126.0),
             CGSize::new(196.0, 22.0),
         ));
         close_min_btn.setState(if cfg.minimize_to_tray {
@@ -2789,7 +2972,7 @@ impl AppDelegate {
             )
         };
         close_quit_btn.setFrame(CGRect::new(
-            CGPoint::new(222.0, 84.0),
+            CGPoint::new(222.0, 126.0),
             CGSize::new(140.0, 22.0),
         ));
         close_quit_btn.setState(if !cfg.minimize_to_tray {
@@ -2799,7 +2982,7 @@ impl AppDelegate {
         });
         content.addSubview(&close_quit_btn);
 
-        add_label(s.label_language, 20.0, 56.0, 140.0);
+        add_label(s.label_language, 20.0, 96.0, 140.0);
         let lang_zh_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
                 &ns_str("简体中文"),
@@ -2809,7 +2992,7 @@ impl AppDelegate {
             )
         };
         lang_zh_btn.setFrame(CGRect::new(
-            CGPoint::new(20.0, 26.0),
+            CGPoint::new(20.0, 68.0),
             CGSize::new(100.0, 22.0),
         ));
         lang_zh_btn.setState(if cfg.language == Language::ZhCn {
@@ -2828,7 +3011,7 @@ impl AppDelegate {
             )
         };
         lang_en_btn.setFrame(CGRect::new(
-            CGPoint::new(124.0, 26.0),
+            CGPoint::new(124.0, 68.0),
             CGSize::new(90.0, 22.0),
         ));
         lang_en_btn.setState(if cfg.language == Language::EnUs {
@@ -2837,6 +3020,21 @@ impl AppDelegate {
             NSControlStateValueOff
         });
         content.addSubview(&lang_en_btn);
+
+        let about_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &ns_str(&format!("{} · v{}", s.btn_about_updates, env!("CARGO_PKG_VERSION"))),
+                Some(self),
+                Some(sel!(onOpenAbout:)),
+                mtm,
+            )
+        };
+        about_btn.setFrame(CGRect::new(
+            CGPoint::new(20.0, 20.0),
+            CGSize::new(178.0, 32.0),
+        ));
+        about_btn.setBezelStyle(NSBezelStyle::Push);
+        content.addSubview(&about_btn);
 
         let cancel_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -2887,6 +3085,89 @@ impl AppDelegate {
             lang_zh_btn,
             lang_en_btn,
         });
+    }
+
+    fn open_about_modal(&self, mtm: MainThreadMarker) {
+        if let Some(old) = self.ivars().about_panel.borrow_mut().take() {
+            old.close();
+        }
+        let shared = self.ivars().shared.get().unwrap();
+        let lang = shared.manager.config().language;
+        let s = tr(lang);
+
+        let panel_w = 384.0;
+        let panel_h = 336.0;
+        let footer_h = 60.0;
+        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+            mtm.alloc(),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(panel_w, panel_h)),
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        panel.setTitle(&ns_str(s.modal_about_title));
+        panel.setFloatingPanel(true);
+        panel.center();
+
+        let content = panel.contentView().unwrap();
+
+        let hero = AboutHeroView::new(
+            mtm,
+            CGRect::new(
+                CGPoint::new(0.0, footer_h),
+                CGSize::new(panel_w, panel_h - footer_h),
+            ),
+            lang,
+        );
+        let desc_lbl = NSTextField::wrappingLabelWithString(&ns_str(s.about_desc), mtm);
+        desc_lbl.setFrame(CGRect::new(
+            CGPoint::new(26.0, 172.0),
+            CGSize::new(panel_w - 52.0, 48.0),
+        ));
+        desc_lbl.setFont(Some(&NSFont::systemFontOfSize_weight(
+            11.5,
+            unsafe { NSFontWeightRegular },
+        )));
+        desc_lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        desc_lbl.setAlignment(NSTextAlignment::Center);
+        hero.addSubview(&desc_lbl);
+        content.addSubview(&hero);
+
+        let btn_w = (panel_w - 48.0 - 12.0) / 2.0;
+        let github_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &ns_str(s.btn_github),
+                Some(self),
+                Some(sel!(onAboutOpenGitHub:)),
+                mtm,
+            )
+        };
+        github_btn.setFrame(CGRect::new(
+            CGPoint::new(24.0, 14.0),
+            CGSize::new(btn_w, 32.0),
+        ));
+        github_btn.setBezelStyle(NSBezelStyle::Push);
+        content.addSubview(&github_btn);
+
+        let updates_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &ns_str(s.btn_check_updates),
+                Some(self),
+                Some(sel!(onAboutCheckUpdates:)),
+                mtm,
+            )
+        };
+        updates_btn.setFrame(CGRect::new(
+            CGPoint::new(24.0 + btn_w + 12.0, 14.0),
+            CGSize::new(btn_w, 32.0),
+        ));
+        updates_btn.setBezelStyle(NSBezelStyle::Push);
+        updates_btn.setKeyEquivalent(&ns_str("\r"));
+        content.addSubview(&updates_btn);
+
+        panel.makeKeyAndOrderFront(None);
+        *self.ivars().about_panel.borrow_mut() = Some(panel);
     }
 }
 

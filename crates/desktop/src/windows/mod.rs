@@ -4,8 +4,9 @@ mod canvas;
 
 use canvas::{rgb, Canvas};
 use crate::platform::{
-    extract_http_urls, format_task_meta, format_task_right_status, open_file,
-    reveal_task_in_folder, truncate_middle, FilterTab,
+    extract_http_urls, format_task_meta, format_task_right_status, open_file, open_url,
+    reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE,
+    GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
     format_speed, parse_header_lines, theme_button_label, tr, CloseDecision, DownloadManager,
@@ -196,6 +197,7 @@ enum ActiveView {
 enum OverlayKind {
     Add,
     UpdateUrl(TaskId),
+    About,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -234,6 +236,9 @@ enum HitAction {
     Tab(FilterTab),
     ToggleTheme,
     ToggleSettings,
+    OpenAbout,
+    OpenGitHub,
+    OpenReleases,
     NewDownload,
     PauseAll,
     ResumeAll,
@@ -933,6 +938,110 @@ fn compute_update_url_layout(width: i32, height: i32, dpi: u32) -> UpdateUrlLayo
     }
 }
 
+struct AboutOverlayLayout {
+    card: RECT,
+    header_div_y: i32,
+    footer_div_y: i32,
+    title: RECT,
+    close_btn: RECT,
+    badge: RECT,
+    brand: RECT,
+    version_pill: RECT,
+    tagline: RECT,
+    desc: RECT,
+    meta_box: RECT,
+    github_btn: RECT,
+    updates_btn: RECT,
+}
+
+fn compute_about_layout(width: i32, height: i32, dpi: u32) -> AboutOverlayLayout {
+    let pad = scale(22, dpi);
+    let cw = scale(412, dpi).min((width - scale(48, dpi)).max(scale(320, dpi)));
+    let ch = scale(366, dpi);
+    let cx = (width - cw) / 2;
+    let cy = ((height - ch) / 2).max(scale(16, dpi));
+    let card = rect_xywh(cx, cy, cw, ch);
+
+    let header_h = scale(48, dpi);
+    let footer_h = scale(56, dpi);
+    let header_div_y = cy + header_h;
+    let footer_div_y = cy + ch - footer_h;
+
+    let close_sz = scale(28, dpi);
+    let close_btn = rect_xywh(
+        card.right - pad - close_sz + scale(4, dpi),
+        cy + (header_h - close_sz) / 2,
+        close_sz,
+        close_sz,
+    );
+    let title = RECT {
+        left: cx + pad,
+        top: cy,
+        right: close_btn.left - scale(8, dpi),
+        bottom: header_div_y,
+    };
+
+    let inner_x = cx + pad;
+    let inner_w = cw - pad * 2;
+
+    let badge_sz = scale(56, dpi);
+    let badge = rect_xywh(
+        cx + (cw - badge_sz) / 2,
+        header_div_y + scale(18, dpi),
+        badge_sz,
+        badge_sz,
+    );
+    let brand = rect_xywh(inner_x, badge.bottom + scale(8, dpi), inner_w, scale(26, dpi));
+    let pill_w = scale(68, dpi);
+    let version_pill = rect_xywh(
+        cx + (cw - pill_w) / 2,
+        brand.bottom + scale(4, dpi),
+        pill_w,
+        scale(20, dpi),
+    );
+    let tagline = rect_xywh(
+        inner_x,
+        version_pill.bottom + scale(10, dpi),
+        inner_w,
+        scale(22, dpi),
+    );
+    let desc = rect_xywh(
+        inner_x + scale(4, dpi),
+        tagline.bottom + scale(4, dpi),
+        inner_w - scale(8, dpi),
+        scale(48, dpi),
+    );
+    let meta_box = rect_xywh(
+        inner_x,
+        desc.bottom + scale(8, dpi),
+        inner_w,
+        scale(30, dpi),
+    );
+
+    let btn_h = scale(32, dpi);
+    let btn_y = footer_div_y + (footer_h - btn_h) / 2;
+    let gap = scale(12, dpi);
+    let half_w = (inner_w - gap) / 2;
+    let github_btn = rect_xywh(inner_x, btn_y, half_w, btn_h);
+    let updates_btn = rect_xywh(github_btn.right + gap, btn_y, inner_w - half_w - gap, btn_h);
+
+    AboutOverlayLayout {
+        card,
+        header_div_y,
+        footer_div_y,
+        title,
+        close_btn,
+        badge,
+        brand,
+        version_pill,
+        tagline,
+        desc,
+        meta_box,
+        github_btn,
+        updates_btn,
+    }
+}
+
 struct SettingsPageLayout {
     header_title: RECT,
     cancel_btn: RECT,
@@ -956,6 +1065,11 @@ struct SettingsPageLayout {
     close_chips: [(usize, RECT); 2],
     lang_label: RECT,
     lang_chips: [(usize, RECT); 2],
+    card3: RECT,
+    about_title: RECT,
+    about_meta: RECT,
+    about_github_btn: RECT,
+    about_updates_btn: RECT,
     total_content_h: i32,
 }
 
@@ -1065,7 +1179,33 @@ fn compute_settings_layout(width: i32, dpi: u32, scroll_y: i32) -> SettingsPageL
         bottom: c2_bottom,
     };
 
-    let total_content_h = (c2_bottom + scroll_y) - th + scale(22, dpi);
+    // Card 3: About & Updates
+    let c3_top = c2_bottom + scale(14, dpi);
+    let c3_h = scale(72, dpi);
+    let c3_bottom = c3_top + c3_h;
+    let card3 = RECT {
+        left: card_x,
+        top: c3_top,
+        right: card_x + card_w,
+        bottom: c3_bottom,
+    };
+    let a_btn_h = scale(30, dpi);
+    let a_btn_y = c3_top + (c3_h - a_btn_h) / 2;
+    let upd_w = scale(106, dpi);
+    let gh_w = scale(96, dpi);
+    let about_updates_btn = rect_xywh(ix + iw - upd_w, a_btn_y, upd_w, a_btn_h);
+    let about_github_btn = rect_xywh(
+        about_updates_btn.left - scale(8, dpi) - gh_w,
+        a_btn_y,
+        gh_w,
+        a_btn_h,
+    );
+    let about_text_x = ix + scale(34, dpi);
+    let about_text_w = (about_github_btn.left - scale(12, dpi) - about_text_x).max(60);
+    let about_title = rect_xywh(about_text_x, c3_top + scale(16, dpi), about_text_w, scale(20, dpi));
+    let about_meta = rect_xywh(about_text_x, c3_top + scale(38, dpi), about_text_w, scale(18, dpi));
+
+    let total_content_h = (c3_bottom + scroll_y) - th + scale(22, dpi);
 
     SettingsPageLayout {
         header_title,
@@ -1090,6 +1230,11 @@ fn compute_settings_layout(width: i32, dpi: u32, scroll_y: i32) -> SettingsPageL
         close_chips,
         lang_label,
         lang_chips,
+        card3,
+        about_title,
+        about_meta,
+        about_github_btn,
+        about_updates_btn,
         total_content_h,
     }
 }
@@ -1258,6 +1403,7 @@ unsafe fn sync_active_edits_layout(hwnd: HWND) {
                     })
                     .collect()
             }
+            Some(OverlayKind::About) => Vec::new(),
             None if st.view == ActiveView::Settings => {
                 let lay = compute_settings_layout(width, dpi, st.settings_scroll_y);
                 st.active_edits
@@ -1508,8 +1654,27 @@ unsafe fn open_update_url_overlay(hwnd: HWND, task_id: TaskId) {
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
+unsafe fn open_about_overlay(hwnd: HWND) {
+    set_active_edits_visible(false);
+    APP_STATE.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.overlay = Some(OverlayKind::About);
+            st.hovered_hit = None;
+        }
+    });
+    let _ = SetFocus(Some(hwnd));
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
 unsafe fn close_overlay(hwnd: HWND) {
-    destroy_active_edits();
+    let was_about = APP_STATE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|st| matches!(st.overlay, Some(OverlayKind::About)))
+    });
+    if !was_about {
+        destroy_active_edits();
+    }
     APP_STATE.with(|c| {
         if let Some(st) = c.borrow_mut().as_mut() {
             st.overlay = None;
@@ -1517,6 +1682,9 @@ unsafe fn close_overlay(hwnd: HWND) {
             st.hovered_hit = None;
         }
     });
+    if was_about {
+        sync_active_edits_layout(hwnd);
+    }
     let _ = SetFocus(Some(hwnd));
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
@@ -1946,6 +2114,18 @@ unsafe fn paint_main_window(hwnd: HWND) {
         canvas.fill_rect(rect_xywh(sw - div_px, 0, div_px, height), pal.border);
         canvas.fill_rect(rect_xywh(sw, th - div_px, width - sw, div_px), pal.border);
 
+        let brand_r = rect_xywh(scale(10, dpi), scale(12, dpi), sw - scale(20, dpi), scale(54, dpi));
+        let brand_hov = !has_modal && hovered_hit == Some(hits.len());
+        if brand_hov {
+            canvas.fill_round_rect(brand_r, scale_f(8.0, dpi), pal.sidebar_hover, None);
+        }
+        if !has_modal {
+            hits.push(HitZone {
+                rect: brand_r,
+                action: HitAction::OpenAbout,
+                pointer: true,
+            });
+        }
         canvas.draw_velocity_bolt(scale_f(16.0, dpi), scale_f(20.0, dpi), scale_f(22.0, dpi));
         canvas.draw_text(
             "BoltDL",
@@ -2129,6 +2309,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
             // Body cards first, then top bar on top so scrolling clips cleanly under top bar
             canvas.fill_round_rect(lay.card1, scale_f(11.0, dpi), pal.card_bg, Some((pal.border, bw)));
             canvas.fill_round_rect(lay.card2, scale_f(11.0, dpi), pal.card_bg, Some((pal.border, bw)));
+            canvas.fill_round_rect(lay.card3, scale_f(11.0, dpi), pal.card_bg, Some((pal.border, bw)));
 
             for (fid, lbl_r, box_r, lbl) in [
                 (ID_SET_DIR, lay.dir_label, lay.dir_box, s.label_save_dir),
@@ -2238,6 +2419,70 @@ unsafe fn paint_main_window(hwnd: HWND) {
                             pointer: true,
                         });
                     }
+                }
+            }
+
+            if lay.card3.bottom > th {
+                let bolt_sz = scale_f(24.0, dpi);
+                let bolt_x = (lay.card3.left + scale(18, dpi)) as f32;
+                let bolt_y = (lay.card3.top + (lay.card3.bottom - lay.card3.top - scale(24, dpi)) / 2) as f32;
+                canvas.draw_velocity_bolt(bolt_x, bolt_y, bolt_sz);
+                canvas.draw_text(
+                    &format!("{} v{}", s.app_name, env!("CARGO_PKG_VERSION")),
+                    lay.about_title,
+                    f_title,
+                    pal.text,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                canvas.draw_text(
+                    &format!(
+                        "{}: {} · {}: {}",
+                        s.about_author_label, APP_AUTHOR, s.about_license_label, APP_LICENSE
+                    ),
+                    lay.about_meta,
+                    f_meta,
+                    pal.text_muted,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                let gh_hov = !has_modal && hovered_hit == Some(hits.len());
+                draw_button(
+                    &mut canvas,
+                    lay.about_github_btn,
+                    s.btn_github,
+                    BtnKind::Secondary,
+                    gh_hov,
+                    &pal,
+                    dpi,
+                    bw,
+                    f_meta,
+                    f_body,
+                );
+                if !has_modal && lay.about_github_btn.top >= th {
+                    hits.push(HitZone {
+                        rect: lay.about_github_btn,
+                        action: HitAction::OpenGitHub,
+                        pointer: true,
+                    });
+                }
+                let upd_hov = !has_modal && hovered_hit == Some(hits.len());
+                draw_button(
+                    &mut canvas,
+                    lay.about_updates_btn,
+                    s.btn_check_updates,
+                    BtnKind::Primary,
+                    upd_hov,
+                    &pal,
+                    dpi,
+                    bw,
+                    f_meta,
+                    f_body,
+                );
+                if !has_modal && lay.about_updates_btn.top >= th {
+                    hits.push(HitZone {
+                        rect: lay.about_updates_btn,
+                        action: HitAction::OpenReleases,
+                        pointer: true,
+                    });
                 }
             }
 
@@ -2898,6 +3143,159 @@ unsafe fn paint_main_window(hwnd: HWND) {
                             hits.push(HitZone {
                                 rect: r,
                                 action: HitAction::FormBtn(bid),
+                                pointer: true,
+                            });
+                        }
+                    }
+                }
+                OverlayKind::About => {
+                    let lay = compute_about_layout(width, height, dpi);
+                    st.overlay_card_rect = Some(lay.card);
+                    canvas.draw_drop_shadow(
+                        lay.card,
+                        card_rad,
+                        scale_f(26.0, dpi),
+                        scale_f(8.0, dpi),
+                        pal.shadow_alpha,
+                    );
+                    canvas.fill_round_rect(
+                        lay.card,
+                        card_rad,
+                        pal.overlay_bg,
+                        Some((pal.border, bw)),
+                    );
+                    let f_pad = scale(1, dpi);
+                    canvas.fill_round_rect(
+                        RECT {
+                            left: lay.card.left + f_pad,
+                            top: lay.footer_div_y,
+                            right: lay.card.right - f_pad,
+                            bottom: lay.card.bottom - f_pad,
+                        },
+                        card_rad - 1.0,
+                        pal.overlay_footer_bg,
+                        None,
+                    );
+                    canvas.fill_rect(
+                        RECT {
+                            left: lay.card.left + f_pad,
+                            top: lay.footer_div_y,
+                            right: lay.card.right - f_pad,
+                            bottom: lay.footer_div_y + scale(12, dpi),
+                        },
+                        pal.overlay_footer_bg,
+                    );
+                    canvas.fill_rect(
+                        RECT {
+                            left: lay.card.left + f_pad,
+                            top: lay.header_div_y,
+                            right: lay.card.right - f_pad,
+                            bottom: lay.header_div_y + div_px,
+                        },
+                        pal.border,
+                    );
+                    canvas.fill_rect(
+                        RECT {
+                            left: lay.card.left + f_pad,
+                            top: lay.footer_div_y,
+                            right: lay.card.right - f_pad,
+                            bottom: lay.footer_div_y + div_px,
+                        },
+                        pal.border,
+                    );
+
+                    canvas.draw_text(
+                        s.modal_about_title,
+                        lay.title,
+                        f_heading,
+                        pal.text,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    let close_hov = !alert_on_top && hovered_hit == Some(hits.len());
+                    draw_close_button(&mut canvas, lay.close_btn, close_hov, &pal, dpi);
+                    if !alert_on_top {
+                        hits.push(HitZone {
+                            rect: lay.close_btn,
+                            action: HitAction::CloseOverlay,
+                            pointer: true,
+                        });
+                    }
+
+                    // Centered squircle emblem + Velocity Bolt mark
+                    canvas.fill_round_rect(
+                        lay.badge,
+                        scale_f(14.0, dpi),
+                        pal.accent_soft,
+                        Some((pal.chip_sel_border, bw)),
+                    );
+                    let bolt_sz = scale_f(34.0, dpi);
+                    canvas.draw_velocity_bolt(
+                        lay.badge.left as f32 + ((lay.badge.right - lay.badge.left) as f32 - bolt_sz) / 2.0,
+                        lay.badge.top as f32 + ((lay.badge.bottom - lay.badge.top) as f32 - bolt_sz) / 2.0,
+                        bolt_sz,
+                    );
+
+                    canvas.draw_text(
+                        s.app_name,
+                        lay.brand,
+                        f_brand,
+                        pal.text,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    canvas.fill_round_rect(
+                        lay.version_pill,
+                        scale_f(10.0, dpi),
+                        pal.accent_soft,
+                        None,
+                    );
+                    canvas.draw_text(
+                        &format!("v{}", env!("CARGO_PKG_VERSION")),
+                        lay.version_pill,
+                        f_badge,
+                        pal.accent,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    canvas.draw_text(
+                        s.about_tagline,
+                        lay.tagline,
+                        f_title,
+                        pal.text,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    canvas.draw_text(
+                        s.about_desc,
+                        lay.desc,
+                        f_meta,
+                        pal.text_secondary,
+                        DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL,
+                    );
+                    canvas.fill_round_rect(
+                        lay.meta_box,
+                        scale_f(8.0, dpi),
+                        pal.input_bg,
+                        Some((pal.border, bw)),
+                    );
+                    canvas.draw_text(
+                        &format!(
+                            "{}: {}  ·  {}: {}  ·  Pure Rust",
+                            s.about_author_label, APP_AUTHOR, s.about_license_label, APP_LICENSE
+                        ),
+                        lay.meta_box,
+                        f_meta,
+                        pal.text_muted,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+
+                    for (act, r, lbl, kind) in [
+                        (HitAction::OpenGitHub, lay.github_btn, s.btn_github, BtnKind::Secondary),
+                        (HitAction::OpenReleases, lay.updates_btn, s.btn_check_updates, BtnKind::Primary),
+                    ] {
+                        let hov = !alert_on_top && hovered_hit == Some(hits.len());
+                        draw_button(&mut canvas, r, lbl, kind, hov, &pal, dpi, bw, f_meta, f_body);
+                        if !alert_on_top {
+                            hits.push(HitZone {
+                                rect: r,
+                                action: act,
                                 pointer: true,
                             });
                         }
@@ -3645,6 +4043,9 @@ unsafe extern "system" fn main_wnd_proc(
                     HitAction::AlertCancel => dismiss_alert_overlay(hwnd, false),
                     HitAction::CloseOverlay => close_overlay(hwnd),
                     HitAction::NewDownload => open_add_overlay(hwnd, None),
+                    HitAction::OpenAbout => open_about_overlay(hwnd),
+                    HitAction::OpenGitHub => open_url(GITHUB_REPO_URL),
+                    HitAction::OpenReleases => open_url(GITHUB_RELEASES_URL),
                     HitAction::ToggleSettings => {
                         let currently_settings = APP_STATE.with(|c| {
                             c.borrow()
@@ -3894,7 +4295,10 @@ unsafe fn handle_form_key_event(main_hwnd: HWND, msg: &MSG) -> bool {
         let next_ed = APP_STATE.with(|c| {
             let b = c.borrow();
             let st = b.as_ref()?;
-            if st.alert.is_some() || st.active_edits.is_empty() {
+            if st.alert.is_some()
+                || matches!(st.overlay, Some(OverlayKind::About))
+                || st.active_edits.is_empty()
+            {
                 return None;
             }
             let len = st.active_edits.len();
@@ -3930,6 +4334,7 @@ unsafe fn handle_form_key_event(main_hwnd: HWND, msg: &MSG) -> bool {
             match st.overlay {
                 Some(OverlayKind::Add) => Some((2u8, ID_ADD_OK)),
                 Some(OverlayKind::UpdateUrl(_)) => Some((2u8, ID_UPD_OK)),
+                Some(OverlayKind::About) => None,
                 None if st.view == ActiveView::Settings => Some((2u8, ID_SET_OK)),
                 None => None,
             }

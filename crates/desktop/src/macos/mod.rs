@@ -13,10 +13,11 @@ use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearance, NSAppearanceNameAqua,
     NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationOptions,
     NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSBezierPath,
-    NSBezelStyle, NSButton, NSColor, NSControlStateValueOff, NSControlStateValueOn, NSCursor,
+    NSBezelStyle, NSButton, NSCellImagePosition, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSCursor,
     NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName,
-    NSMenu, NSMenuItem, NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeFileURL,
+    NSImage, NSMenu, NSMenuItem, NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeFileURL,
     NSPasteboardTypeString, NSPasteboardTypeURL, NSRunningApplication, NSScrollView, NSStatusBar,
     NSStatusItem,
     NSStringDrawing, NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
@@ -312,6 +313,54 @@ fn draw_velocity_bolt(origin: CGPoint, size: CGFloat, mono_color: Option<&NSColo
         accent_blue().setFill();
     }
     body.fill();
+}
+
+/// Draws the small-size optical cut (`assets/logo/dist/desktop/boltdl-menubar-black.svg`)
+/// with a wider air gap for 16–24px macOS menu bar legibility.
+fn draw_velocity_bolt_menubar(origin: CGPoint, size: CGFloat, color: &NSColor) {
+    let s = size / 256.0;
+    let pt = |x: CGFloat, y: CGFloat| CGPoint::new(origin.x + x * s, origin.y + y * s);
+
+    color.setFill();
+
+    let top = NSBezierPath::bezierPath();
+    top.moveToPoint(pt(145.1, 18.0));
+    top.lineToPoint(pt(201.1, 18.0));
+    top.lineToPoint(pt(176.9, 60.0));
+    top.lineToPoint(pt(120.9, 60.0));
+    top.closePath();
+    top.fill();
+
+    let body = NSBezierPath::bezierPath();
+    body.moveToPoint(pt(107.0, 84.0));
+    body.lineToPoint(pt(163.0, 84.0));
+    body.lineToPoint(pt(142.2, 120.0));
+    body.lineToPoint(pt(197.3, 120.0));
+    body.lineToPoint(pt(128.0, 240.0));
+    body.lineToPoint(pt(57.0, 169.0));
+    body.lineToPoint(pt(104.0, 169.0));
+    body.lineToPoint(pt(120.7, 140.0));
+    body.lineToPoint(pt(74.7, 140.0));
+    body.closePath();
+    body.fill();
+}
+
+/// Creates a resolution-independent macOS menu bar template `NSImage` for `NSStatusBarButton`.
+fn create_menubar_icon() -> Retained<NSImage> {
+    let size = CGSize::new(16.0, 18.0);
+    let handler = block2::RcBlock::new(|rect: CGRect| -> objc2::runtime::Bool {
+        let icon_size = rect.size.height;
+        let origin = CGPoint::new(
+            rect.origin.x + (rect.size.width - icon_size) / 2.0,
+            rect.origin.y,
+        );
+        draw_velocity_bolt_menubar(origin, icon_size, &NSColor::blackColor());
+        objc2::runtime::Bool::YES
+    });
+    let img = NSImage::imageWithSize_flipped_drawingHandler(size, true, &handler);
+    img.setTemplate(true);
+    img.setAccessibilityDescription(Some(&ns_str("BoltDL")));
+    img
 }
 
 fn apply_app_theme(mtm: MainThreadMarker, theme: ThemeMode) {
@@ -2072,7 +2121,11 @@ impl AppDelegate {
             let font =
                 NSFont::monospacedDigitSystemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium });
             btn.setFont(Some(&font));
-            btn.setTitle(&ns_str("⚡"));
+            let icon = create_menubar_icon();
+            btn.setImage(Some(&icon));
+            btn.setImagePosition(NSCellImagePosition::ImageOnly);
+            btn.setImageHugsTitle(true);
+            btn.setTitle(&ns_str(""));
         }
 
         let menu = NSMenu::new(mtm);
@@ -2141,12 +2194,13 @@ impl AppDelegate {
         let s = tr(snap.config.language);
         if let Some(item) = self.ivars().status_item.get() {
             if let Some(btn) = item.button(mtm) {
-                let title = if snap.active_count > 0 {
-                    format!("⚡ ↓ {}", format_speed(snap.total_speed_bps))
+                if snap.active_count > 0 {
+                    btn.setImagePosition(NSCellImagePosition::ImageLeft);
+                    btn.setTitle(&ns_str(&format!("↓ {}", format_speed(snap.total_speed_bps))));
                 } else {
-                    "⚡".to_string()
-                };
-                btn.setTitle(&ns_str(&title));
+                    btn.setImagePosition(NSCellImagePosition::ImageOnly);
+                    btn.setTitle(&ns_str(""));
+                }
             }
         }
         if let Some(it) = self.ivars().status_show_item.get() {
@@ -2991,4 +3045,20 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
     let proto = ProtocolObject::from_ref(&*delegate);
     app.setDelegate(Some(proto));
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_create_menubar_icon_is_template() {
+        let icon = create_menubar_icon();
+        assert!(icon.isTemplate());
+        assert_eq!(icon.size(), CGSize::new(16.0, 18.0));
+        assert_eq!(
+            icon.accessibilityDescription().map(|s| s.to_string()),
+            Some("BoltDL".to_string())
+        );
+    }
 }

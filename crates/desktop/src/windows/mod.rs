@@ -10,19 +10,21 @@ use boltdl_core::{
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM,
     LRESULT, POINT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject,
-    InvalidateRect, Polygon, RoundRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
-    CLEARTYPE_QUALITY,
+    InvalidateRect, Polygon, RoundRect, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FF_SWISS, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
     HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
@@ -40,6 +42,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::{
+    InitCommonControlsEx, SetWindowTheme, EM_SETCUEBANNER, ICC_STANDARD_CLASSES,
+    INITCOMMONCONTROLSEX,
+};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -53,30 +59,33 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowTextLengthW, GetWindowTextW, IsIconic, LoadCursorW, LoadIconW, LoadImageW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK,
-    BM_SETCHECK, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_DBLCLKS, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_MULTILINE, ES_WANTRETURN, HICON, HMENU, HTCLIENT,
-    IDC_ARROW, IDC_HAND, IDI_APPLICATION, IDYES, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
-    MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO,
-    MF_SEPARATOR, MF_STRING, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SW_HIDE,
-    SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT,
-    WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_GROUP, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsDialogMessageW, IsIconic, LoadCursorW,
+    LoadIconW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu,
+    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
+    BS_PUSHBUTTON, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_MULTILINE,
+    ES_WANTRETURN, HICON, HMENU, HTCLIENT, IDC_ARROW, IDC_HAND, IDCANCEL, IDI_APPLICATION, IDOK,
+    IDYES, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MB_DEFBUTTON2, MB_ICONQUESTION, MB_ICONWARNING,
+    MB_OK, MB_YESNO, MF_SEPARATOR, MF_STRING, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_COPYDATA, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEWHEEL,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_GROUP,
+    WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_SHOW: u32 = WM_APP + 3;
-const WM_APP_TOAST: u32 = WM_APP + 4;
 
 const TRAY_ICON_ID: u32 = 1;
 /// Embedded `.ico` resource ID matching `set_icon_with_id(..., "1")` in `crates/desktop/build.rs`.
 const APP_ICON_RES_ID: PCWSTR = PCWSTR(1usize as *const u16);
 const COPYDATA_ADD_URLS: usize = 0x424F_4C54;
+
+const CMD_IDOK: usize = IDOK.0 as usize;
+const CMD_IDCANCEL: usize = IDCANCEL.0 as usize;
 
 const ID_ADD_URL: usize = 1001;
 const ID_ADD_DIR: usize = 1002;
@@ -118,7 +127,6 @@ const CMD_CTX_OPEN: usize = 5001;
 const CMD_CTX_REVEAL: usize = 5002;
 const CMD_CTX_COPY_URL: usize = 5003;
 const CMD_CTX_UPDATE_URL: usize = 5004;
-const CMD_CTX_COPY_SHA256: usize = 5005;
 const CMD_CTX_VIEW_ERROR: usize = 5006;
 const CMD_CTX_DELETE_RECORD: usize = 5007;
 const CMD_CTX_DELETE_FILE: usize = 5008;
@@ -207,11 +215,6 @@ struct CardZone {
     id: TaskId,
 }
 
-enum WinToast {
-    Sha256Ready { filename: String, hash: String },
-    Sha256Error { error: String },
-}
-
 struct Palette {
     bg: COLORREF,
     sidebar_bg: COLORREF,
@@ -295,7 +298,10 @@ struct WinAppState {
     update_url_hwnd: Option<HWND>,
     update_url_font: Option<HFONT>,
     update_url_task_id: Option<TaskId>,
-    toasts: Arc<Mutex<Vec<WinToast>>>,
+    modal_light_bg: HBRUSH,
+    modal_light_edit: HBRUSH,
+    modal_dark_bg: HBRUSH,
+    modal_dark_edit: HBRUSH,
     last_tray_tip: String,
 }
 
@@ -344,6 +350,102 @@ unsafe fn apply_window_theme(hwnd: HWND, dark_mode: bool) {
         &dark_val as *const i32 as *const std::ffi::c_void,
         std::mem::size_of::<i32>() as u32,
     );
+    let corner_pref = DWMWCP_ROUND;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &corner_pref as *const _ as *const std::ffi::c_void,
+        std::mem::size_of_val(&corner_pref) as u32,
+    );
+}
+
+unsafe fn center_modal_on_parent(parent: HWND, w_px: i32, h_px: i32) -> (i32, i32) {
+    let mut pr = RECT::default();
+    if GetWindowRect(parent, &mut pr).is_ok() {
+        let px = pr.left + ((pr.right - pr.left) - w_px) / 2;
+        let py = pr.top + ((pr.bottom - pr.top) - h_px) / 2;
+        (px.max(24), py.max(24))
+    } else {
+        (CW_USEDEFAULT, CW_USEDEFAULT)
+    }
+}
+
+unsafe fn apply_control_theme(ctrl: HWND, dark_mode: bool, is_radio: bool) {
+    if is_radio {
+        if dark_mode {
+            // Clear Explorer visual styles on dark-mode radio buttons so WM_CTLCOLORSTATIC
+            // renders crisp light text over the dark modal background.
+            let _ = SetWindowTheme(ctrl, w!(""), w!(""));
+        } else {
+            let _ = SetWindowTheme(ctrl, w!("Explorer"), PCWSTR::null());
+        }
+    } else if dark_mode {
+        let _ = SetWindowTheme(ctrl, w!("DarkMode_Explorer"), PCWSTR::null());
+    } else {
+        let _ = SetWindowTheme(ctrl, w!("Explorer"), PCWSTR::null());
+    }
+}
+
+unsafe fn set_edit_cue_banner(ctrl: HWND, placeholder: &str) {
+    let wide = to_wide(placeholder);
+    SendMessageW(
+        ctrl,
+        EM_SETCUEBANNER,
+        Some(WPARAM(1)),
+        Some(LPARAM(wide.as_ptr() as isize)),
+    );
+}
+
+unsafe fn handle_modal_theme_msg(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    _lparam: LPARAM,
+) -> Option<LRESULT> {
+    let (bg_col, edit_col, text_col, bg_brush, edit_brush) = APP_STATE.with(|c| {
+        let b = c.borrow();
+        let st = b.as_ref()?;
+        if st.dark_mode {
+            Some((
+                rgb(30, 32, 38),
+                rgb(40, 43, 52),
+                rgb(244, 244, 246),
+                st.modal_dark_bg,
+                st.modal_dark_edit,
+            ))
+        } else {
+            Some((
+                rgb(246, 248, 251),
+                rgb(255, 255, 255),
+                rgb(24, 26, 32),
+                st.modal_light_bg,
+                st.modal_light_edit,
+            ))
+        }
+    })?;
+
+    match msg {
+        WM_ERASEBKGND => {
+            let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let _ = FillRect(hdc, &rc, bg_brush);
+            Some(LRESULT(1))
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
+            SetTextColor(hdc, text_col);
+            SetBkColor(hdc, bg_col);
+            Some(LRESULT(bg_brush.0 as isize))
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
+            SetTextColor(hdc, text_col);
+            SetBkColor(hdc, edit_col);
+            Some(LRESULT(edit_brush.0 as isize))
+        }
+        _ => None,
+    }
 }
 
 fn read_clipboard_text(hwnd: HWND) -> Option<String> {
@@ -1191,15 +1293,16 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
     let dpi = GetDpiForWindow(parent).max(96);
     let w_px = scale(500, dpi);
     let h_px = scale(410, dpi);
+    let (mx, my) = center_modal_on_parent(parent, w_px, h_px);
     let title_w = to_wide(s.modal_new_title);
 
     let Ok(hwnd) = CreateWindowExW(
-        Default::default(),
+        WS_EX_DLGMODALFRAME,
         w!("BoltAddModalClass"),
         PCWSTR(title_w.as_ptr()),
         WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
+        mx,
+        my,
         w_px,
         h_px,
         Some(parent),
@@ -1213,16 +1316,19 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
 
     let font = create_ui_font(9, FW_NORMAL.0 as i32, dpi);
     let mk = |class: PCWSTR,
+              ex_style: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE,
               text: &str,
               style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
               x: i32,
               y: i32,
               w: i32,
               h: i32,
-              id: usize| {
+              id: usize,
+              theme_ctrl: bool|
+     -> Option<HWND> {
         let tw = to_wide(text);
-        if let Ok(ch) = CreateWindowExW(
-            Default::default(),
+        let ch = CreateWindowExW(
+            ex_style,
             class,
             PCWSTR(tw.as_ptr()),
             WS_CHILD | WS_VISIBLE | style,
@@ -1234,22 +1340,26 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
             Some(HMENU(id as *mut std::ffi::c_void)),
             Some(hinst.into()),
             None,
-        ) {
-            SendMessageW(
-                ch,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(1)),
-            );
+        )
+        .ok()?;
+        SendMessageW(
+            ch,
+            WM_SETFONT,
+            Some(WPARAM(font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+        if theme_ctrl {
+            apply_control_theme(ch, dark_mode, false);
         }
+        Some(ch)
     };
 
-    mk(w!("STATIC"), s.label_url, Default::default(), 18, 14, 450, 18, 0);
+    mk(w!("STATIC"), Default::default(), s.label_url, Default::default(), 18, 14, 450, 18, 0, false);
     mk(
         w!("EDIT"),
+        WS_EX_CLIENTEDGE,
         initial_url.as_deref().unwrap_or(""),
-        WS_BORDER
-            | WS_TABSTOP
+        WS_TABSTOP
             | WS_VSCROLL
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
                 (ES_MULTILINE | ES_WANTRETURN) as u32,
@@ -1259,10 +1369,12 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         450,
         58,
         ID_ADD_URL,
+        true,
     );
 
     mk(
         w!("STATIC"),
+        Default::default(),
         s.label_headers,
         Default::default(),
         18,
@@ -1270,12 +1382,13 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         450,
         18,
         0,
+        false,
     );
     mk(
         w!("EDIT"),
+        WS_EX_CLIENTEDGE,
         "",
-        WS_BORDER
-            | WS_TABSTOP
+        WS_TABSTOP
             | WS_VSCROLL
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
                 (ES_MULTILINE | ES_WANTRETURN) as u32,
@@ -1285,10 +1398,12 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         450,
         48,
         ID_ADD_HEADERS,
+        true,
     );
 
     mk(
         w!("STATIC"),
+        Default::default(),
         s.label_save_dir,
         Default::default(),
         18,
@@ -1296,21 +1411,23 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         450,
         18,
         0,
+        false,
     );
     mk(
         w!("EDIT"),
+        WS_EX_CLIENTEDGE,
         &cfg.default_dir.to_string_lossy(),
-        WS_BORDER
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         18,
         204,
         362,
         26,
         ID_ADD_DIR,
+        true,
     );
     mk(
         w!("BUTTON"),
+        Default::default(),
         s.btn_browse,
         WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
         388,
@@ -1318,10 +1435,12 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         80,
         28,
         ID_ADD_BROWSE,
+        true,
     );
 
     mk(
         w!("STATIC"),
+        Default::default(),
         s.label_filename,
         Default::default(),
         18,
@@ -1329,22 +1448,26 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         300,
         18,
         0,
+        false,
     );
-    mk(
+    if let Some(name_ed) = mk(
         w!("EDIT"),
+        WS_EX_CLIENTEDGE,
         "",
-        WS_BORDER
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         18,
         264,
         300,
         26,
         ID_ADD_NAME,
-    );
+        true,
+    ) {
+        set_edit_cue_banner(name_ed, s.placeholder_filename);
+    }
 
     mk(
         w!("STATIC"),
+        Default::default(),
         s.label_threads,
         Default::default(),
         332,
@@ -1352,22 +1475,24 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         136,
         18,
         0,
+        false,
     );
     mk(
         w!("EDIT"),
+        WS_EX_CLIENTEDGE,
         &cfg.default_connections.to_string(),
-        WS_BORDER
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         332,
         264,
         136,
         26,
         ID_ADD_THREADS,
+        true,
     );
 
     mk(
         w!("BUTTON"),
+        Default::default(),
         s.btn_open_torrent,
         WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
         18,
@@ -1375,9 +1500,11 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         120,
         30,
         ID_ADD_TORRENT,
+        true,
     );
     mk(
         w!("BUTTON"),
+        Default::default(),
         s.btn_close,
         WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
         284,
@@ -1385,9 +1512,11 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         86,
         30,
         ID_ADD_CANCEL,
+        true,
     );
     mk(
         w!("BUTTON"),
+        Default::default(),
         s.btn_start,
         WS_TABSTOP
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
@@ -1396,6 +1525,7 @@ unsafe fn open_add_modal(parent: HWND, prefill: Option<String>) {
         90,
         30,
         ID_ADD_OK,
+        true,
     );
 
     let _ = EnableWindow(parent, false);
@@ -1429,15 +1559,16 @@ unsafe fn open_update_url_modal(parent: HWND, task_id: TaskId) {
     let dpi = GetDpiForWindow(parent).max(96);
     let w_px = scale(480, dpi);
     let h_px = scale(196, dpi);
+    let (mx, my) = center_modal_on_parent(parent, w_px, h_px);
     let title_w = to_wide(s.modal_update_url_title);
 
     let Ok(hwnd) = CreateWindowExW(
-        Default::default(),
+        WS_EX_DLGMODALFRAME,
         w!("BoltUpdateUrlModalClass"),
         PCWSTR(title_w.as_ptr()),
         WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
+        mx,
+        my,
         w_px,
         h_px,
         Some(parent),
@@ -1451,16 +1582,18 @@ unsafe fn open_update_url_modal(parent: HWND, task_id: TaskId) {
 
     let font = create_ui_font(9, FW_NORMAL.0 as i32, dpi);
     let mk = |class: PCWSTR,
+              ex_style: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE,
               text: &str,
               style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
               x: i32,
               y: i32,
               w: i32,
               h: i32,
-              id: usize| {
+              id: usize,
+              theme_ctrl: bool| {
         let tw = to_wide(text);
         if let Ok(ch) = CreateWindowExW(
-            Default::default(),
+            ex_style,
             class,
             PCWSTR(tw.as_ptr()),
             WS_CHILD | WS_VISIBLE | style,
@@ -1479,11 +1612,15 @@ unsafe fn open_update_url_modal(parent: HWND, task_id: TaskId) {
                 Some(WPARAM(font.0 as usize)),
                 Some(LPARAM(1)),
             );
+            if theme_ctrl {
+                apply_control_theme(ch, dark_mode, false);
+            }
         }
     };
 
     mk(
         w!("STATIC"),
+        Default::default(),
         s.modal_update_url_prompt,
         Default::default(),
         18,
@@ -1491,21 +1628,23 @@ unsafe fn open_update_url_modal(parent: HWND, task_id: TaskId) {
         430,
         20,
         0,
+        false,
     );
     mk(
         w!("EDIT"),
+        WS_EX_CLIENTEDGE,
         &prefill,
-        WS_BORDER
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         18,
         42,
         430,
         28,
         ID_UPD_URL,
+        true,
     );
     mk(
         w!("BUTTON"),
+        Default::default(),
         s.btn_close,
         WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
         268,
@@ -1513,9 +1652,11 @@ unsafe fn open_update_url_modal(parent: HWND, task_id: TaskId) {
         86,
         30,
         ID_UPD_CANCEL,
+        true,
     );
     mk(
         w!("BUTTON"),
+        Default::default(),
         s.btn_save,
         WS_TABSTOP
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
@@ -1524,6 +1665,7 @@ unsafe fn open_update_url_modal(parent: HWND, task_id: TaskId) {
         86,
         30,
         ID_UPD_OK,
+        true,
     );
 
     let _ = EnableWindow(parent, false);
@@ -1552,15 +1694,16 @@ unsafe fn open_settings_modal(parent: HWND) {
     let dpi = GetDpiForWindow(parent).max(96);
     let w_px = scale(480, dpi);
     let h_px = scale(490, dpi);
+    let (mx, my) = center_modal_on_parent(parent, w_px, h_px);
     let title_w = to_wide(s.modal_settings_title);
 
     let Ok(hwnd) = CreateWindowExW(
-        Default::default(),
+        WS_EX_DLGMODALFRAME,
         w!("BoltSettingsModalClass"),
         PCWSTR(title_w.as_ptr()),
         WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
+        mx,
+        my,
         w_px,
         h_px,
         Some(parent),
@@ -1574,17 +1717,19 @@ unsafe fn open_settings_modal(parent: HWND) {
 
     let font = create_ui_font(9, FW_NORMAL.0 as i32, dpi);
     let mk = |class: PCWSTR,
+              ex_style: windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE,
               text: &str,
               style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
               x: i32,
               y: i32,
               w: i32,
               h: i32,
-              id: usize|
+              id: usize,
+              theme_mode: u8|
      -> Option<HWND> {
         let tw = to_wide(text);
         let ch = CreateWindowExW(
-            Default::default(),
+            ex_style,
             class,
             PCWSTR(tw.as_ptr()),
             WS_CHILD | WS_VISIBLE | style,
@@ -1604,11 +1749,17 @@ unsafe fn open_settings_modal(parent: HWND) {
             Some(WPARAM(font.0 as usize)),
             Some(LPARAM(1)),
         );
+        match theme_mode {
+            1 => apply_control_theme(ch, dark_mode, false),
+            2 => apply_control_theme(ch, dark_mode, true),
+            _ => {}
+        }
         Some(ch)
     };
 
     mk(
         w!("STATIC"),
+        Default::default(),
         s.label_save_dir,
         Default::default(),
         18,
@@ -1616,21 +1767,23 @@ unsafe fn open_settings_modal(parent: HWND) {
         430,
         18,
         0,
+        0,
     );
     mk(
         w!("EDIT"),
+        WS_EX_CLIENTEDGE,
         &cfg.default_dir.to_string_lossy(),
-        WS_BORDER
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         18,
         36,
         342,
         26,
         ID_SET_DIR,
+        1,
     );
     mk(
         w!("BUTTON"),
+        Default::default(),
         s.btn_browse,
         WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
         368,
@@ -1638,10 +1791,12 @@ unsafe fn open_settings_modal(parent: HWND) {
         80,
         28,
         ID_SET_BROWSE,
+        1,
     );
 
     mk(
         w!("STATIC"),
+        Default::default(),
         s.label_threads,
         Default::default(),
         18,
@@ -1649,22 +1804,24 @@ unsafe fn open_settings_modal(parent: HWND) {
         200,
         18,
         0,
+        0,
     );
     mk(
         w!("EDIT"),
+        WS_EX_CLIENTEDGE,
         &cfg.default_connections.to_string(),
-        WS_BORDER
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         18,
         96,
         200,
         26,
         ID_SET_THREADS,
+        1,
     );
 
     mk(
         w!("STATIC"),
+        Default::default(),
         s.label_max_concurrent,
         Default::default(),
         238,
@@ -1672,22 +1829,24 @@ unsafe fn open_settings_modal(parent: HWND) {
         210,
         18,
         0,
+        0,
     );
     mk(
         w!("EDIT"),
+        WS_EX_CLIENTEDGE,
         &cfg.max_concurrent_tasks.to_string(),
-        WS_BORDER
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         238,
         96,
         210,
         26,
         ID_SET_CONCURRENT,
+        1,
     );
 
     mk(
         w!("STATIC"),
+        Default::default(),
         s.label_speed_limit,
         Default::default(),
         18,
@@ -1695,22 +1854,24 @@ unsafe fn open_settings_modal(parent: HWND) {
         430,
         18,
         0,
+        0,
     );
     mk(
         w!("EDIT"),
+        WS_EX_CLIENTEDGE,
         &(cfg.speed_limit_bps / 1024).to_string(),
-        WS_BORDER
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         18,
         156,
         430,
         26,
         ID_SET_SPEED,
+        1,
     );
 
     mk(
         w!("STATIC"),
+        Default::default(),
         s.label_proxy,
         Default::default(),
         18,
@@ -1718,22 +1879,26 @@ unsafe fn open_settings_modal(parent: HWND) {
         430,
         18,
         0,
+        0,
     );
-    mk(
+    if let Some(proxy_ed) = mk(
         w!("EDIT"),
+        WS_EX_CLIENTEDGE,
         cfg.proxy_url.as_deref().unwrap_or(""),
-        WS_BORDER
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
         18,
         216,
         430,
         26,
         ID_SET_PROXY,
-    );
+        1,
+    ) {
+        set_edit_cue_banner(proxy_ed, "http://127.0.0.1:7890 / socks5://127.0.0.1:1080");
+    }
 
     mk(
         w!("STATIC"),
+        Default::default(),
         s.label_theme,
         Default::default(),
         18,
@@ -1741,9 +1906,11 @@ unsafe fn open_settings_modal(parent: HWND) {
         430,
         18,
         0,
+        0,
     );
     if let Some(sys_btn) = mk(
         w!("BUTTON"),
+        Default::default(),
         s.theme_system,
         WS_GROUP
             | WS_TABSTOP
@@ -1753,6 +1920,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         112,
         22,
         ID_SET_THEME_SYSTEM,
+        2,
     ) {
         if cfg.theme == ThemeMode::System {
             SendMessageW(sys_btn, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
@@ -1760,6 +1928,7 @@ unsafe fn open_settings_modal(parent: HWND) {
     }
     if let Some(light_btn) = mk(
         w!("BUTTON"),
+        Default::default(),
         s.theme_light,
         WS_TABSTOP
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
@@ -1768,6 +1937,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         90,
         22,
         ID_SET_THEME_LIGHT,
+        2,
     ) {
         if cfg.theme == ThemeMode::Light {
             SendMessageW(light_btn, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
@@ -1775,6 +1945,7 @@ unsafe fn open_settings_modal(parent: HWND) {
     }
     if let Some(dark_btn) = mk(
         w!("BUTTON"),
+        Default::default(),
         s.theme_dark,
         WS_TABSTOP
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
@@ -1783,6 +1954,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         90,
         22,
         ID_SET_THEME_DARK,
+        2,
     ) {
         if cfg.theme == ThemeMode::Dark {
             SendMessageW(dark_btn, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
@@ -1791,6 +1963,7 @@ unsafe fn open_settings_modal(parent: HWND) {
 
     mk(
         w!("STATIC"),
+        Default::default(),
         s.label_close_action,
         Default::default(),
         18,
@@ -1798,9 +1971,11 @@ unsafe fn open_settings_modal(parent: HWND) {
         430,
         18,
         0,
+        0,
     );
     if let Some(c_min) = mk(
         w!("BUTTON"),
+        Default::default(),
         s.close_minimize,
         WS_GROUP
             | WS_TABSTOP
@@ -1810,6 +1985,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         196,
         22,
         ID_SET_CLOSE_MIN,
+        2,
     ) {
         if cfg.minimize_to_tray {
             SendMessageW(c_min, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
@@ -1817,6 +1993,7 @@ unsafe fn open_settings_modal(parent: HWND) {
     }
     if let Some(c_quit) = mk(
         w!("BUTTON"),
+        Default::default(),
         s.close_quit,
         WS_TABSTOP
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
@@ -1825,6 +2002,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         140,
         22,
         ID_SET_CLOSE_QUIT,
+        2,
     ) {
         if !cfg.minimize_to_tray {
             SendMessageW(c_quit, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
@@ -1833,6 +2011,7 @@ unsafe fn open_settings_modal(parent: HWND) {
 
     mk(
         w!("STATIC"),
+        Default::default(),
         s.label_language,
         Default::default(),
         18,
@@ -1840,9 +2019,11 @@ unsafe fn open_settings_modal(parent: HWND) {
         120,
         18,
         0,
+        0,
     );
     if let Some(zh) = mk(
         w!("BUTTON"),
+        Default::default(),
         "简体中文",
         WS_GROUP
             | WS_TABSTOP
@@ -1852,6 +2033,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         100,
         22,
         ID_SET_ZH,
+        2,
     ) {
         if cfg.language == Language::ZhCn {
             SendMessageW(zh, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
@@ -1859,6 +2041,7 @@ unsafe fn open_settings_modal(parent: HWND) {
     }
     if let Some(en) = mk(
         w!("BUTTON"),
+        Default::default(),
         "English",
         WS_TABSTOP
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
@@ -1867,6 +2050,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         90,
         22,
         ID_SET_EN,
+        2,
     ) {
         if cfg.language == Language::EnUs {
             SendMessageW(en, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
@@ -1875,16 +2059,21 @@ unsafe fn open_settings_modal(parent: HWND) {
 
     mk(
         w!("BUTTON"),
+        Default::default(),
         s.btn_close,
-        WS_GROUP | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        WS_GROUP
+            | WS_TABSTOP
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
         270,
         400,
         84,
         30,
         ID_SET_CANCEL,
+        1,
     );
     mk(
         w!("BUTTON"),
+        Default::default(),
         s.btn_save,
         WS_TABSTOP
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
@@ -1893,6 +2082,7 @@ unsafe fn open_settings_modal(parent: HWND) {
         86,
         30,
         ID_SET_OK,
+        1,
     );
 
     let _ = EnableWindow(parent, false);
@@ -2001,9 +2191,6 @@ unsafe fn show_card_context_menu(hwnd: HWND, task_id: TaskId) {
     if !matches!(task.status, TaskStatus::Completed) && !task.is_torrent() {
         add_item(CMD_CTX_UPDATE_URL, s.menu_update_url);
     }
-    if matches!(task.status, TaskStatus::Completed) && !task.is_directory {
-        add_item(CMD_CTX_COPY_SHA256, s.menu_copy_sha256);
-    }
     if matches!(task.status, TaskStatus::Failed(_)) {
         add_item(CMD_CTX_VIEW_ERROR, s.menu_view_error);
     }
@@ -2032,42 +2219,6 @@ unsafe fn show_card_context_menu(hwnd: HWND, task_id: TaskId) {
         CMD_CTX_REVEAL => reveal_task_in_folder(&task),
         CMD_CTX_COPY_URL => write_clipboard_text(hwnd, &task.url),
         CMD_CTX_UPDATE_URL => open_update_url_modal(hwnd, task_id),
-        CMD_CTX_COPY_SHA256 => {
-            if let Some(ref existing) = task.sha256 {
-                write_clipboard_text(hwnd, existing);
-                let title_w = to_wide(s.msg_sha256_copied);
-                let body_w = to_wide(&format!("{}\n\n{existing}", task.filename));
-                let _ = MessageBoxW(
-                    Some(hwnd),
-                    PCWSTR(body_w.as_ptr()),
-                    PCWSTR(title_w.as_ptr()),
-                    MB_OK | MB_ICONINFORMATION,
-                );
-            } else {
-                let maybe_async = APP_STATE.with(|c| {
-                    c.borrow()
-                        .as_ref()
-                        .map(|st| (st.manager.clone(), st.toasts.clone(), st.hwnd.0 as usize))
-                });
-                if let Some((mgr, toasts, hwnd_raw)) = maybe_async {
-                    let fname = task.filename.clone();
-                    mgr.runtime_handle().spawn(async move {
-                        let toast = match mgr.verify_sha256_async(task_id).await {
-                            Ok(hash) => WinToast::Sha256Ready {
-                                filename: fname,
-                                hash,
-                            },
-                            Err(e) => WinToast::Sha256Error {
-                                error: e.to_string(),
-                            },
-                        };
-                        toasts.lock().unwrap().push(toast);
-                        let h = HWND(hwnd_raw as *mut std::ffi::c_void);
-                        let _ = PostMessageW(Some(h), WM_APP_TOAST, WPARAM(0), LPARAM(0));
-                    });
-                }
-            }
-        }
         CMD_CTX_VIEW_ERROR => {
             if let TaskStatus::Failed(ref err) = task.status {
                 let title_w = to_wide(&task.filename);
@@ -2263,45 +2414,6 @@ unsafe extern "system" fn main_wnd_proc(
                 update_tray_tooltip(hwnd, &tip);
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
-            LRESULT(0)
-        }
-        WM_APP_TOAST => {
-            let (toasts, lang) = APP_STATE.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    st.snapshot = st.manager.snapshot();
-                    let list = std::mem::take(&mut *st.toasts.lock().unwrap());
-                    (list, st.snapshot.config.language)
-                } else {
-                    (Vec::new(), Language::ZhCn)
-                }
-            });
-            let _ = InvalidateRect(Some(hwnd), None, false);
-            let s = tr(lang);
-            for t in toasts {
-                match t {
-                    WinToast::Sha256Ready { filename, hash } => {
-                        write_clipboard_text(hwnd, &hash);
-                        let title_w = to_wide(s.msg_sha256_copied);
-                        let body_w = to_wide(&format!("{filename}\n\n{hash}"));
-                        let _ = MessageBoxW(
-                            Some(hwnd),
-                            PCWSTR(body_w.as_ptr()),
-                            PCWSTR(title_w.as_ptr()),
-                            MB_OK | MB_ICONINFORMATION,
-                        );
-                    }
-                    WinToast::Sha256Error { error } => {
-                        let title_w = to_wide(s.status_failed);
-                        let body_w = to_wide(&error);
-                        let _ = MessageBoxW(
-                            Some(hwnd),
-                            PCWSTR(body_w.as_ptr()),
-                            PCWSTR(title_w.as_ptr()),
-                            MB_OK | MB_ICONWARNING,
-                        );
-                    }
-                }
-            }
             LRESULT(0)
         }
         WM_APP_TRAY => {
@@ -2503,6 +2615,9 @@ unsafe extern "system" fn add_modal_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(res) = handle_modal_theme_msg(hwnd, msg, wparam, lparam) {
+        return res;
+    }
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
@@ -2531,7 +2646,7 @@ unsafe extern "system" fn add_modal_proc(
                     }
                     return LRESULT(0);
                 }
-                ID_ADD_OK => {
+                ID_ADD_OK | CMD_IDOK => {
                     let url = get_control_text(hwnd, ID_ADD_URL);
                     let headers_raw = get_control_text(hwnd, ID_ADD_HEADERS);
                     let dir = get_control_text(hwnd, ID_ADD_DIR);
@@ -2584,7 +2699,7 @@ unsafe extern "system" fn add_modal_proc(
                     }
                     return LRESULT(0);
                 }
-                ID_ADD_CANCEL => {
+                ID_ADD_CANCEL | CMD_IDCANCEL => {
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
@@ -2620,11 +2735,14 @@ unsafe extern "system" fn update_url_modal_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(res) = handle_modal_theme_msg(hwnd, msg, wparam, lparam) {
+        return res;
+    }
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             match id {
-                ID_UPD_OK => {
+                ID_UPD_OK | CMD_IDOK => {
                     let raw = get_control_text(hwnd, ID_UPD_URL);
                     let ok = APP_STATE.with(|c| {
                         if let Some(st) = c.borrow_mut().as_mut() {
@@ -2641,7 +2759,7 @@ unsafe extern "system" fn update_url_modal_proc(
                     }
                     return LRESULT(0);
                 }
-                ID_UPD_CANCEL => {
+                ID_UPD_CANCEL | CMD_IDCANCEL => {
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
@@ -2678,6 +2796,9 @@ unsafe extern "system" fn settings_modal_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(res) = handle_modal_theme_msg(hwnd, msg, wparam, lparam) {
+        return res;
+    }
     match msg {
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
@@ -2694,7 +2815,7 @@ unsafe extern "system" fn settings_modal_proc(
                     }
                     return LRESULT(0);
                 }
-                ID_SET_OK => {
+                ID_SET_OK | CMD_IDOK => {
                     let dir = get_control_text(hwnd, ID_SET_DIR);
                     let threads = get_control_text(hwnd, ID_SET_THREADS)
                         .trim()
@@ -2780,7 +2901,7 @@ unsafe extern "system" fn settings_modal_proc(
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
-                ID_SET_CANCEL => {
+                ID_SET_CANCEL | CMD_IDCANCEL => {
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
@@ -2830,6 +2951,11 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_STANDARD_CLASSES,
+        };
+        let _ = InitCommonControlsEx(&icc);
 
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let hinstance: HINSTANCE = hinst.into();
@@ -2905,6 +3031,10 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         DragAcceptFiles(hwnd, true);
         setup_tray_icon(hwnd, icon_small, "BoltDL");
 
+        let modal_light_bg = CreateSolidBrush(rgb(246, 248, 251));
+        let modal_light_edit = CreateSolidBrush(rgb(255, 255, 255));
+        let modal_dark_bg = CreateSolidBrush(rgb(30, 32, 38));
+        let modal_dark_edit = CreateSolidBrush(rgb(40, 43, 52));
         let startup_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
         APP_STATE.with(|c| {
             *c.borrow_mut() = Some(WinAppState {
@@ -2926,7 +3056,10 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
                 update_url_hwnd: None,
                 update_url_font: None,
                 update_url_task_id: None,
-                toasts: Arc::new(Mutex::new(Vec::new())),
+                modal_light_bg,
+                modal_light_edit,
+                modal_dark_bg,
+                modal_dark_edit,
                 last_tray_tip: "BoltDL".to_string(),
             });
         });
@@ -2953,10 +3086,24 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
+            let active_modal = APP_STATE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .and_then(|st| st.add_hwnd.or(st.settings_hwnd).or(st.update_url_hwnd))
+            });
+            if let Some(modal) = active_modal {
+                if IsDialogMessageW(modal, &msg).as_bool() {
+                    continue;
+                }
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
+        let _ = DeleteObject(HGDIOBJ(modal_light_bg.0));
+        let _ = DeleteObject(HGDIOBJ(modal_light_edit.0));
+        let _ = DeleteObject(HGDIOBJ(modal_dark_bg.0));
+        let _ = DeleteObject(HGDIOBJ(modal_dark_edit.0));
         CoUninitialize();
     }
 }

@@ -39,7 +39,7 @@
 - **Tiny ~2 MB Package**: Just **1.45 MB** (`.dmg` on macOS) and **1.63 MB** (`.exe` on Windows) — lightweight, single-file, and instant to download.
 - **Millisecond Startup (`~5 ms`)**: Measured **~5 ms** cold startup and **4.1 MB** RAM on Windows, with equally instant `boltdl-cli` initialization.
 - **True Native Feel & 0% Idle CPU**: Translucent vibrancy sidebar, `NSStatusItem` live menu bar speed, and event-driven wakeups (0% idle CPU) on macOS; crisp ClearType UI, dark/light titlebar, and system tray on Windows.
-- **Built for Real-World, Authenticated & P2P Downloads**: Multi-connection HTTP acceleration, **direct `magnet:?` / `.torrent` BitTorrent P2P** (DHT + PEX + uTP + UPnP + public trackers, lazily initialized with zero idle overhead and auto-stop seeding on completion), **automatic `thunder://` / `qqdl://` / `flashget://` decoding**, **paste browser "Copy as cURL" snippets directly** (auto-extracting `Cookie`, `Referer`, `Authorization` headers), right-click to refresh expired signed URLs without losing progress, SHA-256 verification, and **English / 简体中文** UI.
+- **Built for Real-World, Authenticated & P2P Downloads**: Multi-connection HTTP acceleration, **native BitTorrent P2P** (`magnet:?`, local `.torrent` files, and **one-step auto-start when downloading `https://.../*.torrent` links** — DHT + PEX + uTP + UPnP + public trackers, lazily initialized with zero idle overhead and auto-stop seeding on completion), **automatic `thunder://` / `qqdl://` / `flashget://` decoding**, **paste browser "Copy as cURL" snippets directly** (auto-extracting `Cookie`, `Referer`, `Authorization` headers), right-click to refresh expired signed URLs without losing progress, and **English / 简体中文** UI.
 
 | Metric (Measured) | **BoltDL (Pure Rust Native)** | Typical Web-Wrapped Downloaders |
 | :--- | :--- | :--- |
@@ -120,8 +120,8 @@ boltdl-cli "thunder://QUFodHRwczovL2V4YW1wbGUuY29tL2ZpbGUuemlwWlo="
 ## Shortcuts & Everyday Controls
 
 - **Light / Dark Theme**: Click the theme pill (`☀ Auto / Light / ☾ Dark`) at the bottom-left, press `⌘T` / `Ctrl+T`, or choose **System / Light / Dark** in Settings.
-- **Paste `curl` or Batch Links**: Copy "Copy as cURL" from browser DevTools or multiple links and press `⌘V` / `Ctrl+V` (or drag & drop links onto the macOS window) — cookies and headers are extracted automatically.
-- **Right-Click Context Menu & Live Reveal**: Right-click any card to **refresh expired signed URLs while keeping progress**, compute & copy SHA-256, inspect full error details, or delete task & local file; double-click completed cards to open directly.
+- **Paste `curl`, Batch Links, Magnet, or `.torrent`**: Copy "Copy as cURL" from browser DevTools, `magnet:?`, `thunder://` / `qqdl://` / `flashget://`, or `https://.../*.torrent` links and press `⌘V` / `Ctrl+V` (or drag & drop `.torrent` files onto the window / click **Open .torrent...**) — cookies/headers are extracted automatically and downloaded `.torrent` files immediately start P2P content download.
+- **Right-Click Context Menu & Live Reveal**: Right-click any card to **refresh expired signed URLs while keeping progress**, inspect full error details, or delete task & local file; double-click completed cards to open directly.
 
 | Action | macOS | Windows |
 | :--- | :--- | :--- |

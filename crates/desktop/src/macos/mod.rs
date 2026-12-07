@@ -32,7 +32,7 @@ use objc2_foundation::{
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 const SIDEBAR_W: CGFloat = 204.0;
@@ -92,17 +92,11 @@ struct ToolbarHit {
     action: ToolbarAction,
 }
 
-enum UiToast {
-    Sha256Ready { filename: String, hash: String },
-    Sha256Error { error: String },
-}
-
 struct SharedUi {
     manager: DownloadManager,
     version: Arc<AtomicU64>,
     refresh_queued: Arc<AtomicBool>,
     delegate_addr: Arc<AtomicUsize>,
-    toasts: Arc<Mutex<Vec<UiToast>>>,
     filter: RefCell<FilterTab>,
     cached_snapshot: RefCell<EngineSnapshot>,
     startup_ms: Cell<f64>,
@@ -118,7 +112,6 @@ impl SharedUi {
             version: Arc::new(AtomicU64::new(1)),
             refresh_queued: Arc::new(AtomicBool::new(false)),
             delegate_addr: Arc::new(AtomicUsize::new(0)),
-            toasts: Arc::new(Mutex::new(Vec::new())),
             filter: RefCell::new(FilterTab::All),
             cached_snapshot: RefCell::new(snap),
             startup_ms: Cell::new(0.0),
@@ -1291,17 +1284,6 @@ define_class!(
                         menu.addItem(&upd);
                     }
 
-                    if matches!(task.status, TaskStatus::Completed) && !task.is_directory {
-                        let sha = NSMenuItem::initWithTitle_action_keyEquivalent(
-                            mtm.alloc(),
-                            &ns_str(s.menu_copy_sha256),
-                            Some(sel!(onCtxCopySha256:)),
-                            &ns_str(""),
-                        );
-                        sha.setTarget(Some(target));
-                        menu.addItem(&sha);
-                    }
-
                     if matches!(task.status, TaskStatus::Failed(_)) {
                         let err_item = NSMenuItem::initWithTitle_action_keyEquivalent(
                             mtm.alloc(),
@@ -1573,34 +1555,6 @@ define_class!(
             if shared.refresh_if_needed(&self.ivars().last_seen_ver) {
                 self.redraw_all();
             }
-
-            let drained: Vec<UiToast> = {
-                let mut q = shared.toasts.lock().unwrap();
-                std::mem::take(&mut *q)
-            };
-            if !drained.is_empty() {
-                let mtm = MainThreadMarker::from(self);
-                let s = tr(shared.manager.config().language);
-                for toast in drained {
-                    match toast {
-                        UiToast::Sha256Ready { filename, hash } => {
-                            copy_to_pasteboard(&hash);
-                            let alert = NSAlert::new(mtm);
-                            alert.setAlertStyle(NSAlertStyle::Informational);
-                            alert.setMessageText(&ns_str(s.msg_sha256_copied));
-                            alert.setInformativeText(&ns_str(&format!("{filename}\n\n{hash}")));
-                            alert.runModal();
-                        }
-                        UiToast::Sha256Error { error } => {
-                            let alert = NSAlert::new(mtm);
-                            alert.setAlertStyle(NSAlertStyle::Warning);
-                            alert.setMessageText(&ns_str(s.status_failed));
-                            alert.setInformativeText(&ns_str(&error));
-                            alert.runModal();
-                        }
-                    }
-                }
-            }
         }
 
         #[unsafe(method(onQuitApp:))]
@@ -1757,53 +1711,6 @@ define_class!(
                     self.redraw_all();
                 }
             }
-        }
-
-        #[unsafe(method(onCtxCopySha256:))]
-        fn on_ctx_copy_sha256(&self, _sender: Option<&AnyObject>) {
-            let Some(shared) = self.ivars().shared.get().cloned() else {
-                return;
-            };
-            let Some(id) = shared.context_task_id.get() else {
-                return;
-            };
-            let Some(task) = shared.manager.get_task(id) else {
-                return;
-            };
-
-            if let Some(existing) = task.sha256 {
-                let mtm = MainThreadMarker::from(self);
-                let s = tr(shared.manager.config().language);
-                copy_to_pasteboard(&existing);
-                let alert = NSAlert::new(mtm);
-                alert.setAlertStyle(NSAlertStyle::Informational);
-                alert.setMessageText(&ns_str(s.msg_sha256_copied));
-                alert.setInformativeText(&ns_str(&format!("{}\n\n{existing}", task.filename)));
-                alert.runModal();
-                return;
-            }
-
-            let mgr = shared.manager.clone();
-            let toasts = shared.toasts.clone();
-            let del_addr = shared.delegate_addr.clone();
-            let queued = shared.refresh_queued.clone();
-            let version = shared.version.clone();
-            let fname = task.filename;
-
-            mgr.runtime_handle().spawn(async move {
-                let toast = match mgr.verify_sha256_async(id).await {
-                    Ok(hash) => UiToast::Sha256Ready {
-                        filename: fname,
-                        hash,
-                    },
-                    Err(e) => UiToast::Sha256Error {
-                        error: e.to_string(),
-                    },
-                };
-                toasts.lock().unwrap().push(toast);
-                version.fetch_add(1, Ordering::Release);
-                wake_main_ui(&del_addr, &queued);
-            });
         }
 
         #[unsafe(method(onCtxViewError:))]

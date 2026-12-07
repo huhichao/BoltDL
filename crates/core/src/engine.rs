@@ -3,8 +3,9 @@ use crate::model::{
     EngineEvent, EngineSnapshot, SegmentProgress, TaskId, TaskKind, TaskStatus, ThemeMode,
 };
 use crate::probe::{
-    apply_custom_headers, open_initial_stream, parse_curl_command, parse_download_inputs,
-    resolve_download_input, sanitize_filename, status_error, validate_http_url, ResolvedInput,
+    apply_custom_headers, is_local_torrent_file, open_initial_stream, parse_curl_command,
+    parse_download_inputs, resolve_download_input, sanitize_filename, status_error,
+    validate_http_url, ResolvedInput,
 };
 use crate::scheduler::{DynamicScheduler, SegmentHandle};
 use crate::storage::{
@@ -1866,6 +1867,74 @@ impl DownloadManager {
         }
         fs::rename(&part_path, &final_path)?;
 
+        // Automatically promote downloaded `.torrent` files (<= 32 MiB) into live P2P downloads
+        // so pasting a `https://.../*.torrent` URL fetches the actual content in one step.
+        let actual_len = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        if actual_len <= 32 * 1024 * 1024 && is_local_torrent_file(&final_path) {
+            if let Ok(summary) = inspect_local_torrent_file(&final_path) {
+                let abs_torrent =
+                    fs::canonicalize(&final_path).unwrap_or_else(|_| final_path.clone());
+                let promoted_task = {
+                    let mut st = self.inner.state.lock().unwrap();
+                    let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) else {
+                        return Ok(());
+                    };
+                    let custom_keep = t.custom_filename
+                        && !t.filename.trim().is_empty()
+                        && !t.filename.trim().to_ascii_lowercase().ends_with(".torrent");
+                    let effective_name = if custom_keep {
+                        t.filename.clone()
+                    } else {
+                        t.custom_filename = false;
+                        if summary.display_name.is_empty() {
+                            t.filename.clone()
+                        } else {
+                            summary.display_name.clone()
+                        }
+                    };
+                    let (_output_folder, bt_final_path) = resolve_torrent_paths(
+                        &t.save_dir,
+                        &effective_name,
+                        summary.is_directory,
+                        summary.single_file_rel.as_deref(),
+                    );
+                    let bt_part_path = t.save_dir.join(format!(
+                        ".boltdl-bt-{}",
+                        &summary.info_hash[..summary.info_hash.len().min(12)]
+                    ));
+                    t.kind = TaskKind::Torrent;
+                    t.url = abs_torrent.to_string_lossy().into_owned();
+                    t.final_url = None;
+                    t.filename = effective_name;
+                    t.is_directory = summary.is_directory;
+                    t.headers.clear();
+                    t.final_path = bt_final_path;
+                    t.part_path = bt_part_path;
+                    t.total_size = Some(summary.total_size);
+                    t.downloaded_bytes = 0;
+                    t.supports_range = true;
+                    t.etag = Some(summary.info_hash);
+                    t.last_modified = None;
+                    t.connections = 1;
+                    t.active_workers = 0;
+                    t.peers_connected = 0;
+                    t.peers_seen = 0;
+                    t.bt_phase = BtPhase::CheckingFiles;
+                    t.status = TaskStatus::Probing;
+                    t.segments.clear();
+                    t.speed_bps = 0;
+                    t.eta_secs = None;
+                    t.completed_at = None;
+                    t.clone()
+                };
+                ctrl.bytes_counter.store(0, Ordering::Release);
+                *ctrl.scheduler.lock().unwrap() = None;
+                self.schedule_persist();
+                let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+                return self.run_torrent_task(id, promoted_task, ctrl).await;
+            }
+        }
+
         let done_filename = {
             let mut st = self.inner.state.lock().unwrap();
             let mut name = String::new();
@@ -3222,6 +3291,156 @@ mod tests {
         assert!(!mgr.inner.bt.has_active_session());
         seeder.stop().await;
         tracker_task.abort();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_http_torrent_url_auto_promotes_to_p2p_download() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("boltdl_test_http_torrent_{uniq}"));
+        let seed_dir = root.join("seed");
+        let dl_dir = root.join("dl");
+        fs::create_dir_all(&seed_dir).unwrap();
+        fs::create_dir_all(&dl_dir).unwrap();
+
+        let size = 128 * 1024 + 321;
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 53 + 11) % 256) as u8).collect();
+        let src_file = seed_dir.join("auto_p2p.bin");
+        fs::write(&src_file, &payload).unwrap();
+
+        let seeder = librqbit::Session::new_with_opts(
+            seed_dir.clone(),
+            librqbit::SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                listen: Some(librqbit::ListenerOptions {
+                    mode: librqbit::ListenerMode::TcpOnly,
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    enable_upnp_port_forwarding: false,
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                ipv4_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seeder session init failed");
+        let seeder_port = seeder.listen_addr().expect("seeder listen addr").port();
+
+        let tracker_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker_port = tracker_listener.local_addr().unwrap().port();
+        let tracker_task = tokio::spawn(async move {
+            let mut peer_compact = [0u8; 6];
+            peer_compact[0..4].copy_from_slice(&[127, 0, 0, 1]);
+            peer_compact[4..6].copy_from_slice(&seeder_port.to_be_bytes());
+            let mut body = Vec::new();
+            body.extend_from_slice(b"d8:intervali30e5:peers6:");
+            body.extend_from_slice(&peer_compact);
+            body.push(b'e');
+            let resp_hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            loop {
+                let Ok((mut sock, _)) = tracker_listener.accept().await else {
+                    break;
+                };
+                let hdr = resp_hdr.clone();
+                let b = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&b).await;
+                });
+            }
+        });
+
+        let tracker_url = format!("http://127.0.0.1:{tracker_port}/announce");
+        let (created, _seed_handle) = seeder
+            .create_and_serve_torrent(
+                &src_file,
+                librqbit::CreateTorrentOptions {
+                    name: Some("auto_p2p.bin"),
+                    trackers: vec![tracker_url],
+                    piece_length: Some(16384),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create_and_serve_torrent failed");
+        let torrent_bytes = created.as_bytes().unwrap().to_vec();
+
+        // Serve the `.torrent` file over HTTP just like Ubuntu/Debian release mirrors.
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_bytes = Arc::new(torrent_bytes);
+        let http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let b = http_bytes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/x-bittorrent\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        b.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&b).await;
+                });
+            }
+        });
+
+        let mgr =
+            DownloadManager::with_ephemeral_runtime(tokio::runtime::Handle::current()).unwrap();
+        let mut rx = mgr.subscribe();
+        let id = mgr
+            .add_download(DownloadRequest {
+                url: format!("http://127.0.0.1:{http_port}/auto_p2p.bin.torrent"),
+                save_dir: Some(dl_dir.clone()),
+                filename: None,
+                connections: None,
+                headers: Vec::new(),
+            })
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(t) = mgr.get_task(id) {
+                    if matches!(t.status, TaskStatus::Completed) {
+                        break;
+                    }
+                }
+                match rx.recv().await {
+                    Ok(EngineEvent::TaskCompleted { id: done_id, .. }) if done_id == id => break,
+                    Ok(EngineEvent::TaskFailed { id: fid, error }) if fid == id => {
+                        panic!("Auto-promoted HTTP .torrent download failed: {error}");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("Auto-promoted HTTP .torrent download timed out");
+
+        let done_task = mgr.get_task(id).unwrap();
+        assert!(done_task.is_torrent());
+        assert_eq!(done_task.filename, "auto_p2p.bin");
+        assert_eq!(done_task.final_path, dl_dir.join("auto_p2p.bin"));
+        assert_eq!(fs::read(&done_task.final_path).unwrap(), payload);
+
+        mgr.shutdown_async().await;
+        seeder.stop().await;
+        tracker_task.abort();
+        http_task.abort();
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,8 +1,56 @@
 use boltdl_core::{
-    extract_clipboard_download_text, format_bytes, format_eta, format_speed, tr, BtPhase,
-    DownloadTask, Language, TaskStatus,
+    default_data_dir, extract_clipboard_download_text, format_bytes, format_eta, format_speed, tr,
+    BtPhase, DownloadTask, Language, TaskStatus,
 };
 use std::path::{Path, PathBuf};
+
+include!(concat!(env!("OUT_DIR"), "/embedded_extension.rs"));
+
+pub const EXTENSION_RELEASE_ZIP_URL: &str =
+    "https://github.com/huhichao/BoltDL/releases/latest/download/BoltDL-extension-chrome.zip";
+pub const CHROME_EXTENSIONS_URL: &str = "chrome://extensions";
+
+pub fn has_embedded_extension() -> bool {
+    !EMBEDDED_EXTENSION_FILES.is_empty()
+}
+
+/// Persistent folder where BoltDL unpacks its bundled browser extension so cleaning `~/Downloads`
+/// never breaks the user's loaded extension.
+pub fn extension_install_dir() -> PathBuf {
+    default_data_dir().join("browser-extension")
+}
+
+/// Exports the bundled Chrome/Edge MV3 extension into `extension_install_dir()` (offline, zero network).
+pub fn export_embedded_extension() -> Result<PathBuf, String> {
+    export_embedded_extension_to(&extension_install_dir())
+}
+
+pub fn export_embedded_extension_to(dest: &Path) -> Result<PathBuf, String> {
+    if EMBEDDED_EXTENSION_FILES.is_empty() {
+        return Err("Embedded browser extension is not available in this build".to_string());
+    }
+    std::fs::create_dir_all(dest).map_err(|e| format!("Failed to create folder: {e}"))?;
+
+    // Clean hashed asset/chunk subdirs from older builds while preserving the root folder inode.
+    for stale_sub in ["chunks", "assets", "content-scripts"] {
+        let p = dest.join(stale_sub);
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+
+    for (rel_path, bytes) in EMBEDDED_EXTENSION_FILES {
+        let target = dest.join(rel_path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create subfolder: {e}"))?;
+        }
+        std::fs::write(&target, bytes)
+            .map_err(|e| format!("Failed to write {rel_path}: {e}"))?;
+    }
+
+    Ok(dest.to_path_buf())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterTab {
@@ -422,5 +470,22 @@ mod tests {
         assert_eq!(format_startup_secs(4.2), "0.01s");
         assert_eq!(format_startup_secs(380.0), "0.38s");
         assert_eq!(format_startup_secs(2340.0), "2.3s");
+    }
+
+    #[test]
+    fn test_export_embedded_extension_when_bundled() {
+        if !has_embedded_extension() {
+            return;
+        }
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("boltdl_ext_export_test_{uniq}"));
+        let exported = export_embedded_extension_to(&dir).expect("export embedded extension");
+        assert!(exported.join("manifest.json").is_file());
+        assert!(exported.join("background.js").is_file());
+        assert!(exported.join("popup.html").is_file());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

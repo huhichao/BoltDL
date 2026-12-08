@@ -154,6 +154,19 @@ pub struct Strings {
     pub label_browser_ext: &'static str,
     pub browser_ext_enable: &'static str,
     pub browser_ext_port_label: &'static str,
+    pub btn_install_ext: &'static str,
+    pub modal_ext_title: &'static str,
+    pub ext_badge_offline_ready: &'static str,
+    pub ext_badge_online_fallback: &'static str,
+    pub ext_guide_steps: &'static str,
+    pub btn_export_open_ext: &'static str,
+    pub btn_download_ext_online: &'static str,
+    pub btn_copy_ext_url: &'static str,
+    pub btn_copied: &'static str,
+    pub btn_open_releases: &'static str,
+    pub ext_exported_msg: &'static str,
+    pub ext_download_queued_msg: &'static str,
+    pub ext_download_failed_msg: &'static str,
 }
 
 pub const ZH_CN: Strings = Strings {
@@ -248,6 +261,19 @@ pub const ZH_CN: Strings = Strings {
     label_browser_ext: "浏览器扩展接管（本地接口）",
     browser_ext_enable: "启用扩展接管",
     browser_ext_port_label: "监听端口",
+    btn_install_ext: "安装扩展...",
+    modal_ext_title: "安装 BoltDL 浏览器扩展",
+    ext_badge_offline_ready: "✓ 已内置离线 Chrome / Edge 扩展（无需联网、免解压，导出即用）",
+    ext_badge_online_fallback: "当前版本未内置离线扩展包，可由 BoltDL 直接下载或前往 Release 获取",
+    ext_guide_steps: "1. 点击「导出并打开扩展文件夹」，BoltDL 会将扩展保存到应用数据目录（清理下载目录也不会失效）并自动定位。\n\n2. 点击「复制 chrome://extensions」，粘贴到 Chrome / Edge / Brave / Arc 地址栏并开启右上角「开发者模式」。\n\n3. 将已选中的 browser-extension 文件夹直接拖进扩展页面，即可自动连接 BoltDL。",
+    btn_export_open_ext: "导出并打开扩展文件夹",
+    btn_download_ext_online: "用 BoltDL 下载扩展包",
+    btn_copy_ext_url: "复制 chrome://extensions",
+    btn_copied: "✓ 已复制地址",
+    btn_open_releases: "Release / Firefox 版",
+    ext_exported_msg: "已就绪并定位文件夹，直接拖进浏览器扩展页即可：",
+    ext_download_queued_msg: "已加入 BoltDL 下载列表（若网络受限，可点右侧前往 Release 手动下载）",
+    ext_download_failed_msg: "启动在线下载失败，请检查网络或前往 Release 页面手动下载。",
 };
 
 pub const EN_US: Strings = Strings {
@@ -342,6 +368,19 @@ pub const EN_US: Strings = Strings {
     label_browser_ext: "Browser Extension (Local Bridge)",
     browser_ext_enable: "Enable extension",
     browser_ext_port_label: "Port",
+    btn_install_ext: "Install Extension...",
+    modal_ext_title: "Install BoltDL Browser Extension",
+    ext_badge_offline_ready: "✓ Offline Chrome / Edge extension bundled (zero network, ready to drag)",
+    ext_badge_online_fallback: "Offline bundle not embedded — download via BoltDL or GitHub Releases",
+    ext_guide_steps: "1. Click \"Export & Open Extension Folder\" to unpack into BoltDL's persistent app data folder and highlight it.\n\n2. Click \"Copy chrome://extensions\", paste it into Chrome / Edge / Brave / Arc, and enable Developer Mode.\n\n3. Drag the highlighted browser-extension folder directly onto the Extensions page to connect automatically.",
+    btn_export_open_ext: "Export & Open Folder",
+    btn_download_ext_online: "Download with BoltDL",
+    btn_copy_ext_url: "Copy chrome://extensions",
+    btn_copied: "✓ Copied URL",
+    btn_open_releases: "Releases / Firefox",
+    ext_exported_msg: "Ready! Drag this highlighted folder into your browser's Extensions page:",
+    ext_download_queued_msg: "Added to BoltDL downloads (if GitHub is unreachable, open Releases manually).",
+    ext_download_failed_msg: "Could not start online download. Check your network or open Releases manually.",
 };
 
 pub fn tr(lang: Language) -> &'static Strings {

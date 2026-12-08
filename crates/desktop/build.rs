@@ -1,13 +1,73 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+    items.sort_by_key(|e| e.file_name());
+    for entry in items {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(root, &path, out);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel_posix = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                out.push((rel_posix, path));
+            }
+        }
+    }
+}
+
+fn generate_embedded_extension(workspace_root: &Path) {
+    let ext_dir = workspace_root
+        .join("extension")
+        .join(".output")
+        .join("chrome-mv3");
+    let manifest_path = ext_dir.join("manifest.json");
+
+    println!("cargo:rerun-if-changed={}", ext_dir.display());
+    println!("cargo:rerun-if-changed={}", manifest_path.display());
+
+    let mut files = Vec::new();
+    if manifest_path.is_file() {
+        collect_files(&ext_dir, &ext_dir, &mut files);
+    }
+
+    let mut code = String::from("pub const EMBEDDED_EXTENSION_FILES: &[(&str, &[u8])] = &[\n");
+    for (rel, abs) in &files {
+        println!("cargo:rerun-if-changed={}", abs.display());
+        let abs_str = abs.to_string_lossy();
+        code.push_str(&format!(
+            "    ({rel:?}, include_bytes!({abs_str:?})),\n"
+        ));
+    }
+    code.push_str("];\n");
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR not set"));
+    fs::write(out_dir.join("embedded_extension.rs"), code)
+        .expect("Failed to write embedded_extension.rs");
+}
+
 fn main() {
+    let manifest_dir = PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"),
+    );
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root not found");
+
+    generate_embedded_extension(workspace_root);
+
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let manifest_dir = std::path::PathBuf::from(
-            std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"),
-        );
-        let icon_path = manifest_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("workspace root not found")
+        let icon_path = workspace_root
             .join("assets")
             .join("logo")
             .join("dist")

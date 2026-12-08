@@ -21,6 +21,16 @@ done
 cd "$ROOT_DIR"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
+  if [[ -f "$ROOT_DIR/extension/package.json" ]] && command -v npm >/dev/null 2>&1; then
+    echo "Building browser extension bundle (embedded offline into BoltDL)..."
+    (
+      cd "$ROOT_DIR/extension"
+      if [[ ! -d node_modules ]]; then
+        npm ci
+      fi
+      npm run build
+    )
+  fi
   echo "Building release binary..."
   cargo build --release -p boltdl-desktop
 fi

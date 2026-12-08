@@ -1,12 +1,13 @@
 use crate::platform::{
-    extract_http_urls, format_startup_secs, format_task_meta, format_task_right_status, open_file,
-    open_url, reveal_in_folder, reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR,
-    APP_LICENSE, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
+    export_embedded_extension, extract_http_urls, format_startup_secs, format_task_meta,
+    format_task_right_status, has_embedded_extension, open_file, open_url, reveal_in_folder,
+    reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE,
+    CHROME_EXTENSIONS_URL, EXTENSION_RELEASE_ZIP_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
     format_speed, parse_header_lines, theme_button_label, tr, BridgeHandle, BridgeHooks,
-    CloseDecision, DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId,
-    TaskStatus, ThemeMode,
+    CloseDecision, DownloadManager, DownloadRequest, DownloadTask, EngineEvent, EngineSnapshot,
+    Language, TaskId, TaskStatus, ThemeMode,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
@@ -1543,6 +1544,13 @@ struct AppDelegateIvars {
     add_panel: RefCell<Option<AddModalHandles>>,
     settings_panel: RefCell<Option<SettingsModalHandles>>,
     about_panel: RefCell<Option<Retained<NSPanel>>>,
+    ext_panel: RefCell<Option<ExtGuideHandles>>,
+}
+
+struct ExtGuideHandles {
+    panel: Retained<NSPanel>,
+    status_label: Retained<NSTextField>,
+    copy_btn: Retained<NSButton>,
 }
 
 struct AddModalHandles {
@@ -1593,6 +1601,7 @@ impl Default for AppDelegateIvars {
             add_panel: RefCell::new(None),
             settings_panel: RefCell::new(None),
             about_panel: RefCell::new(None),
+            ext_panel: RefCell::new(None),
         }
     }
 }
@@ -1766,6 +1775,84 @@ define_class!(
 
         #[unsafe(method(onAboutCheckUpdates:))]
         fn on_about_check_updates(&self, _sender: Option<&AnyObject>) {
+            open_url(GITHUB_RELEASES_URL);
+        }
+
+        #[unsafe(method(onOpenExtGuide:))]
+        fn on_open_ext_guide(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            self.show_main_window();
+            self.open_extension_guide_modal(mtm);
+        }
+
+        #[unsafe(method(onExtExportOpen:))]
+        fn on_ext_export_open(&self, _sender: Option<&AnyObject>) {
+            let Some(shared) = self.ivars().shared.get() else {
+                return;
+            };
+            let s = tr(shared.manager.config().language);
+            match export_embedded_extension() {
+                Ok(dir) => {
+                    reveal_in_folder(&dir);
+                    if let Some(h) = self.ivars().ext_panel.borrow().as_ref() {
+                        h.status_label.setTextColor(Some(&accent_blue()));
+                        h.status_label.setStringValue(&ns_str(&format!(
+                            "{}\n{}",
+                            s.ext_exported_msg,
+                            dir.display()
+                        )));
+                    }
+                }
+                Err(err) => {
+                    if let Some(h) = self.ivars().ext_panel.borrow().as_ref() {
+                        h.status_label.setTextColor(Some(&NSColor::systemRedColor()));
+                        h.status_label.setStringValue(&ns_str(&err));
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(onExtDownloadOnline:))]
+        fn on_ext_download_online(&self, _sender: Option<&AnyObject>) {
+            let Some(shared) = self.ivars().shared.get() else {
+                return;
+            };
+            let s = tr(shared.manager.config().language);
+            match shared
+                .manager
+                .add_download(DownloadRequest::new(EXTENSION_RELEASE_ZIP_URL))
+            {
+                Ok(_) => {
+                    shared.bump();
+                    self.redraw_all();
+                    if let Some(h) = self.ivars().ext_panel.borrow().as_ref() {
+                        h.status_label.setTextColor(Some(&accent_blue()));
+                        h.status_label.setStringValue(&ns_str(s.ext_download_queued_msg));
+                    }
+                }
+                Err(_) => {
+                    if let Some(h) = self.ivars().ext_panel.borrow().as_ref() {
+                        h.status_label.setTextColor(Some(&NSColor::systemRedColor()));
+                        h.status_label.setStringValue(&ns_str(s.ext_download_failed_msg));
+                    }
+                }
+            }
+        }
+
+        #[unsafe(method(onExtCopyChromeUrl:))]
+        fn on_ext_copy_chrome_url(&self, _sender: Option<&AnyObject>) {
+            copy_to_pasteboard(CHROME_EXTENSIONS_URL);
+            if let (Some(shared), Some(h)) = (
+                self.ivars().shared.get(),
+                self.ivars().ext_panel.borrow().as_ref(),
+            ) {
+                let s = tr(shared.manager.config().language);
+                h.copy_btn.setTitle(&ns_str(s.btn_copied));
+            }
+        }
+
+        #[unsafe(method(onExtOpenReleases:))]
+        fn on_ext_open_releases(&self, _sender: Option<&AnyObject>) {
             open_url(GITHUB_RELEASES_URL);
         }
 
@@ -2170,6 +2257,9 @@ impl AppDelegate {
             h.panel.close();
         }
         if let Some(h) = self.ivars().settings_panel.borrow_mut().take() {
+            h.panel.close();
+        }
+        if let Some(h) = self.ivars().ext_panel.borrow_mut().take() {
             h.panel.close();
         }
     }
@@ -2909,7 +2999,7 @@ impl AppDelegate {
         };
         bridge_enable_btn.setFrame(CGRect::new(
             CGPoint::new(20.0, 244.0),
-            CGSize::new(190.0, 22.0),
+            CGSize::new(136.0, 22.0),
         ));
         bridge_enable_btn.setState(if cfg.browser_bridge_enabled {
             NSControlStateValueOn
@@ -2918,13 +3008,28 @@ impl AppDelegate {
         });
         content.addSubview(&bridge_enable_btn);
 
-        add_label(s.browser_ext_port_label, 235.0, 246.0, 74.0);
+        add_label(s.browser_ext_port_label, 160.0, 246.0, 56.0);
         let bridge_port_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(315.0, 244.0), CGSize::new(125.0, 24.0)),
+            CGRect::new(CGPoint::new(220.0, 244.0), CGSize::new(78.0, 24.0)),
         );
         bridge_port_field.setStringValue(&ns_str(&cfg.browser_bridge_port.to_string()));
         content.addSubview(&bridge_port_field);
+
+        let ext_guide_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &ns_str(s.btn_install_ext),
+                Some(self),
+                Some(sel!(onOpenExtGuide:)),
+                mtm,
+            )
+        };
+        ext_guide_btn.setFrame(CGRect::new(
+            CGPoint::new(308.0, 240.0),
+            CGSize::new(132.0, 32.0),
+        ));
+        ext_guide_btn.setBezelStyle(NSBezelStyle::Push);
+        content.addSubview(&ext_guide_btn);
 
         add_label(s.label_theme, 20.0, 214.0, panel_w - 40.0);
         let theme_system_btn = unsafe {
@@ -3211,6 +3316,142 @@ impl AppDelegate {
 
         panel.makeKeyAndOrderFront(None);
         *self.ivars().about_panel.borrow_mut() = Some(panel);
+    }
+
+    fn open_extension_guide_modal(&self, mtm: MainThreadMarker) {
+        if let Some(old) = self.ivars().ext_panel.borrow_mut().take() {
+            old.panel.close();
+        }
+        let shared = self.ivars().shared.get().unwrap();
+        let lang = shared.manager.config().language;
+        let s = tr(lang);
+        let embedded = has_embedded_extension();
+
+        let panel_w = 500.0;
+        let panel_h = 332.0;
+        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+            mtm.alloc(),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(panel_w, panel_h)),
+            style,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        panel.setTitle(&ns_str(s.modal_ext_title));
+        panel.setFloatingPanel(true);
+        panel.center();
+
+        let content = panel.contentView().unwrap();
+
+        let badge = NSTextField::wrappingLabelWithString(
+            &ns_str(if embedded {
+                s.ext_badge_offline_ready
+            } else {
+                s.ext_badge_online_fallback
+            }),
+            mtm,
+        );
+        badge.setFrame(CGRect::new(
+            CGPoint::new(22.0, panel_h - 46.0),
+            CGSize::new(panel_w - 44.0, 30.0),
+        ));
+        badge.setFont(Some(&NSFont::systemFontOfSize_weight(
+            12.5,
+            unsafe { NSFontWeightSemibold },
+        )));
+        let badge_color = if embedded {
+            accent_blue()
+        } else {
+            NSColor::secondaryLabelColor()
+        };
+        badge.setTextColor(Some(&badge_color));
+        content.addSubview(&badge);
+
+        let steps = NSTextField::wrappingLabelWithString(&ns_str(s.ext_guide_steps), mtm);
+        steps.setFrame(CGRect::new(
+            CGPoint::new(22.0, 122.0),
+            CGSize::new(panel_w - 44.0, 154.0),
+        ));
+        steps.setFont(Some(&NSFont::systemFontOfSize_weight(
+            12.5,
+            unsafe { NSFontWeightRegular },
+        )));
+        steps.setTextColor(Some(&NSColor::labelColor()));
+        content.addSubview(&steps);
+
+        let status_label = NSTextField::wrappingLabelWithString(&ns_str(""), mtm);
+        status_label.setFrame(CGRect::new(
+            CGPoint::new(22.0, 64.0),
+            CGSize::new(panel_w - 44.0, 48.0),
+        ));
+        status_label.setFont(Some(&NSFont::systemFontOfSize_weight(
+            11.5,
+            unsafe { NSFontWeightRegular },
+        )));
+        status_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        content.addSubview(&status_label);
+
+        let primary_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &ns_str(if embedded {
+                    s.btn_export_open_ext
+                } else {
+                    s.btn_download_ext_online
+                }),
+                Some(self),
+                Some(if embedded {
+                    sel!(onExtExportOpen:)
+                } else {
+                    sel!(onExtDownloadOnline:)
+                }),
+                mtm,
+            )
+        };
+        primary_btn.setFrame(CGRect::new(
+            CGPoint::new(22.0, 18.0),
+            CGSize::new(168.0, 32.0),
+        ));
+        primary_btn.setBezelStyle(NSBezelStyle::Push);
+        primary_btn.setKeyEquivalent(&ns_str("\r"));
+        content.addSubview(&primary_btn);
+
+        let copy_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &ns_str(s.btn_copy_ext_url),
+                Some(self),
+                Some(sel!(onExtCopyChromeUrl:)),
+                mtm,
+            )
+        };
+        copy_btn.setFrame(CGRect::new(
+            CGPoint::new(198.0, 18.0),
+            CGSize::new(158.0, 32.0),
+        ));
+        copy_btn.setBezelStyle(NSBezelStyle::Push);
+        content.addSubview(&copy_btn);
+
+        let releases_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &ns_str(s.btn_open_releases),
+                Some(self),
+                Some(sel!(onExtOpenReleases:)),
+                mtm,
+            )
+        };
+        releases_btn.setFrame(CGRect::new(
+            CGPoint::new(364.0, 18.0),
+            CGSize::new(114.0, 32.0),
+        ));
+        releases_btn.setBezelStyle(NSBezelStyle::Push);
+        content.addSubview(&releases_btn);
+
+        panel.makeKeyAndOrderFront(None);
+
+        *self.ivars().ext_panel.borrow_mut() = Some(ExtGuideHandles {
+            panel,
+            status_label,
+            copy_btn,
+        });
     }
 }
 

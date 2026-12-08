@@ -4,14 +4,15 @@ mod canvas;
 
 use canvas::{rgb, Canvas};
 use crate::platform::{
-    extract_http_urls, format_startup_secs, format_task_meta, format_task_right_status, open_file,
-    open_url, reveal_in_folder, reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR,
-    APP_LICENSE, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
+    export_embedded_extension, extract_http_urls, format_startup_secs, format_task_meta,
+    format_task_right_status, has_embedded_extension, open_file, open_url, reveal_in_folder,
+    reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE,
+    CHROME_EXTENSIONS_URL, EXTENSION_RELEASE_ZIP_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
     format_speed, parse_header_lines, theme_button_label, tr, BridgeHandle, BridgeHooks,
-    CloseDecision, DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId,
-    TaskStatus, ThemeMode,
+    CloseDecision, DownloadManager, DownloadRequest, DownloadTask, EngineEvent, EngineSnapshot,
+    Language, TaskId, TaskStatus, ThemeMode,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -118,6 +119,10 @@ const ID_SET_CLOSE_QUIT: usize = 2015;
 const ID_SET_BRIDGE_PORT: usize = 2016;
 const ID_SET_BRIDGE_ON: usize = 2017;
 const ID_SET_BRIDGE_OFF: usize = 2018;
+const ID_SET_INSTALL_EXT: usize = 2019;
+const ID_EXT_PRIMARY: usize = 2020;
+const ID_EXT_COPY_URL: usize = 2021;
+const ID_EXT_RELEASES: usize = 2022;
 
 const ID_UPD_URL: usize = 3001;
 const ID_UPD_OK: usize = 3002;
@@ -203,6 +208,7 @@ enum OverlayKind {
     Add,
     UpdateUrl(TaskId),
     About,
+    ExtGuide,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -424,6 +430,8 @@ struct WinAppState {
     startup_ms: f64,
     overlay: Option<OverlayKind>,
     overlay_card_rect: Option<RECT>,
+    ext_guide_status: Option<(String, bool)>,
+    ext_copied: bool,
     alert: Option<AlertOverlay>,
     alert_card_rect: Option<RECT>,
     active_edits: Vec<EditEntry>,
@@ -1068,6 +1076,7 @@ struct SettingsPageLayout {
     bridge_chips: [(usize, RECT); 2],
     bridge_port_label: RECT,
     bridge_port_box: RECT,
+    bridge_install_btn: RECT,
     card2: RECT,
     theme_label: RECT,
     theme_chips: [(usize, RECT); 3],
@@ -1152,6 +1161,8 @@ fn compute_settings_layout(width: i32, dpi: u32, scroll_y: i32) -> SettingsPageL
         ),
     ];
     let bridge_port_box = rect_xywh(ix + half_w + scale(14, dpi), y, half_w, scale(32, dpi));
+    y += scale(42, dpi);
+    let bridge_install_btn = rect_xywh(ix, y, scale(180, dpi).min(iw), scale(32, dpi));
 
     let c1_bottom = y + scale(32, dpi) + scale(18, dpi);
     let card1 = RECT {
@@ -1252,6 +1263,7 @@ fn compute_settings_layout(width: i32, dpi: u32, scroll_y: i32) -> SettingsPageL
         bridge_chips,
         bridge_port_label,
         bridge_port_box,
+        bridge_install_btn,
         card2,
         theme_label,
         theme_chips,
@@ -1432,7 +1444,7 @@ unsafe fn sync_active_edits_layout(hwnd: HWND) {
                     })
                     .collect()
             }
-            Some(OverlayKind::About) => Vec::new(),
+            Some(OverlayKind::About) | Some(OverlayKind::ExtGuide) => Vec::new(),
             None if st.view == ActiveView::Settings => {
                 let lay = compute_settings_layout(width, dpi, st.settings_scroll_y);
                 st.active_edits
@@ -1703,13 +1715,27 @@ unsafe fn open_about_overlay(hwnd: HWND) {
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
+unsafe fn open_ext_guide_overlay(hwnd: HWND) {
+    set_active_edits_visible(false);
+    APP_STATE.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.overlay = Some(OverlayKind::ExtGuide);
+            st.ext_guide_status = None;
+            st.ext_copied = false;
+            st.hovered_hit = None;
+        }
+    });
+    let _ = SetFocus(Some(hwnd));
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
 unsafe fn close_overlay(hwnd: HWND) {
-    let was_about = APP_STATE.with(|c| {
+    let was_non_edit = APP_STATE.with(|c| {
         c.borrow()
             .as_ref()
-            .is_some_and(|st| matches!(st.overlay, Some(OverlayKind::About)))
+            .is_some_and(|st| matches!(st.overlay, Some(OverlayKind::About | OverlayKind::ExtGuide)))
     });
-    if !was_about {
+    if !was_non_edit {
         destroy_active_edits();
     }
     APP_STATE.with(|c| {
@@ -1719,7 +1745,7 @@ unsafe fn close_overlay(hwnd: HWND) {
             st.hovered_hit = None;
         }
     });
-    if was_about {
+    if was_non_edit {
         sync_active_edits_layout(hwnd);
     }
     let _ = SetFocus(Some(hwnd));
@@ -1877,6 +1903,54 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
             }
         }
         ID_SET_CANCEL => close_settings_view(hwnd),
+        ID_SET_INSTALL_EXT => open_ext_guide_overlay(hwnd),
+        ID_EXT_PRIMARY => {
+            APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    let s = tr(st.snapshot.config.language);
+                    if has_embedded_extension() {
+                        match export_embedded_extension() {
+                            Ok(dir) => {
+                                reveal_in_folder(&dir);
+                                st.ext_guide_status = Some((
+                                    format!("{}\n{}", s.ext_exported_msg, dir.display()),
+                                    false,
+                                ));
+                            }
+                            Err(e) => {
+                                st.ext_guide_status = Some((e, true));
+                            }
+                        }
+                    } else {
+                        match st
+                            .manager
+                            .add_download(DownloadRequest::new(EXTENSION_RELEASE_ZIP_URL))
+                        {
+                            Ok(_) => {
+                                st.snapshot = st.manager.snapshot();
+                                st.ext_guide_status =
+                                    Some((s.ext_download_queued_msg.to_string(), false));
+                            }
+                            Err(_) => {
+                                st.ext_guide_status =
+                                    Some((s.ext_download_failed_msg.to_string(), true));
+                            }
+                        }
+                    }
+                }
+            });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        ID_EXT_COPY_URL => {
+            write_clipboard_text(hwnd, CHROME_EXTENSIONS_URL);
+            APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.ext_copied = true;
+                }
+            });
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        ID_EXT_RELEASES => open_url(GITHUB_RELEASES_URL),
         ID_SET_OK => {
             let dir = get_control_text(hwnd, ID_SET_DIR);
             let threads = get_control_text(hwnd, ID_SET_THREADS)
@@ -2455,6 +2529,29 @@ unsafe fn paint_main_window(hwnd: HWND) {
                             pointer: true,
                         });
                     }
+                }
+            }
+
+            if lay.bridge_install_btn.bottom > th {
+                let hov = !has_modal && hovered_hit == Some(hits.len());
+                draw_button(
+                    &mut canvas,
+                    lay.bridge_install_btn,
+                    s.btn_install_ext,
+                    BtnKind::Secondary,
+                    hov,
+                    &pal,
+                    dpi,
+                    bw,
+                    f_meta,
+                    f_body,
+                );
+                if !has_modal && lay.bridge_install_btn.top >= th {
+                    hits.push(HitZone {
+                        rect: lay.bridge_install_btn,
+                        action: HitAction::FormBtn(ID_SET_INSTALL_EXT),
+                        pointer: true,
+                    });
                 }
             }
 
@@ -3393,6 +3490,179 @@ unsafe fn paint_main_window(hwnd: HWND) {
                             hits.push(HitZone {
                                 rect: r,
                                 action: act,
+                                pointer: true,
+                            });
+                        }
+                    }
+                }
+                OverlayKind::ExtGuide => {
+                    let cw = scale(520, dpi).min((width - scale(48, dpi)).max(scale(360, dpi)));
+                    let ch = scale(340, dpi).min((height - scale(48, dpi)).max(scale(290, dpi)));
+                    let cx = (width - cw) / 2;
+                    let cy = (height - ch) / 2;
+                    let card = rect_xywh(cx, cy, cw, ch);
+                    let header_h = scale(48, dpi);
+                    let footer_h = scale(58, dpi);
+                    let header_div_y = cy + header_h;
+                    let footer_div_y = cy + ch - footer_h;
+                    let pad = scale(20, dpi);
+                    let inner_x = cx + pad;
+                    let inner_w = cw - pad * 2;
+                    let close_btn = rect_xywh(
+                        cx + cw - pad - scale(26, dpi),
+                        cy + (header_h - scale(26, dpi)) / 2,
+                        scale(26, dpi),
+                        scale(26, dpi),
+                    );
+                    let title_r = RECT {
+                        left: inner_x,
+                        top: cy,
+                        right: close_btn.left - scale(8, dpi),
+                        bottom: header_div_y,
+                    };
+
+                    st.overlay_card_rect = Some(card);
+                    canvas.draw_drop_shadow(
+                        card,
+                        card_rad,
+                        scale_f(26.0, dpi),
+                        scale_f(8.0, dpi),
+                        pal.shadow_alpha,
+                    );
+                    canvas.fill_round_rect(card, card_rad, pal.overlay_bg, Some((pal.border, bw)));
+                    let f_pad = scale(1, dpi);
+                    canvas.fill_round_rect(
+                        RECT {
+                            left: card.left + f_pad,
+                            top: footer_div_y,
+                            right: card.right - f_pad,
+                            bottom: card.bottom - f_pad,
+                        },
+                        card_rad - 1.0,
+                        pal.overlay_footer_bg,
+                        None,
+                    );
+                    canvas.fill_rect(
+                        RECT {
+                            left: card.left + f_pad,
+                            top: footer_div_y,
+                            right: card.right - f_pad,
+                            bottom: footer_div_y + scale(12, dpi),
+                        },
+                        pal.overlay_footer_bg,
+                    );
+                    canvas.fill_rect(
+                        RECT {
+                            left: card.left + f_pad,
+                            top: header_div_y,
+                            right: card.right - f_pad,
+                            bottom: header_div_y + div_px,
+                        },
+                        pal.border,
+                    );
+                    canvas.fill_rect(
+                        RECT {
+                            left: card.left + f_pad,
+                            top: footer_div_y,
+                            right: card.right - f_pad,
+                            bottom: footer_div_y + div_px,
+                        },
+                        pal.border,
+                    );
+
+                    canvas.draw_text(
+                        s.modal_ext_title,
+                        title_r,
+                        f_heading,
+                        pal.text,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    let close_hov = !alert_on_top && hovered_hit == Some(hits.len());
+                    draw_close_button(&mut canvas, close_btn, close_hov, &pal, dpi);
+                    if !alert_on_top {
+                        hits.push(HitZone {
+                            rect: close_btn,
+                            action: HitAction::CloseOverlay,
+                            pointer: true,
+                        });
+                    }
+
+                    let embedded = has_embedded_extension();
+                    let badge_r = rect_xywh(inner_x, header_div_y + scale(14, dpi), inner_w, scale(24, dpi));
+                    canvas.draw_text(
+                        if embedded {
+                            s.ext_badge_offline_ready
+                        } else {
+                            s.ext_badge_online_fallback
+                        },
+                        badge_r,
+                        f_meta,
+                        if embedded { pal.accent } else { pal.text_secondary },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+
+                    let steps_r = rect_xywh(
+                        inner_x,
+                        badge_r.bottom + scale(8, dpi),
+                        inner_w,
+                        scale(136, dpi),
+                    );
+                    canvas.draw_text(
+                        s.ext_guide_steps,
+                        steps_r,
+                        f_meta,
+                        pal.text,
+                        DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL,
+                    );
+
+                    if let Some((ref msg, is_err)) = st.ext_guide_status {
+                        let status_r = RECT {
+                            left: inner_x,
+                            top: steps_r.bottom + scale(4, dpi),
+                            right: inner_x + inner_w,
+                            bottom: footer_div_y - scale(6, dpi),
+                        };
+                        canvas.draw_text(
+                            msg,
+                            status_r,
+                            f_meta,
+                            if is_err { pal.danger } else { pal.accent },
+                            DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL,
+                        );
+                    }
+
+                    let btn_h = scale(32, dpi);
+                    let btn_y = footer_div_y + (footer_h - btn_h) / 2;
+                    let gap = scale(8, dpi);
+                    let rel_w = scale(122, dpi);
+                    let copy_w = scale(162, dpi);
+                    let prim_w = (inner_w - rel_w - copy_w - gap * 2).max(scale(120, dpi));
+                    let prim_r = rect_xywh(inner_x, btn_y, prim_w, btn_h);
+                    let copy_r = rect_xywh(prim_r.right + gap, btn_y, copy_w, btn_h);
+                    let rel_r = rect_xywh(copy_r.right + gap, btn_y, inner_w - prim_w - copy_w - gap * 2, btn_h);
+
+                    let prim_lbl = if embedded {
+                        s.btn_export_open_ext
+                    } else {
+                        s.btn_download_ext_online
+                    };
+                    let copy_lbl = if st.ext_copied {
+                        s.btn_copied
+                    } else {
+                        s.btn_copy_ext_url
+                    };
+
+                    for (bid, r, lbl, kind) in [
+                        (ID_EXT_PRIMARY, prim_r, prim_lbl, BtnKind::Primary),
+                        (ID_EXT_COPY_URL, copy_r, copy_lbl, BtnKind::Secondary),
+                        (ID_EXT_RELEASES, rel_r, s.btn_open_releases, BtnKind::Secondary),
+                    ] {
+                        let hov = !alert_on_top && hovered_hit == Some(hits.len());
+                        draw_button(&mut canvas, r, lbl, kind, hov, &pal, dpi, bw, f_meta, f_body);
+                        if !alert_on_top {
+                            hits.push(HitZone {
+                                rect: r,
+                                action: HitAction::FormBtn(bid),
                                 pointer: true,
                             });
                         }
@@ -4395,7 +4665,7 @@ unsafe fn handle_form_key_event(main_hwnd: HWND, msg: &MSG) -> bool {
             let b = c.borrow();
             let st = b.as_ref()?;
             if st.alert.is_some()
-                || matches!(st.overlay, Some(OverlayKind::About))
+                || matches!(st.overlay, Some(OverlayKind::About | OverlayKind::ExtGuide))
                 || st.active_edits.is_empty()
             {
                 return None;
@@ -4433,7 +4703,7 @@ unsafe fn handle_form_key_event(main_hwnd: HWND, msg: &MSG) -> bool {
             match st.overlay {
                 Some(OverlayKind::Add) => Some((2u8, ID_ADD_OK)),
                 Some(OverlayKind::UpdateUrl(_)) => Some((2u8, ID_UPD_OK)),
-                Some(OverlayKind::About) => None,
+                Some(OverlayKind::About) | Some(OverlayKind::ExtGuide) => None,
                 None if st.view == ActiveView::Settings => Some((2u8, ID_SET_OK)),
                 None => None,
             }
@@ -4562,6 +4832,8 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
                 startup_ms,
                 overlay: None,
                 overlay_card_rect: None,
+                ext_guide_status: None,
+                ext_copied: false,
                 alert: None,
                 alert_card_rect: None,
                 active_edits: Vec::new(),

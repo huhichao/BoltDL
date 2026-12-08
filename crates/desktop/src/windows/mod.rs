@@ -46,7 +46,10 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, SetWindowTheme, EM_SETCUEBANNER, EM_SETSEL, ICC_STANDARD_CLASSES,
@@ -4813,8 +4816,61 @@ unsafe fn load_app_icon(hinst: HINSTANCE, cx: i32, cy: i32) -> HICON {
         .unwrap_or_default()
 }
 
+/// Registers `boltdl://` under HKCU (no admin required) pointing to the currently running `BoltDL.exe`.
+/// Ensures even standalone portable `BoltDL.exe` can be woken by the browser extension after first launch.
+unsafe fn register_boltdl_url_scheme() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe.to_string_lossy();
+    let set_sz = |subkey: &str, value_name: Option<&str>, data: &str| {
+        let sub_w = to_wide(subkey);
+        let mut hkey = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub_w.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_ok()
+        {
+            let data_w = to_wide(data);
+            let bytes = std::slice::from_raw_parts(
+                data_w.as_ptr() as *const u8,
+                data_w.len() * std::mem::size_of::<u16>(),
+            );
+            if let Some(vn) = value_name {
+                let vn_w = to_wide(vn);
+                let _ = RegSetValueExW(hkey, PCWSTR(vn_w.as_ptr()), None, REG_SZ, Some(bytes));
+            } else {
+                let _ = RegSetValueExW(hkey, PCWSTR::null(), None, REG_SZ, Some(bytes));
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    };
+
+    set_sz(r"Software\Classes\boltdl", None, "URL:BoltDL Protocol");
+    set_sz(r"Software\Classes\boltdl", Some("URL Protocol"), "");
+    set_sz(
+        r"Software\Classes\boltdl\DefaultIcon",
+        None,
+        &format!("\"{exe_str}\",0"),
+    );
+    set_sz(
+        r"Software\Classes\boltdl\shell\open\command",
+        None,
+        &format!("\"{exe_str}\" \"%1\""),
+    );
+}
+
 pub fn run(manager: DownloadManager, start_instant: Instant) {
     unsafe {
+        register_boltdl_url_scheme();
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let icc = INITCOMMONCONTROLSEX {

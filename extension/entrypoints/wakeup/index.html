@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BoltDL</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main class="card">
+      <div class="header">
+        <img src="/icons/icon-48.png" alt="BoltDL" width="34" height="34" class="icon" />
+        <div class="titles">
+          <h1 id="wk-title">BoltDL is not running</h1>
+          <p id="wk-desc" class="desc">Launch BoltDL desktop app to accelerate this download, or continue in your browser.</p>
+        </div>
+      </div>
+
+      <div class="file-box">
+        <div id="wk-filename" class="filename">--</div>
+        <div id="wk-meta" class="meta"></div>
+      </div>
+
+      <div id="wk-status" class="status hidden"></div>
+
+      <div class="actions">
+        <button id="btn-browser" class="secondary-btn" type="button">Use Browser</button>
+        <button id="btn-launch" class="primary-btn" type="button">Launch BoltDL</button>
+      </div>
+    </main>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

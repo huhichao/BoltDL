@@ -456,18 +456,42 @@ async function openGrabber(initialCategory: ResourceCategory | 'all' = 'all'): P
   renderGrabber();
 }
 
-function launchDesktopApp(): void {
+async function launchDesktopApp(): Promise<void> {
   if (currentStatus?.online) {
     void sendMsg({ type: 'SHOW_DESKTOP_WINDOW' });
     return;
   }
+  btnLaunchApp.disabled = true;
+  btnLaunchApp.textContent = zh ? '正在启动...' : 'Launching...';
+
   // Wake desktop app via registered boltdl:// custom URL scheme
   const link = document.createElement('a');
   link.href = 'boltdl://open';
   link.click();
-  window.setTimeout(() => {
-    void refreshStatus();
-  }, 1200);
+
+  const deadline = Date.now() + 4500;
+  let connected = false;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 300));
+    const check = await sendMsg<{ online: boolean }>({ type: 'CHECK_BRIDGE_ONLINE' });
+    if (check?.online) {
+      connected = true;
+      break;
+    }
+  }
+
+  btnLaunchApp.disabled = false;
+  btnLaunchApp.textContent = t('btnLaunchApp');
+  await refreshStatus();
+
+  if (!connected) {
+    showFeedback(
+      zh
+        ? '未能启动 BoltDL，请确认已安装桌面端并允许打开 boltdl://，或手动启动。'
+        : 'Could not launch BoltDL. Make sure the desktop app is installed, or launch it manually.',
+      true,
+    );
+  }
 }
 
 // ---------- Event Wiring ----------
@@ -507,7 +531,7 @@ btnOpenMedia.addEventListener('click', () => {
 });
 
 btnLaunchApp.addEventListener('click', () => {
-  launchDesktopApp();
+  void launchDesktopApp();
 });
 
 btnGrabberBack.addEventListener('click', () => {
@@ -549,7 +573,7 @@ btnGrabberDownload.addEventListener('click', () => {
 });
 
 btnOpenApp.addEventListener('click', () => {
-  launchDesktopApp();
+  void launchDesktopApp();
 });
 
 btnOpenOptions.addEventListener('click', () => {

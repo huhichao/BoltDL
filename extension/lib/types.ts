@@ -9,6 +9,7 @@ export interface ExtensionSettings {
   bypassPostRequests: boolean;
   openWindowOnAdd: boolean;
   showNotifications: boolean;
+  promptLaunchWhenOffline: boolean;
 }
 
 export const DEFAULT_BRIDGE_PORT = 16789;
@@ -25,6 +26,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   bypassPostRequests: true,
   openWindowOnAdd: false,
   showNotifications: true,
+  promptLaunchWhenOffline: true,
 };
 
 export interface BridgeHealth {
@@ -116,6 +118,13 @@ export type PopupStatusResponse = {
   sniffedMedia: SniffedMediaItem[];
 };
 
+export interface PendingWakeupInfo {
+  reqId: string;
+  filename: string;
+  url: string;
+  fileSize: number | null;
+}
+
 export type RuntimeMessage =
   | { type: 'GET_STATUS' }
   | { type: 'UPDATE_SETTINGS'; patch: Partial<ExtensionSettings> }
@@ -125,4 +134,7 @@ export type RuntimeMessage =
   | { type: 'SHOW_DESKTOP_WINDOW' }
   | { type: 'TEST_CONNECTION'; port: number; token: string }
   | { type: 'SET_ALT_BYPASS'; durationMs: number }
-  | { type: 'CLEAR_SNIFFED_MEDIA' };
+  | { type: 'CLEAR_SNIFFED_MEDIA' }
+  | { type: 'GET_WAKEUP_INFO'; reqId: string }
+  | { type: 'CHECK_BRIDGE_ONLINE' }
+  | { type: 'WAKEUP_DECISION'; reqId: string; action: 'boltdl' | 'browser' };

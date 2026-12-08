@@ -26,6 +26,7 @@ import {
 } from '../lib/storage';
 import type {
   DownloadItemPayload,
+  PendingWakeupInfo,
   PopupStatusResponse,
   RuntimeMessage,
 } from '../lib/types';
@@ -45,6 +46,75 @@ const CTX_SELECTION = 'boltdl-download-selection';
 // Ephemeral short-TTL cache strictly for bridging webRequest headers -> downloads event within seconds.
 // Durable settings and state are always stored in chrome.storage.local / chrome.storage.session.
 const recentRequests = new Map<string, RequestMeta>();
+
+interface PendingWakeupEntry {
+  info: PendingWakeupInfo;
+  windowId: number | null;
+  resolve: (action: 'boltdl' | 'browser') => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const pendingWakeups = new Map<string, PendingWakeupEntry>();
+
+function resolvePendingWakeup(reqId: string, action: 'boltdl' | 'browser'): void {
+  const entry = pendingWakeups.get(reqId);
+  if (!entry) return;
+  pendingWakeups.delete(reqId);
+  clearTimeout(entry.timer);
+  entry.resolve(action);
+}
+
+async function promptUserToLaunchBolt(info: PendingWakeupInfo): Promise<'boltdl' | 'browser'> {
+  return await new Promise<'boltdl' | 'browser'>((resolve) => {
+    const timer = setTimeout(() => {
+      resolvePendingWakeup(info.reqId, 'browser');
+    }, 60_000);
+
+    const entry: PendingWakeupEntry = {
+      info,
+      windowId: null,
+      resolve,
+      timer,
+    };
+    pendingWakeups.set(info.reqId, entry);
+
+    void (async () => {
+      try {
+        const width = 420;
+        const height = 264;
+        let left: number | undefined;
+        let top: number | undefined;
+        try {
+          const parent = await chrome.windows.getLastFocused();
+          if (
+            typeof parent.left === 'number' &&
+            typeof parent.top === 'number' &&
+            typeof parent.width === 'number' &&
+            typeof parent.height === 'number'
+          ) {
+            left = Math.round(parent.left + (parent.width - width) / 2);
+            top = Math.round(parent.top + (parent.height - height) / 2);
+          }
+        } catch {
+          // Fallback to browser default window placement
+        }
+
+        const win = await chrome.windows.create({
+          url: chrome.runtime.getURL(`wakeup.html?reqId=${encodeURIComponent(info.reqId)}`),
+          type: 'popup',
+          width,
+          height,
+          left,
+          top,
+          focused: true,
+        });
+        entry.windowId = win?.id ?? null;
+      } catch {
+        resolvePendingWakeup(info.reqId, 'browser');
+      }
+    })();
+  });
+}
 
 function pruneRequestCache(now: number): void {
   for (const [key, entry] of recentRequests) {
@@ -261,7 +331,10 @@ async function pushItemsToBolt(
   };
 }
 
-async function tryInterceptDownloadItem(item: chrome.downloads.DownloadItem): Promise<boolean> {
+async function tryInterceptDownloadItem(
+  item: chrome.downloads.DownloadItem,
+  pauseWhilePrompting = false,
+): Promise<boolean> {
   // Ignore downloads initiated by extensions themselves to prevent loops
   if (item.byExtensionId) {
     return false;
@@ -277,12 +350,13 @@ async function tryInterceptDownloadItem(item: chrome.downloads.DownloadItem): Pr
 
   const settings = await getSettings();
   const meta = lookupRequestMeta(targetUrl, item.url);
+  const fileSize = item.fileSize >= 0 ? item.fileSize : item.totalBytes;
   const decision = shouldInterceptDownload(
     {
       url: targetUrl,
       filename: item.filename,
       referrer: item.referrer,
-      fileSize: item.fileSize >= 0 ? item.fileSize : item.totalBytes,
+      fileSize,
       mime: item.mime,
       httpMethod: meta?.method,
     },
@@ -300,19 +374,60 @@ async function tryInterceptDownloadItem(item: chrome.downloads.DownloadItem): Pr
     Boolean(item.incognito),
   );
 
-  const res = await sendDownloads(
+  const payload: DownloadItemPayload = {
+    url: targetUrl,
+    filename: item.filename || undefined,
+    referrer: item.referrer || undefined,
+    headers,
+  };
+
+  let res = await sendDownloads(
     settings.port,
     settings.token,
-    [
-      {
-        url: targetUrl,
-        filename: item.filename || undefined,
-        referrer: item.referrer || undefined,
-        headers,
-      },
-    ],
+    [payload],
     settings.openWindowOnAdd,
   );
+
+  // If BoltDL is offline, optionally prompt user to launch it; declining seamlessly falls back to browser.
+  if (!res.online && settings.promptLaunchWhenOffline) {
+    if (pauseWhilePrompting) {
+      try {
+        await chrome.downloads.pause(item.id);
+      } catch {
+        // Ignore if download cannot be paused
+      }
+    }
+
+    const reqId = `wk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const displayName =
+      item.filename || targetUrl.split(/[?#]/)[0].split('/').pop() || targetUrl;
+    const choice = await promptUserToLaunchBolt({
+      reqId,
+      filename: displayName,
+      url: targetUrl,
+      fileSize: fileSize >= 0 ? fileSize : null,
+    });
+
+    if (choice === 'boltdl') {
+      res = await sendDownloads(
+        settings.port,
+        settings.token,
+        [payload],
+        settings.openWindowOnAdd,
+      );
+    }
+
+    if (!res.online || !res.response?.ok || res.response.task_ids.length === 0) {
+      if (pauseWhilePrompting) {
+        try {
+          await chrome.downloads.resume(item.id);
+        } catch {
+          // Ignore
+        }
+      }
+      return false;
+    }
+  }
 
   // Critical UX guarantee: ONLY cancel Chrome's download AFTER BoltDL confirms task creation!
   // If BoltDL is offline or rejects the URL, Chrome seamlessly proceeds with the native download.
@@ -439,6 +554,15 @@ export default defineBackground(() => {
     }
   });
 
+  // Closing the wakeup prompt window counts as declining -> immediately fall back to browser download.
+  chrome.windows.onRemoved.addListener((windowId) => {
+    for (const [reqId, entry] of pendingWakeups) {
+      if (entry.windowId === windowId) {
+        resolvePendingWakeup(reqId, 'browser');
+      }
+    }
+  });
+
   // Context menu handler with guaranteed visual/notification feedback.
   chrome.contextMenus.onClicked.addListener((info, tab) => {
     void (async () => {
@@ -493,7 +617,7 @@ export default defineBackground(() => {
     });
   } else {
     chrome.downloads.onCreated.addListener((item) => {
-      void tryInterceptDownloadItem(item);
+      void tryInterceptDownloadItem(item, true);
     });
   }
 
@@ -573,6 +697,22 @@ export default defineBackground(() => {
           case 'CLEAR_SNIFFED_MEDIA': {
             const tabInfo = await getActiveTabInfo();
             await clearTabMedia(tabInfo.tabId);
+            sendResponse({ ok: true });
+            return;
+          }
+          case 'GET_WAKEUP_INFO': {
+            const entry = pendingWakeups.get(rawMsg.reqId);
+            sendResponse(entry ? entry.info : null);
+            return;
+          }
+          case 'CHECK_BRIDGE_ONLINE': {
+            const settings = await getSettings();
+            const discovered = await discoverBridge(settings.port, settings.token);
+            sendResponse({ online: Boolean(discovered && !discovered.health.auth_required) });
+            return;
+          }
+          case 'WAKEUP_DECISION': {
+            resolvePendingWakeup(rawMsg.reqId, rawMsg.action);
             sendResponse({ ok: true });
             return;
           }

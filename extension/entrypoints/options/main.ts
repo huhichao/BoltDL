@@ -9,6 +9,7 @@ const elTorrents = document.getElementById('opt-torrents') as HTMLInputElement;
 const elBypassPost = document.getElementById('opt-bypass-post') as HTMLInputElement;
 const elOpenWindow = document.getElementById('opt-open-window') as HTMLInputElement;
 const elNotifications = document.getElementById('opt-notifications') as HTMLInputElement;
+const elPromptLaunch = document.getElementById('opt-prompt-launch') as HTMLInputElement;
 const elMinSize = document.getElementById('opt-min-size') as HTMLInputElement;
 const elExcludedExts = document.getElementById('opt-excluded-exts') as HTMLInputElement;
 const elExcludedDomains = document.getElementById('opt-excluded-domains') as HTMLTextAreaElement;
@@ -40,6 +41,9 @@ function localize(): void {
   (document.getElementById('lbl-notifications') as HTMLElement).textContent = zh
     ? '接管下载后显示桌面提示通知'
     : 'Show notification when a download is sent to BoltDL';
+  (document.getElementById('lbl-prompt-launch') as HTMLElement).textContent = zh
+    ? '下载时若桌面端未启动，弹窗询问是否启动（拒绝则自动回退浏览器下载）'
+    : 'Prompt to launch BoltDL when offline (declining falls back to browser)';
   (document.getElementById('lbl-min-size') as HTMLElement).textContent = zh
     ? '最小接管文件体积（KB，0 表示接管全部）'
     : 'Minimum file size to intercept (KB, 0 = all)';
@@ -73,6 +77,7 @@ async function loadForm(): Promise<void> {
   elBypassPost.checked = s.bypassPostRequests;
   elOpenWindow.checked = s.openWindowOnAdd;
   elNotifications.checked = s.showNotifications;
+  elPromptLaunch.checked = s.promptLaunchWhenOffline;
   elMinSize.value = String(s.minFileSizeKb);
   elExcludedExts.value = s.excludedExtensions.join(', ');
   elExcludedDomains.value = s.excludedDomains.join('\n');
@@ -107,6 +112,7 @@ async function saveForm(): Promise<void> {
       bypassPostRequests: elBypassPost.checked,
       openWindowOnAdd: elOpenWindow.checked,
       showNotifications: elNotifications.checked,
+      promptLaunchWhenOffline: elPromptLaunch.checked,
       minFileSizeKb,
       excludedExtensions,
       excludedDomains,

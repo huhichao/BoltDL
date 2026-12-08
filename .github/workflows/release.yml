@@ -162,11 +162,91 @@ jobs:
       - name: Extract Release Notes
         env:
           TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           python3 - <<'EOF'
           import os, re, subprocess
 
           tag = os.environ["TAG"]
+          repo = os.environ.get("REPO", "huhichao/BoltDL")
+          assets_dir = "release-assets"
+
+          def fmt_size(num_bytes: int) -> str:
+              if num_bytes < 1024:
+                  return f"{num_bytes} B"
+              if num_bytes < 1024 * 1024:
+                  return f"{num_bytes / 1024:.0f} KB"
+              return f"{num_bytes / (1024 * 1024):.2f} MB"
+
+          def asset_link(filename: str) -> str | None:
+              p = os.path.join(assets_dir, filename)
+              if not os.path.isfile(p):
+                  return None
+              url = f"https://github.com/{repo}/releases/download/{tag}/{filename}"
+              return f"[`{filename}`]({url}) ({fmt_size(os.path.getsize(p))})"
+
+          def build_table(headers, specs):
+              rows = []
+              for label, filename, note in specs:
+                  link = asset_link(filename)
+                  if not link:
+                      continue
+                  if note is None:
+                      rows.append(f"| {label} | {link} |")
+                  else:
+                      rows.append(f"| {label} | {link} | {note} |")
+              if not rows:
+                  return ""
+              sep = " | ".join(":---" for _ in headers)
+              return "\n".join([
+                  "| " + " | ".join(headers) + " |",
+                  "| " + sep + " |",
+                  *rows,
+              ])
+
+          desktop_table = build_table(
+              ["平台 / Platform", "下载链接 / Download", "说明 / Notes"],
+              [
+                  ("**Windows 10 / 11 (x64)** ⭐ 推荐", "BoltDL-windows-x64-setup.exe", "安装向导（自选目录、快捷方式） · Installer"),
+                  ("**Windows 10 / 11 (x64)** 便携版", "BoltDL-windows-x64.exe", "单文件免安装 · Standalone Portable"),
+                  ("**Windows 10 / 11 (x64)** 压缩包", "BoltDL-windows-x64.zip", "含桌面版 + CLI · Desktop + CLI Bundle"),
+                  ("**macOS Apple Silicon (M1–M4)**", "BoltDL-macos-arm64.dmg", "拖入 Applications 安装 · Drag to Applications"),
+                  ("**macOS Intel (x64)**", "BoltDL-macos-x64.dmg", "拖入 Applications 安装 · Drag to Applications"),
+              ],
+          )
+
+          ext_table = build_table(
+              ["浏览器 / Browser", "下载链接 / Download", "安装说明 / Install"],
+              [
+                  ("**Chrome / Edge / Brave / Arc**", "BoltDL-extension-chrome.zip", "桌面端已离线内置；也可解压后加载 · Built into Desktop / Load Unpacked"),
+                  ("**Firefox**", "BoltDL-extension-firefox.zip", "在 `about:debugging#/runtime/this-firefox` 载入 · Load Temporary Add-on"),
+              ],
+          )
+
+          cli_table = build_table(
+              ["项目 / Item", "下载链接 / Download"],
+              [
+                  ("**macOS Apple Silicon (CLI)**", "boltdl-cli-macos-arm64.tar.gz", None),
+                  ("**macOS Intel (CLI)**", "boltdl-cli-macos-x64.tar.gz", None),
+                  ("**Windows x64 (CLI)**", "boltdl-cli-windows-x64.exe", None),
+                  ("**SHA-256 校验文件 / Checksums**", "SHA256SUMS.txt", None),
+              ],
+          )
+
+          download_sections = []
+          if desktop_table or ext_table or cli_table:
+              download_sections.append("## Quick Download / 快速下载")
+              if desktop_table:
+                  download_sections.append("### Desktop App / 桌面版（普通用户选这里）\n\n" + desktop_table)
+              if ext_table:
+                  download_sections.append("### Browser Extension / 浏览器扩展（接管浏览器下载）\n\n" + ext_table)
+              if cli_table:
+                  download_sections.append(
+                      "<details>\n<summary><strong>CLI &amp; Checksums / 命令行版与校验文件（开发者）</strong></summary>\n\n"
+                      + cli_table
+                      + "\n\n</details>"
+                  )
+
           notes = ""
           if os.path.isfile("CHANGELOG.md"):
               text = open("CHANGELOG.md", encoding="utf-8").read()
@@ -186,8 +266,13 @@ jobs:
               ).stdout.strip()
               notes = f"### Changes\n\n{log}" if log else f"Release {tag}"
 
+          if download_sections:
+              full_notes = "\n\n".join(download_sections) + "\n\n---\n\n" + notes
+          else:
+              full_notes = notes
+
           with open("release-notes.md", "w", encoding="utf-8") as f:
-              f.write(notes + "\n")
+              f.write(full_notes + "\n")
           EOF
       - name: Publish GitHub Release
         env:

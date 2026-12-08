@@ -4,10 +4,11 @@ mod canvas;
 
 use canvas::{rgb, Canvas};
 use crate::platform::{
-    export_embedded_extension, extract_http_urls, format_startup_secs, format_task_meta,
-    format_task_right_status, has_embedded_extension, open_file, open_url, reveal_in_folder,
-    reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE,
-    CHROME_EXTENSIONS_URL, EXTENSION_RELEASE_ZIP_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
+    export_embedded_extension, export_embedded_extension_to, extract_http_urls,
+    format_startup_secs, format_task_meta, format_task_right_status, has_embedded_extension,
+    open_browser_extensions_page, open_file, open_url, reveal_in_folder, reveal_task_in_folder,
+    truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE, CHROME_EXTENSIONS_URL,
+    EXTENSION_RELEASE_ZIP_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
     format_speed, parse_header_lines, theme_button_label, tr, BridgeHandle, BridgeHooks,
@@ -121,8 +122,9 @@ const ID_SET_BRIDGE_ON: usize = 2017;
 const ID_SET_BRIDGE_OFF: usize = 2018;
 const ID_SET_INSTALL_EXT: usize = 2019;
 const ID_EXT_PRIMARY: usize = 2020;
-const ID_EXT_COPY_URL: usize = 2021;
-const ID_EXT_RELEASES: usize = 2022;
+const ID_EXT_CUSTOM_DIR: usize = 2021;
+const ID_EXT_OPEN_BROWSER: usize = 2022;
+const ID_EXT_RELEASES: usize = 2023;
 
 const ID_UPD_URL: usize = 3001;
 const ID_UPD_OK: usize = 3002;
@@ -431,7 +433,6 @@ struct WinAppState {
     overlay: Option<OverlayKind>,
     overlay_card_rect: Option<RECT>,
     ext_guide_status: Option<(String, bool)>,
-    ext_copied: bool,
     alert: Option<AlertOverlay>,
     alert_card_rect: Option<RECT>,
     active_edits: Vec<EditEntry>,
@@ -1721,7 +1722,6 @@ unsafe fn open_ext_guide_overlay(hwnd: HWND) {
         if let Some(st) = c.borrow_mut().as_mut() {
             st.overlay = Some(OverlayKind::ExtGuide);
             st.ext_guide_status = None;
-            st.ext_copied = false;
             st.hovered_hit = None;
         }
     });
@@ -1941,11 +1941,45 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
             });
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
-        ID_EXT_COPY_URL => {
-            write_clipboard_text(hwnd, CHROME_EXTENSIONS_URL);
+        ID_EXT_CUSTOM_DIR => {
+            if let Some(parent) = pick_folder_windows(hwnd) {
+                let target = parent.join("BoltDL-Extension");
+                APP_STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        let s = tr(st.snapshot.config.language);
+                        match export_embedded_extension_to(&target) {
+                            Ok(dir) => {
+                                reveal_in_folder(&dir);
+                                st.ext_guide_status = Some((
+                                    format!("{}\n{}", s.ext_exported_msg, dir.display()),
+                                    false,
+                                ));
+                            }
+                            Err(e) => {
+                                st.ext_guide_status = Some((e, true));
+                            }
+                        }
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        ID_EXT_OPEN_BROWSER => {
+            let opened = open_browser_extensions_page().is_ok();
+            if !opened {
+                write_clipboard_text(hwnd, CHROME_EXTENSIONS_URL);
+            }
             APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
-                    st.ext_copied = true;
+                    let s = tr(st.snapshot.config.language);
+                    st.ext_guide_status = Some((
+                        if opened {
+                            s.ext_opened_browser_msg.to_string()
+                        } else {
+                            s.ext_copied_fallback_msg.to_string()
+                        },
+                        false,
+                    ));
                 }
             });
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -3496,8 +3530,8 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     }
                 }
                 OverlayKind::ExtGuide => {
-                    let cw = scale(520, dpi).min((width - scale(48, dpi)).max(scale(360, dpi)));
-                    let ch = scale(340, dpi).min((height - scale(48, dpi)).max(scale(290, dpi)));
+                    let cw = scale(616, dpi).min((width - scale(40, dpi)).max(scale(420, dpi)));
+                    let ch = scale(346, dpi).min((height - scale(48, dpi)).max(scale(290, dpi)));
                     let cx = (width - cw) / 2;
                     let cy = (height - ch) / 2;
                     let card = rect_xywh(cx, cy, cw, ch);
@@ -3634,29 +3668,61 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     let btn_h = scale(32, dpi);
                     let btn_y = footer_div_y + (footer_h - btn_h) / 2;
                     let gap = scale(8, dpi);
-                    let rel_w = scale(122, dpi);
-                    let copy_w = scale(162, dpi);
-                    let prim_w = (inner_w - rel_w - copy_w - gap * 2).max(scale(120, dpi));
+                    let rel_w = scale(134, dpi);
+                    let browser_w = scale(152, dpi);
+                    let custom_w = if embedded { scale(88, dpi) } else { 0 };
+                    let extra_gap = if embedded { gap } else { 0 };
+                    let prim_w = (inner_w - rel_w - browser_w - custom_w - gap * 2 - extra_gap)
+                        .max(scale(128, dpi));
                     let prim_r = rect_xywh(inner_x, btn_y, prim_w, btn_h);
-                    let copy_r = rect_xywh(prim_r.right + gap, btn_y, copy_w, btn_h);
-                    let rel_r = rect_xywh(copy_r.right + gap, btn_y, inner_w - prim_w - copy_w - gap * 2, btn_h);
+                    let custom_r = rect_xywh(prim_r.right + gap, btn_y, custom_w, btn_h);
+                    let browser_x = if embedded {
+                        custom_r.right + gap
+                    } else {
+                        prim_r.right + gap
+                    };
+                    let browser_r = rect_xywh(browser_x, btn_y, browser_w, btn_h);
+                    let rel_r = rect_xywh(
+                        browser_r.right + gap,
+                        btn_y,
+                        (inner_x + inner_w - (browser_r.right + gap)).max(scale(96, dpi)),
+                        btn_h,
+                    );
 
                     let prim_lbl = if embedded {
                         s.btn_export_open_ext
                     } else {
                         s.btn_download_ext_online
                     };
-                    let copy_lbl = if st.ext_copied {
-                        s.btn_copied
-                    } else {
-                        s.btn_copy_ext_url
-                    };
 
-                    for (bid, r, lbl, kind) in [
-                        (ID_EXT_PRIMARY, prim_r, prim_lbl, BtnKind::Primary),
-                        (ID_EXT_COPY_URL, copy_r, copy_lbl, BtnKind::Secondary),
-                        (ID_EXT_RELEASES, rel_r, s.btn_open_releases, BtnKind::Secondary),
-                    ] {
+                    let mut btns: Vec<(usize, RECT, &str, BtnKind)> = vec![(
+                        ID_EXT_PRIMARY,
+                        prim_r,
+                        prim_lbl,
+                        BtnKind::Primary,
+                    )];
+                    if embedded {
+                        btns.push((
+                            ID_EXT_CUSTOM_DIR,
+                            custom_r,
+                            s.btn_export_ext_custom,
+                            BtnKind::Secondary,
+                        ));
+                    }
+                    btns.push((
+                        ID_EXT_OPEN_BROWSER,
+                        browser_r,
+                        s.btn_open_ext_page,
+                        BtnKind::Secondary,
+                    ));
+                    btns.push((
+                        ID_EXT_RELEASES,
+                        rel_r,
+                        s.btn_open_releases,
+                        BtnKind::Secondary,
+                    ));
+
+                    for (bid, r, lbl, kind) in btns {
                         let hov = !alert_on_top && hovered_hit == Some(hits.len());
                         draw_button(&mut canvas, r, lbl, kind, hov, &pal, dpi, bw, f_meta, f_body);
                         if !alert_on_top {
@@ -4833,7 +4899,6 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
                 overlay: None,
                 overlay_card_rect: None,
                 ext_guide_status: None,
-                ext_copied: false,
                 alert: None,
                 alert_card_rect: None,
                 active_edits: Vec::new(),

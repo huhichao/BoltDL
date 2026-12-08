@@ -52,6 +52,90 @@ pub fn export_embedded_extension_to(dest: &Path) -> Result<PathBuf, String> {
     Ok(dest.to_path_buf())
 }
 
+/// Directly launches an installed Chromium-based browser (Chrome / Edge / Brave / Arc / Chromium)
+/// at its internal Extensions management page (`chrome://extensions`, `edge://extensions`, etc.).
+/// Returns `Ok(browser_name)` on success, or `Err(())` if no supported browser binary was found.
+pub fn open_browser_extensions_page() -> Result<&'static str, ()> {
+    #[cfg(target_os = "macos")]
+    {
+        let home_apps = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|h| h.join("Applications"));
+        let candidates: &[(&str, &str, &str, &str)] = &[
+            ("Google Chrome", "Google Chrome.app", "Contents/MacOS/Google Chrome", "chrome://extensions"),
+            ("Microsoft Edge", "Microsoft Edge.app", "Contents/MacOS/Microsoft Edge", "edge://extensions"),
+            ("Brave Browser", "Brave Browser.app", "Contents/MacOS/Brave Browser", "brave://extensions"),
+            ("Arc", "Arc.app", "Contents/MacOS/Arc", "arc://extensions"),
+            ("Chromium", "Chromium.app", "Contents/MacOS/Chromium", "chrome://extensions"),
+        ];
+
+        for &(name, app_bundle, bin_rel, url) in candidates {
+            let mut roots = vec![PathBuf::from("/Applications")];
+            if let Some(ref ha) = home_apps {
+                roots.push(ha.clone());
+            }
+            for root in roots {
+                let app_path = root.join(app_bundle);
+                let bin_path = app_path.join(bin_rel);
+                if bin_path.is_file() {
+                    if std::process::Command::new(&bin_path)
+                        .arg(url)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .is_ok()
+                    {
+                        // Ensure the browser comes to the foreground even if already running.
+                        let _ = std::process::Command::new("open")
+                            .arg("-a")
+                            .arg(&app_path)
+                            .spawn();
+                        return Ok(name);
+                    }
+                }
+            }
+        }
+        Err(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let roots: Vec<PathBuf> = [
+            std::env::var_os("ProgramFiles"),
+            std::env::var_os("ProgramFiles(x86)"),
+            std::env::var_os("LOCALAPPDATA"),
+        ]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::from)
+        .collect();
+
+        let candidates: &[(&str, &str, &str)] = &[
+            ("Google Chrome", r"Google\Chrome\Application\chrome.exe", "chrome://extensions"),
+            ("Microsoft Edge", r"Microsoft\Edge\Application\msedge.exe", "edge://extensions"),
+            ("Brave Browser", r"BraveSoftware\Brave-Browser\Application\brave.exe", "brave://extensions"),
+        ];
+
+        for &(name, rel_bin, url) in candidates {
+            for root in &roots {
+                let exe = root.join(rel_bin);
+                if exe.is_file() {
+                    if std::process::Command::new(&exe).arg(url).spawn().is_ok() {
+                        return Ok(name);
+                    }
+                }
+            }
+        }
+        Err(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterTab {
     All,

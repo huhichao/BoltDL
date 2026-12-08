@@ -27,6 +27,7 @@ const MAX_BATCH_ITEMS: usize = 200;
 pub struct BridgeHooks {
     pub show_window: Option<Arc<dyn Fn() + Send + Sync>>,
     pub reveal_path: Option<Arc<dyn Fn(PathBuf) + Send + Sync>>,
+    pub open_path: Option<Arc<dyn Fn(PathBuf) + Send + Sync>>,
 }
 
 /// Lifecycle handle for the loopback HTTP bridge.
@@ -819,6 +820,21 @@ fn handle_task_action(path: &str, state: &BridgeState) -> HttpResponse {
             }
             HttpResponse::json(200, "OK", &OkResp { ok: true })
         }
+        "open" => {
+            let Some(task) = state.manager.get_task(id) else {
+                return HttpResponse::error(404, "Not Found", "Task not found");
+            };
+            if !matches!(task.status, TaskStatus::Completed) {
+                return HttpResponse::error(400, "Bad Request", "Task is not completed");
+            }
+            if !task.final_path.exists() {
+                return HttpResponse::error(400, "Bad Request", "Downloaded file does not exist");
+            }
+            if let Some(cb) = &state.hooks.open_path {
+                cb(task.final_path);
+            }
+            HttpResponse::json(200, "OK", &OkResp { ok: true })
+        }
         _ => HttpResponse::error(404, "Not Found", "Unknown task action"),
     }
 }
@@ -896,6 +912,7 @@ mod tests {
                     shown_clone.store(true, Ordering::Release);
                 })),
                 reveal_path: None,
+                open_path: None,
             },
         );
 
@@ -959,6 +976,21 @@ mod tests {
         )
         .await;
         assert!(bad_dl.starts_with("HTTP/1.1 400 Bad Request"), "bad_dl={bad_dl}");
+
+        // 6. POST /api/v1/tasks/{id}/open returns 404 for unknown task and 403 for web origin
+        let open_web = send_raw_http(
+            active_port,
+            "POST /api/v1/tasks/999/open HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.site\r\nX-BoltDL-Client: browser-extension\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(open_web.starts_with("HTTP/1.1 403 Forbidden"), "open_web={open_web}");
+
+        let open_missing = send_raw_http(
+            active_port,
+            "POST /api/v1/tasks/999/open HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: moz-extension://testext\r\nX-BoltDL-Client: browser-extension\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(open_missing.starts_with("HTTP/1.1 404 Not Found"), "open_missing={open_missing}");
 
         handle.stop();
         manager.shutdown();

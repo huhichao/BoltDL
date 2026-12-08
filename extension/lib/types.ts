@@ -130,7 +130,7 @@ export type RuntimeMessage =
   | { type: 'UPDATE_SETTINGS'; patch: Partial<ExtensionSettings> }
   | { type: 'TOGGLE_SITE_EXCLUSION'; host: string }
   | { type: 'ADD_DOWNLOADS'; items: DownloadItemPayload[]; openWindow?: boolean }
-  | { type: 'TASK_ACTION'; id: number; action: 'pause' | 'resume' | 'cancel' | 'reveal' }
+  | { type: 'TASK_ACTION'; id: number; action: 'pause' | 'resume' | 'cancel' | 'reveal' | 'open' }
   | { type: 'SHOW_DESKTOP_WINDOW' }
   | { type: 'TEST_CONNECTION'; port: number; token: string }
   | { type: 'SET_ALT_BYPASS'; durationMs: number }

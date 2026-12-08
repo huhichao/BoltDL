@@ -171,7 +171,7 @@ export async function sendTaskAction(
   preferredPort: number,
   token: string,
   id: number,
-  action: 'pause' | 'resume' | 'cancel' | 'reveal',
+  action: 'pause' | 'resume' | 'cancel' | 'reveal' | 'open',
 ): Promise<boolean> {
   const discovered = await discoverBridge(preferredPort, token);
   if (!discovered || discovered.health.auth_required) return false;
@@ -184,7 +184,15 @@ export async function sendTaskAction(
       },
       800,
     );
-    return resp.ok;
+    if (resp.ok) return true;
+    // Graceful fallback when talking to an older desktop build that does not yet expose /open.
+    if (action === 'open' && resp.status === 404) {
+      const body = await resp.text().catch(() => '');
+      if (body.includes('Unknown task action')) {
+        return await sendTaskAction(discovered.port, token, id, 'reveal');
+      }
+    }
+    return false;
   } catch {
     return false;
   }

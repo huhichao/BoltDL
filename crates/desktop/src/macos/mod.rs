@@ -3598,6 +3598,9 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
             reveal_path: Some(Arc::new(|path| {
                 reveal_in_folder(&path);
             })),
+            open_path: Some(Arc::new(|path| {
+                open_file(&path);
+            })),
         },
     );
 

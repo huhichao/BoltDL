@@ -124,7 +124,15 @@ function renderTasks(tasks: BridgeTaskSummary[]): void {
     const name = document.createElement('span');
     name.className = 'task-name';
     name.textContent = task.filename;
-    name.title = task.filename;
+    if (task.status === 'completed') {
+      name.classList.add('openable');
+      name.title = zh ? `点击打开 ${task.filename}` : `Click to open ${task.filename}`;
+      name.addEventListener('click', () => {
+        void handleTaskAction(task.id, 'open');
+      });
+    } else {
+      name.title = task.filename;
+    }
 
     const actions = document.createElement('div');
     actions.className = 'task-actions';
@@ -147,6 +155,15 @@ function renderTasks(tasks: BridgeTaskSummary[]): void {
         void handleTaskAction(task.id, 'resume');
       });
       actions.appendChild(resumeBtn);
+    } else if (task.status === 'completed') {
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'mini-btn';
+      openBtn.textContent = zh ? '打开' : 'Open';
+      openBtn.addEventListener('click', () => {
+        void handleTaskAction(task.id, 'open');
+      });
+      actions.appendChild(openBtn);
     }
 
     const revealBtn = document.createElement('button');
@@ -269,9 +286,12 @@ async function refreshStatus(): Promise<void> {
 
 async function handleTaskAction(
   id: number,
-  action: 'pause' | 'resume' | 'cancel' | 'reveal',
+  action: 'pause' | 'resume' | 'cancel' | 'reveal' | 'open',
 ): Promise<void> {
-  await sendMsg({ type: 'TASK_ACTION', id, action });
+  const res = await sendMsg<{ ok: boolean }>({ type: 'TASK_ACTION', id, action });
+  if (action === 'open' && !res?.ok) {
+    showFeedback(zh ? '文件不存在或已移动' : 'File not found or moved', true);
+  }
   await refreshStatus();
 }
 

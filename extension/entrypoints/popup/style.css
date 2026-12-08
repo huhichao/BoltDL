@@ -467,6 +467,14 @@ body {
   flex: 1;
 }
 
+.task-name.openable {
+  cursor: pointer;
+}
+
+.task-name.openable:hover {
+  color: var(--accent);
+}
+
 .task-actions {
   display: flex;
   align-items: center;

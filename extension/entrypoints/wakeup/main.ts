@@ -1,3 +1,4 @@
+import { browser } from 'wxt/browser';
 import { formatBytes, isChineseUi } from '../../lib/format';
 import type { PendingWakeupInfo, RuntimeMessage } from '../../lib/types';
 
@@ -26,7 +27,7 @@ function applyLabels(): void {
 }
 
 async function sendMsg<T>(msg: RuntimeMessage): Promise<T> {
-  return (await chrome.runtime.sendMessage(msg)) as T;
+  return (await browser.runtime.sendMessage(msg)) as T;
 }
 
 function setStatus(text: string, isError = false): void {

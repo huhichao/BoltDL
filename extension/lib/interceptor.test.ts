@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   classifyGrabbedUrl,
   extractExtension,
+  extractFilenameBasename,
   extractLinksFromSelection,
   isHostExcluded,
+  pickIncognitoCookieStoreId,
+  resolveDownloadFileSize,
   shouldInterceptDownload,
 } from './interceptor';
 import { DEFAULT_SETTINGS } from './types';
@@ -99,5 +102,31 @@ describe('interceptor rules', () => {
     `);
     expect(links).toHaveLength(3);
     expect(links[0]).toBe('https://example.com/a.zip');
+  });
+
+  it('normalizes Firefox full-path filenames, unknown download sizes, and cookie store IDs', () => {
+    expect(extractFilenameBasename('/Users/chao/Downloads/ubuntu-24.04.iso')).toBe('ubuntu-24.04.iso');
+    expect(extractFilenameBasename('C:\\Users\\chao\\Downloads\\setup.exe')).toBe('setup.exe');
+    expect(extractFilenameBasename('archive.zip')).toBe('archive.zip');
+    expect(extractFilenameBasename('   ')).toBeUndefined();
+
+    expect(resolveDownloadFileSize(10_000_000, 10_000_000)).toBe(10_000_000);
+    expect(resolveDownloadFileSize(-1, 5_000_000)).toBe(5_000_000);
+    expect(resolveDownloadFileSize(0, 5_000_000)).toBe(5_000_000);
+    expect(resolveDownloadFileSize(-1, -1)).toBe(-1);
+    expect(resolveDownloadFileSize(0, -1)).toBe(-1);
+    expect(resolveDownloadFileSize(0, 0)).toBe(0);
+
+    expect(
+      pickIncognitoCookieStoreId([
+        { id: 'firefox-default' },
+        { id: 'firefox-container-1' },
+        { id: 'firefox-private' },
+      ]),
+    ).toBe('firefox-private');
+    expect(
+      pickIncognitoCookieStoreId([{ id: 'firefox-default' }, { id: 'firefox-container-1' }]),
+    ).toBeUndefined();
+    expect(pickIncognitoCookieStoreId([{ id: '0' }, { id: '1' }])).toBe('1');
   });
 });

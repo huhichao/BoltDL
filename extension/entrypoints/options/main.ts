@@ -1,3 +1,4 @@
+import { browser } from 'wxt/browser';
 import { isChineseUi, t } from '../../lib/format';
 import { getSettings } from '../../lib/storage';
 import { DEFAULT_BRIDGE_PORT, type BridgeHealth, type RuntimeMessage } from '../../lib/types';
@@ -67,7 +68,7 @@ function localize(): void {
 }
 
 async function sendMsg<T>(msg: RuntimeMessage): Promise<T> {
-  return (await chrome.runtime.sendMessage(msg)) as T;
+  return (await browser.runtime.sendMessage(msg)) as T;
 }
 
 async function loadForm(): Promise<void> {

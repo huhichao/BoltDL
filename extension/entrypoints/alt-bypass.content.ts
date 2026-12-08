@@ -1,3 +1,5 @@
+import { browser } from 'wxt/browser';
+
 export default defineContentScript({
   matches: ['http://*/*', 'https://*/*'],
   runAt: 'document_start',
@@ -5,9 +7,13 @@ export default defineContentScript({
   main() {
     const notifyBypass = () => {
       try {
-        void chrome.runtime.sendMessage({
-          type: 'SET_ALT_BYPASS',
-          durationMs: 8000,
+        void Promise.resolve(
+          browser.runtime.sendMessage({
+            type: 'SET_ALT_BYPASS',
+            durationMs: 8000,
+          }),
+        ).catch(() => {
+          // Ignore if extension context was reloaded
         });
       } catch {
         // Ignore if extension context was reloaded

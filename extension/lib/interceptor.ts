@@ -52,6 +52,32 @@ export function extractHostname(rawUrl?: string): string | null {
   }
 }
 
+export function extractFilenameBasename(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const base = trimmed.split(/[/\\]/).pop()?.trim();
+  return base || undefined;
+}
+
+export function resolveDownloadFileSize(fileSize?: number, totalBytes?: number): number {
+  if (typeof fileSize === 'number' && fileSize > 0) return fileSize;
+  if (typeof totalBytes === 'number' && totalBytes > 0) return totalBytes;
+  if (fileSize === 0 && totalBytes === 0) return 0;
+  return -1;
+}
+
+export function pickIncognitoCookieStoreId(
+  stores: ReadonlyArray<{ id: string }>,
+): string | undefined {
+  const firefoxPrivate = stores.find((s) => s.id === 'firefox-private');
+  if (firefoxPrivate) return firefoxPrivate.id;
+  const chromiumIncognito = stores.find(
+    (s) => s.id !== '0' && s.id !== 'firefox-default' && !s.id.startsWith('firefox-container-'),
+  );
+  return chromiumIncognito?.id;
+}
+
 export function extractExtension(filename?: string, url?: string): string {
   const tryExtract = (raw: string): string => {
     const cleaned = raw.split(/[?#]/)[0];

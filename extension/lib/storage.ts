@@ -1,3 +1,4 @@
+import { browser } from 'wxt/browser';
 import { DEFAULT_SETTINGS, type ExtensionSettings, type SniffedMediaItem } from './types';
 
 const SETTINGS_KEY = 'boltdl_settings_v1';
@@ -6,13 +7,13 @@ const ALT_BYPASS_UNTIL_KEY = 'boltdl_alt_bypass_until';
 const MEDIA_PREFIX = 'boltdl_media_tab_';
 const MAX_MEDIA_PER_TAB = 30;
 
-function sessionArea(): chrome.storage.StorageArea {
-  return chrome.storage.session ?? chrome.storage.local;
+function sessionArea() {
+  return browser.storage.session ?? browser.storage.local;
 }
 
 export async function getSettings(): Promise<ExtensionSettings> {
-  const stored = await chrome.storage.local.get(SETTINGS_KEY);
-  const raw = stored[SETTINGS_KEY] as Partial<ExtensionSettings> | undefined;
+  const stored = await browser.storage.local.get(SETTINGS_KEY);
+  const raw = stored?.[SETTINGS_KEY] as Partial<ExtensionSettings> | undefined;
   return {
     ...DEFAULT_SETTINGS,
     ...(raw ?? {}),
@@ -33,13 +34,13 @@ export async function saveSettings(
     ...current,
     ...patch,
   };
-  await chrome.storage.local.set({ [SETTINGS_KEY]: next });
+  await browser.storage.local.set({ [SETTINGS_KEY]: next });
   return next;
 }
 
 export async function getCachedPort(): Promise<number | null> {
   const res = await sessionArea().get(ACTIVE_PORT_KEY);
-  const port = res[ACTIVE_PORT_KEY];
+  const port = res?.[ACTIVE_PORT_KEY];
   return typeof port === 'number' && port >= 1024 ? port : null;
 }
 
@@ -58,14 +59,14 @@ export async function setAltBypassWindow(durationMs: number): Promise<void> {
 
 export async function isAltBypassActive(): Promise<boolean> {
   const res = await sessionArea().get(ALT_BYPASS_UNTIL_KEY);
-  const until = res[ALT_BYPASS_UNTIL_KEY];
+  const until = res?.[ALT_BYPASS_UNTIL_KEY];
   return typeof until === 'number' && Date.now() < until;
 }
 
 export async function recordTabMedia(item: SniffedMediaItem): Promise<void> {
   const key = `${MEDIA_PREFIX}${item.tabId}`;
   const res = await sessionArea().get(key);
-  const list = Array.isArray(res[key]) ? (res[key] as SniffedMediaItem[]) : [];
+  const list = Array.isArray(res?.[key]) ? (res[key] as SniffedMediaItem[]) : [];
   const filtered = list.filter((x) => x.url !== item.url);
   filtered.unshift(item);
   if (filtered.length > MAX_MEDIA_PER_TAB) {
@@ -78,7 +79,7 @@ export async function getTabMedia(tabId: number): Promise<SniffedMediaItem[]> {
   if (tabId < 0) return [];
   const key = `${MEDIA_PREFIX}${tabId}`;
   const res = await sessionArea().get(key);
-  return Array.isArray(res[key]) ? (res[key] as SniffedMediaItem[]) : [];
+  return Array.isArray(res?.[key]) ? (res[key] as SniffedMediaItem[]) : [];
 }
 
 export async function clearTabMedia(tabId: number): Promise<void> {

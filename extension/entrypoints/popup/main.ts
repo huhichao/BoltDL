@@ -1,3 +1,4 @@
+import { browser } from 'wxt/browser';
 import { formatBytes, formatEta, formatSpeed, isChineseUi, t } from '../../lib/format';
 import {
   classifyGrabbedUrl,
@@ -76,7 +77,7 @@ function applyStaticLabels(): void {
 }
 
 async function sendMsg<T>(msg: RuntimeMessage): Promise<T> {
-  return (await chrome.runtime.sendMessage(msg)) as T;
+  return (await browser.runtime.sendMessage(msg)) as T;
 }
 
 function showFeedback(text: string, isError = false): void {
@@ -408,10 +409,10 @@ async function openGrabber(initialCategory: ResourceCategory | 'all' = 'all'): P
 
   // 2. Supplement with DOM-scanned links/media from the active tab when accessible.
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
     if (tab?.id) {
       grabbedPageUrl = tab.url ?? '';
-      const injected = await chrome.scripting.executeScript({
+      const injected = await browser.scripting.executeScript({
         target: { tabId: tab.id },
         func: () => {
           const urls = new Set<string>();
@@ -577,7 +578,7 @@ btnOpenApp.addEventListener('click', () => {
 });
 
 btnOpenOptions.addEventListener('click', () => {
-  void chrome.runtime.openOptionsPage();
+  void browser.runtime.openOptionsPage();
 });
 
 applyStaticLabels();

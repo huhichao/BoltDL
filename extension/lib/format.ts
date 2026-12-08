@@ -1,6 +1,11 @@
+import { browser } from 'wxt/browser';
+
 export function t(key: string, substitutions?: string | string[]): string {
   try {
-    const msg = chrome.i18n?.getMessage(key, substitutions);
+    const msg = browser?.i18n?.getMessage(
+      key as Parameters<typeof browser.i18n.getMessage>[0],
+      substitutions,
+    );
     if (msg) return msg;
   } catch {
     // Fallback for test environments
@@ -10,7 +15,7 @@ export function t(key: string, substitutions?: string | string[]): string {
 
 export function isChineseUi(): boolean {
   try {
-    const lang = chrome.i18n?.getUILanguage?.() || navigator.language || '';
+    const lang = browser?.i18n?.getUILanguage?.() || navigator.language || '';
     return lang.toLowerCase().startsWith('zh');
   } catch {
     return false;

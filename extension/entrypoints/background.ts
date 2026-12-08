@@ -1,3 +1,4 @@
+import { browser, type Browser } from 'wxt/browser';
 import {
   checkPortHealth,
   discoverBridge,
@@ -8,10 +9,13 @@ import {
 } from '../lib/api';
 import { t } from '../lib/format';
 import {
+  extractFilenameBasename,
   extractHostname,
   extractLinksFromSelection,
   isHostExcluded,
   isSupportedDownloadUrl,
+  pickIncognitoCookieStoreId,
+  resolveDownloadFileSize,
   shouldInterceptDownload,
 } from '../lib/interceptor';
 import { detectSniffedMedia } from '../lib/media';
@@ -44,7 +48,7 @@ const CTX_MEDIA = 'boltdl-download-media';
 const CTX_SELECTION = 'boltdl-download-selection';
 
 // Ephemeral short-TTL cache strictly for bridging webRequest headers -> downloads event within seconds.
-// Durable settings and state are always stored in chrome.storage.local / chrome.storage.session.
+// Durable settings and state are always stored in browser.storage.local / browser.storage.session.
 const recentRequests = new Map<string, RequestMeta>();
 
 interface PendingWakeupEntry {
@@ -85,7 +89,7 @@ async function promptUserToLaunchBolt(info: PendingWakeupInfo): Promise<'boltdl'
         let left: number | undefined;
         let top: number | undefined;
         try {
-          const parent = await chrome.windows.getLastFocused();
+          const parent = await browser.windows.getLastFocused();
           if (
             typeof parent.left === 'number' &&
             typeof parent.top === 'number' &&
@@ -99,13 +103,13 @@ async function promptUserToLaunchBolt(info: PendingWakeupInfo): Promise<'boltdl'
           // Fallback to browser default window placement
         }
 
-        const win = await chrome.windows.create({
-          url: chrome.runtime.getURL(`wakeup.html?reqId=${encodeURIComponent(info.reqId)}`),
+        const win = await browser.windows.create({
+          url: browser.runtime.getURL(`/wakeup.html?reqId=${encodeURIComponent(info.reqId)}`),
           type: 'popup',
           width,
           height,
-          left,
-          top,
+          ...(typeof left === 'number' ? { left } : {}),
+          ...(typeof top === 'number' ? { top } : {}),
           focused: true,
         });
         entry.windowId = win?.id ?? null;
@@ -132,7 +136,7 @@ function pruneRequestCache(now: number): void {
 function recordRequestMeta(
   url: string,
   method: string,
-  rawHeaders?: chrome.webRequest.HttpHeader[],
+  rawHeaders?: Browser.webRequest.HttpHeader[],
 ): void {
   const now = Date.now();
   pruneRequestCache(now);
@@ -163,19 +167,24 @@ function lookupRequestMeta(url: string, fallbackUrl?: string): RequestMeta | und
   return recentRequests.get(url) ?? (fallbackUrl ? recentRequests.get(fallbackUrl) : undefined);
 }
 
-async function resolveCookieHeader(url: string, incognito = false): Promise<string | null> {
+async function resolveCookieHeader(
+  url: string,
+  incognito = false,
+  explicitCookieStoreId?: string,
+): Promise<string | null> {
   try {
     if (!url.startsWith('http://') && !url.startsWith('https://')) {
       return null;
     }
-    let storeId: string | undefined;
-    if (incognito && chrome.cookies?.getAllCookieStores) {
-      const stores = await chrome.cookies.getAllCookieStores();
-      // In Chromium, store id "1" is typically the incognito store; otherwise match first non-"0" store.
-      const incStore = stores.find((s) => s.id !== '0');
-      storeId = incStore?.id;
+    let storeId = explicitCookieStoreId;
+    if (!storeId && incognito && browser.cookies?.getAllCookieStores) {
+      const stores = await browser.cookies.getAllCookieStores();
+      storeId = pickIncognitoCookieStoreId(stores);
+      if (!storeId) {
+        return null;
+      }
     }
-    const cookies = await chrome.cookies.getAll(storeId ? { url, storeId } : { url });
+    const cookies = await browser.cookies.getAll(storeId ? { url, storeId } : { url });
     if (!cookies || cookies.length === 0) return null;
     return cookies.map((c) => `${c.name}=${c.value}`).join('; ');
   } catch {
@@ -188,6 +197,7 @@ async function buildAuthenticatedHeaders(
   referrer?: string,
   cachedMeta?: RequestMeta,
   incognito = false,
+  cookieStoreId?: string,
 ): Promise<Array<[string, string]>> {
   const headers: Array<[string, string]> = [];
   const hasHeader = (name: string) =>
@@ -209,7 +219,7 @@ async function buildAuthenticatedHeaders(
     headers.push(['User-Agent', navigator.userAgent]);
   }
 
-  const cookieVal = await resolveCookieHeader(url, incognito);
+  const cookieVal = await resolveCookieHeader(url, incognito, cookieStoreId);
   if (cookieVal && !hasHeader('cookie')) {
     headers.push(['Cookie', cookieVal]);
   }
@@ -221,8 +231,8 @@ async function showNotification(title: string, message: string, force = false): 
   const settings = await getSettings();
   if (!force && !settings.showNotifications) return;
   try {
-    const iconUrl = chrome.runtime.getURL('icons/icon-128.png');
-    await chrome.notifications.create(`boltdl-${Date.now()}`, {
+    const iconUrl = browser.runtime.getURL('/icons/icon-128.png');
+    await browser.notifications.create(`boltdl-${Date.now()}`, {
       type: 'basic',
       iconUrl,
       title,
@@ -236,8 +246,8 @@ async function showNotification(title: string, message: string, force = false): 
 async function flashBadge(text: string, color: string): Promise<void> {
   try {
     const actionApi =
-      chrome.action ??
-      (chrome as unknown as { browserAction?: typeof chrome.action }).browserAction;
+      browser.action ??
+      (browser as unknown as { browserAction?: typeof browser.action }).browserAction;
     if (!actionApi) return;
     await actionApi.setBadgeBackgroundColor({ color });
     await actionApi.setBadgeText({ text });
@@ -251,18 +261,18 @@ async function flashBadge(text: string, color: string): Promise<void> {
 
 async function setupContextMenus(): Promise<void> {
   try {
-    await chrome.contextMenus.removeAll();
-    chrome.contextMenus.create({
+    await browser.contextMenus.removeAll();
+    browser.contextMenus.create({
       id: CTX_LINK,
       title: t('ctxDownloadLink'),
       contexts: ['link'],
     });
-    chrome.contextMenus.create({
+    browser.contextMenus.create({
       id: CTX_MEDIA,
       title: t('ctxDownloadMedia'),
       contexts: ['image', 'video', 'audio'],
     });
-    chrome.contextMenus.create({
+    browser.contextMenus.create({
       id: CTX_SELECTION,
       title: t('ctxDownloadSelection'),
       contexts: ['selection'],
@@ -274,7 +284,12 @@ async function setupContextMenus(): Promise<void> {
 
 async function pushItemsToBolt(
   items: DownloadItemPayload[],
-  options: { openWindow?: boolean; notifyOnOffline?: boolean; incognito?: boolean } = {},
+  options: {
+    openWindow?: boolean;
+    notifyOnOffline?: boolean;
+    incognito?: boolean;
+    cookieStoreId?: string;
+  } = {},
 ): Promise<{ online: boolean; ok: boolean; count: number; errors: string[] }> {
   const settings = await getSettings();
   const enriched: DownloadItemPayload[] = [];
@@ -287,6 +302,7 @@ async function pushItemsToBolt(
             item.referrer,
             lookupRequestMeta(item.url),
             options.incognito ?? false,
+            options.cookieStoreId,
           );
     enriched.push({
       ...item,
@@ -332,11 +348,15 @@ async function pushItemsToBolt(
 }
 
 async function tryInterceptDownloadItem(
-  item: chrome.downloads.DownloadItem,
+  item: Browser.downloads.DownloadItem,
   pauseWhilePrompting = false,
 ): Promise<boolean> {
   // Ignore downloads initiated by extensions themselves to prevent loops
   if (item.byExtensionId) {
+    return false;
+  }
+
+  if (item.state === 'complete' || item.state === 'interrupted') {
     return false;
   }
 
@@ -350,11 +370,12 @@ async function tryInterceptDownloadItem(
 
   const settings = await getSettings();
   const meta = lookupRequestMeta(targetUrl, item.url);
-  const fileSize = item.fileSize >= 0 ? item.fileSize : item.totalBytes;
+  const basename = extractFilenameBasename(item.filename);
+  const fileSize = resolveDownloadFileSize(item.fileSize, item.totalBytes);
   const decision = shouldInterceptDownload(
     {
       url: targetUrl,
-      filename: item.filename,
+      filename: basename,
       referrer: item.referrer,
       fileSize,
       mime: item.mime,
@@ -367,16 +388,18 @@ async function tryInterceptDownloadItem(
     return false;
   }
 
+  const cookieStoreId = (item as { cookieStoreId?: string }).cookieStoreId;
   const headers = await buildAuthenticatedHeaders(
     targetUrl,
     item.referrer,
     meta,
     Boolean(item.incognito),
+    cookieStoreId,
   );
 
   const payload: DownloadItemPayload = {
     url: targetUrl,
-    filename: item.filename || undefined,
+    filename: basename,
     referrer: item.referrer || undefined,
     headers,
   };
@@ -392,15 +415,14 @@ async function tryInterceptDownloadItem(
   if (!res.online && settings.promptLaunchWhenOffline) {
     if (pauseWhilePrompting) {
       try {
-        await chrome.downloads.pause(item.id);
+        await browser.downloads.pause(item.id);
       } catch {
         // Ignore if download cannot be paused
       }
     }
 
     const reqId = `wk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const displayName =
-      item.filename || targetUrl.split(/[?#]/)[0].split('/').pop() || targetUrl;
+    const displayName = basename || targetUrl.split(/[?#]/)[0].split('/').pop() || targetUrl;
     const choice = await promptUserToLaunchBolt({
       reqId,
       filename: displayName,
@@ -420,7 +442,7 @@ async function tryInterceptDownloadItem(
     if (!res.online || !res.response?.ok || res.response.task_ids.length === 0) {
       if (pauseWhilePrompting) {
         try {
-          await chrome.downloads.resume(item.id);
+          await browser.downloads.resume(item.id);
         } catch {
           // Ignore
         }
@@ -429,28 +451,32 @@ async function tryInterceptDownloadItem(
     }
   }
 
-  // Critical UX guarantee: ONLY cancel Chrome's download AFTER BoltDL confirms task creation!
-  // If BoltDL is offline or rejects the URL, Chrome seamlessly proceeds with the native download.
+  // Critical UX guarantee: ONLY cancel browser's download AFTER BoltDL confirms task creation!
+  // If BoltDL is offline or rejects the URL, browser seamlessly proceeds with the native download.
   if (!res.online || !res.response?.ok || res.response.task_ids.length === 0) {
     return false;
   }
 
   try {
-    await chrome.downloads.cancel(item.id);
-    await chrome.downloads.erase({ id: item.id });
+    await browser.downloads.cancel(item.id);
   } catch {
-    // Download may have already finished or been removed
+    // Download may have already finished or been cancelled
+  }
+  try {
+    await browser.downloads.erase({ id: item.id });
+  } catch {
+    // Download entry may have already been removed
   }
 
   await flashBadge('✓', '#0F6FFF');
-  const label = item.filename || targetUrl.split(/[?#]/)[0].split('/').pop() || 'file';
+  const label = basename || targetUrl.split(/[?#]/)[0].split('/').pop() || 'file';
   await showNotification(t('notifySentTitle'), t('notifySentSingle', label));
   return true;
 }
 
 async function getActiveTabInfo(): Promise<{ tabId: number; host: string | null }> {
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
     return {
       tabId: tab?.id ?? -1,
       host: extractHostname(tab?.url),
@@ -506,16 +532,16 @@ async function handleGetStatus(): Promise<PopupStatusResponse> {
 }
 
 export default defineBackground(() => {
-  chrome.runtime.onInstalled.addListener(() => {
+  browser.runtime.onInstalled.addListener(() => {
     void setupContextMenus();
   });
 
-  chrome.runtime.onStartup.addListener(() => {
+  browser.runtime.onStartup.addListener(() => {
     void setupContextMenus();
   });
 
   // Passive read-only header & HTTP method observer (MV3 compliant, non-blocking).
-  chrome.webRequest.onBeforeSendHeaders.addListener(
+  browser.webRequest.onBeforeSendHeaders.addListener(
     (details) => {
       if (!details.url.startsWith('http://127.0.0.1:')) {
         recordRequestMeta(details.url, details.method, details.requestHeaders);
@@ -527,7 +553,7 @@ export default defineBackground(() => {
   );
 
   // Passive read-only media stream sniffer (captures real video/audio/HLS URLs & Content-Length).
-  chrome.webRequest.onResponseStarted.addListener(
+  browser.webRequest.onResponseStarted.addListener(
     (details) => {
       const detected = detectSniffedMedia({
         url: details.url,
@@ -544,18 +570,18 @@ export default defineBackground(() => {
     ['responseHeaders'],
   );
 
-  chrome.tabs.onRemoved.addListener((tabId) => {
+  browser.tabs.onRemoved.addListener((tabId) => {
     void clearTabMedia(tabId);
   });
 
-  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (changeInfo.status === 'loading' && changeInfo.url) {
       void clearTabMedia(tabId);
     }
   });
 
   // Closing the wakeup prompt window counts as declining -> immediately fall back to browser download.
-  chrome.windows.onRemoved.addListener((windowId) => {
+  browser.windows.onRemoved.addListener((windowId) => {
     for (const [reqId, entry] of pendingWakeups) {
       if (entry.windowId === windowId) {
         resolvePendingWakeup(reqId, 'browser');
@@ -564,15 +590,17 @@ export default defineBackground(() => {
   });
 
   // Context menu handler with guaranteed visual/notification feedback.
-  chrome.contextMenus.onClicked.addListener((info, tab) => {
+  browser.contextMenus.onClicked.addListener((info, tab) => {
     void (async () => {
       const pageRef = info.pageUrl || tab?.url || undefined;
       const incognito = Boolean(tab?.incognito);
+      const cookieStoreId = (tab as { cookieStoreId?: string } | undefined)?.cookieStoreId;
 
       if (info.menuItemId === CTX_LINK && info.linkUrl && isSupportedDownloadUrl(info.linkUrl)) {
         await pushItemsToBolt([{ url: info.linkUrl, referrer: pageRef }], {
           notifyOnOffline: true,
           incognito,
+          cookieStoreId,
         });
         return;
       }
@@ -581,6 +609,7 @@ export default defineBackground(() => {
         await pushItemsToBolt([{ url: info.srcUrl, referrer: pageRef }], {
           notifyOnOffline: true,
           incognito,
+          cookieStoreId,
         });
         return;
       }
@@ -593,7 +622,7 @@ export default defineBackground(() => {
         }
         await pushItemsToBolt(
           links.map((url) => ({ url, referrer: pageRef })),
-          { notifyOnOffline: true, incognito },
+          { notifyOnOffline: true, incognito, cookieStoreId },
         );
       }
     })();
@@ -601,8 +630,8 @@ export default defineBackground(() => {
 
   // Download interception: Chromium uses onDeterminingFilename (finalUrl + filename already resolved);
   // Firefox falls back to downloads.onCreated.
-  if (chrome.downloads.onDeterminingFilename) {
-    chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  if (browser.downloads.onDeterminingFilename) {
+    browser.downloads.onDeterminingFilename.addListener((item, suggest) => {
       void (async () => {
         try {
           const intercepted = await tryInterceptDownloadItem(item);
@@ -616,13 +645,13 @@ export default defineBackground(() => {
       return true;
     });
   } else {
-    chrome.downloads.onCreated.addListener((item) => {
+    browser.downloads.onCreated.addListener((item) => {
       void tryInterceptDownloadItem(item, true);
     });
   }
 
   // Message bus for Popup and Options pages.
-  chrome.runtime.onMessage.addListener((rawMsg: RuntimeMessage, _sender, sendResponse) => {
+  browser.runtime.onMessage.addListener((rawMsg: RuntimeMessage, _sender, sendResponse) => {
     void (async () => {
       try {
         switch (rawMsg.type) {
@@ -654,11 +683,13 @@ export default defineBackground(() => {
             return;
           }
           case 'ADD_DOWNLOADS': {
-            const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+            const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+            const cookieStoreId = (tab as { cookieStoreId?: string } | undefined)?.cookieStoreId;
             const res = await pushItemsToBolt(rawMsg.items, {
               openWindow: rawMsg.openWindow,
               notifyOnOffline: true,
               incognito: Boolean(tab?.incognito),
+              cookieStoreId,
             });
             sendResponse(res);
             return;
@@ -717,6 +748,7 @@ export default defineBackground(() => {
             return;
           }
         }
+        sendResponse({ ok: false, error: 'Unknown message' });
       } catch (err) {
         sendResponse({ ok: false, error: String(err) });
       }

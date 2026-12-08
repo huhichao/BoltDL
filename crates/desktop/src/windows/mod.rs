@@ -6,9 +6,9 @@ use canvas::{rgb, Canvas};
 use crate::platform::{
     export_embedded_extension, extension_install_dir, extract_http_urls, format_startup_secs,
     format_task_meta, format_task_right_status, has_embedded_extension,
-    open_browser_extensions_page, open_file, open_url, reveal_in_folder, reveal_task_in_folder,
-    truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE, CHROME_EXTENSIONS_URL,
-    EXTENSION_RELEASE_ZIP_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
+    open_browser_extensions_page_with_url, open_file, open_url, reveal_in_folder,
+    reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE,
+    CHROME_EXTENSIONS_URL, EXTENSION_RELEASE_ZIP_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
     format_speed, parse_header_lines, theme_button_label, tr, BridgeHandle, BridgeHooks,
@@ -121,8 +121,7 @@ const ID_SET_THEME_DARK: usize = 2013;
 const ID_SET_CLOSE_MIN: usize = 2014;
 const ID_SET_CLOSE_QUIT: usize = 2015;
 const ID_SET_BRIDGE_PORT: usize = 2016;
-const ID_SET_BRIDGE_ON: usize = 2017;
-const ID_SET_BRIDGE_OFF: usize = 2018;
+const ID_SET_BRIDGE_TOGGLE: usize = 2017;
 const ID_SET_INSTALL_EXT: usize = 2019;
 const ID_EXT_PRIMARY: usize = 2020;
 const ID_EXT_COPY_PATH: usize = 2021;
@@ -1078,7 +1077,7 @@ struct SettingsPageLayout {
     prx_label: RECT,
     prx_box: RECT,
     bridge_label: RECT,
-    bridge_chips: [(usize, RECT); 2],
+    bridge_checkbox: RECT,
     bridge_port_label: RECT,
     bridge_port_box: RECT,
     bridge_install_btn: RECT,
@@ -1153,23 +1152,26 @@ fn compute_settings_layout(width: i32, dpi: u32, scroll_y: i32) -> SettingsPageL
     let prx_box = rect_xywh(ix, y, iw, scale(32, dpi));
 
     y += scale(44, dpi);
-    let bridge_label = rect_xywh(ix, y, half_w, scale(18, dpi));
-    let bridge_port_label = rect_xywh(ix + half_w + scale(14, dpi), y, half_w, scale(18, dpi));
+    let bridge_label = rect_xywh(ix, y, iw, scale(18, dpi));
     y += scale(22, dpi);
-    let b_gap = scale(8, dpi);
-    let b_w = (half_w - b_gap) / 2;
-    let bridge_chips = [
-        (ID_SET_BRIDGE_ON, rect_xywh(ix, y, b_w, scale(32, dpi))),
-        (
-            ID_SET_BRIDGE_OFF,
-            rect_xywh(ix + b_w + b_gap, y, half_w - b_w - b_gap, scale(32, dpi)),
-        ),
-    ];
-    let bridge_port_box = rect_xywh(ix + half_w + scale(14, dpi), y, half_w, scale(32, dpi));
-    y += scale(42, dpi);
-    let bridge_install_btn = rect_xywh(ix, y, scale(180, dpi).min(iw), scale(32, dpi));
+    let row_h = scale(32, dpi);
+    let port_lbl_w = scale(56, dpi);
+    let port_box_w = scale(86, dpi);
+    let install_w = scale(132, dpi).min((iw / 3).max(scale(108, dpi)));
+    let fixed_tail = scale(10, dpi) + port_lbl_w + scale(6, dpi) + port_box_w + scale(14, dpi) + install_w;
+    let check_w = scale(134, dpi).min((iw - fixed_tail).max(scale(104, dpi)));
+    let bridge_checkbox = rect_xywh(ix, y, check_w, row_h);
+    let bridge_port_label = rect_xywh(bridge_checkbox.right + scale(10, dpi), y, port_lbl_w, row_h);
+    let bridge_port_box = rect_xywh(bridge_port_label.right + scale(6, dpi), y, port_box_w, row_h);
+    let install_x = bridge_port_box.right + scale(14, dpi);
+    let bridge_install_btn = rect_xywh(
+        install_x,
+        y,
+        install_w.min((ix + iw - install_x).max(scale(96, dpi))),
+        row_h,
+    );
 
-    let c1_bottom = y + scale(32, dpi) + scale(18, dpi);
+    let c1_bottom = y + row_h + scale(18, dpi);
     let card1 = RECT {
         left: card_x,
         top: c1_top,
@@ -1265,7 +1267,7 @@ fn compute_settings_layout(width: i32, dpi: u32, scroll_y: i32) -> SettingsPageL
         prx_label,
         prx_box,
         bridge_label,
-        bridge_chips,
+        bridge_checkbox,
         bridge_port_label,
         bridge_port_box,
         bridge_install_btn,
@@ -1724,12 +1726,14 @@ unsafe fn open_ext_guide_overlay(hwnd: HWND) {
     set_active_edits_visible(false);
     APP_STATE.with(|c| {
         if let Some(st) = c.borrow_mut().as_mut() {
+            st.manager.mark_ext_guide_seen();
+            st.snapshot = st.manager.snapshot();
             let s = tr(st.snapshot.config.language);
             st.overlay = Some(OverlayKind::ExtGuide);
             st.ext_path_copied = false;
             st.ext_guide_status = if has_embedded_extension() {
                 match export_embedded_extension() {
-                    Ok(dir) => Some((format!("{}\n{}", s.ext_exported_msg, dir.display()), false)),
+                    Ok(dir) => Some((format!("{} {}", s.ext_exported_msg, dir.display()), false)),
                     Err(e) => Some((e, true)),
                 }
             } else {
@@ -1926,7 +1930,7 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
                             Ok(dir) => {
                                 reveal_in_folder(&dir);
                                 st.ext_guide_status = Some((
-                                    format!("{}\n{}", s.ext_exported_msg, dir.display()),
+                                    format!("{} {}", s.ext_exported_msg, dir.display()),
                                     false,
                                 ));
                             }
@@ -1962,7 +1966,7 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
                     let s = tr(st.snapshot.config.language);
                     st.ext_path_copied = true;
                     st.ext_guide_status = Some((
-                        format!("{}\n{}", s.ext_exported_msg, dir.display()),
+                        format!("{} {}", s.ext_exported_msg, dir.display()),
                         false,
                     ));
                 }
@@ -1970,18 +1974,28 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         ID_EXT_OPEN_BROWSER => {
-            let opened = open_browser_extensions_page().is_ok();
-            if !opened {
-                write_clipboard_text(hwnd, CHROME_EXTENSIONS_URL);
-            }
+            let launched = open_browser_extensions_page_with_url();
+            let ext_url = launched
+                .map(|(_, url)| url)
+                .unwrap_or(CHROME_EXTENSIONS_URL);
+            // Always copy the extensions URL as well, since Chromium on Windows may ignore
+            // external `chrome://` / `edge://` arguments when already running.
+            write_clipboard_text(hwnd, ext_url);
             APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
-                    let s = tr(st.snapshot.config.language);
+                    let lang = st.snapshot.config.language;
+                    let s = tr(lang);
                     st.ext_guide_status = Some((
-                        if opened {
-                            s.ext_opened_browser_msg.to_string()
-                        } else {
-                            s.ext_copied_fallback_msg.to_string()
+                        match launched {
+                            Ok((name, url)) => match lang {
+                                Language::ZhCn => format!(
+                                    "已唤起 {name} 并复制 {url}（若未自动跳转，请在地址栏 Ctrl+V 回车）。"
+                                ),
+                                Language::EnUs => format!(
+                                    "Launched {name} & copied {url} (paste in the address bar if it didn't jump automatically)."
+                                ),
+                            },
+                            Err(()) => s.ext_copied_fallback_msg.to_string(),
                         },
                         false,
                     ));
@@ -2197,6 +2211,56 @@ unsafe fn draw_choice_chip(
             bottom: rect.bottom,
         },
         if selected { f_medium } else { f_normal },
+        pal.text,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+}
+
+unsafe fn draw_checkbox(
+    canvas: &mut Canvas,
+    rect: RECT,
+    label: &str,
+    checked: bool,
+    hovered: bool,
+    pal: &Palette,
+    dpi: u32,
+    f_normal: HFONT,
+    f_medium: HFONT,
+) {
+    if hovered {
+        canvas.fill_round_rect(rect, scale_f(6.5, dpi), pal.sidebar_hover, None);
+    }
+
+    let box_sz = scale(16, dpi);
+    let box_x = rect.left + scale(6, dpi);
+    let box_y = rect.top + (rect.bottom - rect.top - box_sz) / 2;
+    let box_r = rect_xywh(box_x, box_y, box_sz, box_sz);
+    let rad = scale_f(4.5, dpi);
+
+    if checked {
+        let fill = if hovered { pal.accent_hover } else { pal.accent };
+        canvas.fill_round_rect(box_r, rad, fill, None);
+        canvas.draw_checkmark(
+            (box_r.left + box_r.right) as f32 * 0.5,
+            (box_r.top + box_r.bottom) as f32 * 0.5,
+            box_sz as f32,
+            scale_f(1.8, dpi),
+            rgb(255, 255, 255),
+        );
+    } else {
+        let bcol = if hovered { pal.accent } else { pal.border_strong };
+        canvas.fill_round_rect(box_r, rad, pal.input_bg, Some((bcol, scale_f(1.25, dpi))));
+    }
+
+    canvas.draw_text(
+        label,
+        RECT {
+            left: box_r.right + scale(9, dpi),
+            top: rect.top,
+            right: rect.right - scale(6, dpi),
+            bottom: rect.bottom,
+        },
+        if checked { f_medium } else { f_normal },
         pal.text,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
@@ -2454,6 +2518,12 @@ unsafe fn paint_main_window(hwnd: HWND) {
             if in_settings { pal.accent } else { pal.text },
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
+        if !snap.config.ext_guide_seen {
+            let dot_cx = (set_r.right - scale(2, dpi)) as f32;
+            let dot_cy = (set_r.top + scale(2, dpi)) as f32;
+            canvas.fill_circle(dot_cx, dot_cy, scale_f(5.0, dpi), pal.sidebar_bg, None);
+            canvas.fill_circle(dot_cx, dot_cy, scale_f(3.6, dpi), pal.danger, None);
+        }
         if !has_modal {
             hits.push(HitZone {
                 rect: set_r,
@@ -2481,12 +2551,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
                 (ID_SET_CONCURRENT, lay.conc_label, lay.conc_box, s.label_max_concurrent),
                 (ID_SET_SPEED, lay.spd_label, lay.spd_box, s.label_speed_limit),
                 (ID_SET_PROXY, lay.prx_label, lay.prx_box, s.label_proxy),
-                (
-                    ID_SET_BRIDGE_PORT,
-                    lay.bridge_port_label,
-                    lay.bridge_port_box,
-                    s.browser_ext_port_label,
-                ),
             ] {
                 if box_r.bottom > th {
                     canvas.draw_text(
@@ -2540,34 +2604,49 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
             }
-            let (on_lbl, off_lbl) = match st.snapshot.config.language {
-                Language::ZhCn => ("开启", "关闭"),
-                Language::EnUs => ("On", "Off"),
-            };
-            for (cid, r, lbl, sel) in [
-                (
-                    lay.bridge_chips[0].0,
-                    lay.bridge_chips[0].1,
-                    on_lbl,
+            if lay.bridge_checkbox.bottom > th {
+                let hov = !has_modal && hovered_hit == Some(hits.len());
+                draw_checkbox(
+                    &mut canvas,
+                    lay.bridge_checkbox,
+                    s.browser_ext_enable,
                     form.browser_bridge_enabled,
-                ),
-                (
-                    lay.bridge_chips[1].0,
-                    lay.bridge_chips[1].1,
-                    off_lbl,
-                    !form.browser_bridge_enabled,
-                ),
-            ] {
-                if r.bottom > th {
-                    let hov = !has_modal && hovered_hit == Some(hits.len());
-                    draw_choice_chip(&mut canvas, r, lbl, sel, hov, &pal, dpi, bw, f_meta, f_body);
-                    if !has_modal && r.top >= th {
-                        hits.push(HitZone {
-                            rect: r,
-                            action: HitAction::SettingsChoice(cid),
-                            pointer: true,
-                        });
-                    }
+                    hov,
+                    &pal,
+                    dpi,
+                    f_meta,
+                    f_body,
+                );
+                if !has_modal && lay.bridge_checkbox.top >= th {
+                    hits.push(HitZone {
+                        rect: lay.bridge_checkbox,
+                        action: HitAction::SettingsChoice(ID_SET_BRIDGE_TOGGLE),
+                        pointer: true,
+                    });
+                }
+            }
+            if lay.bridge_port_box.bottom > th {
+                canvas.draw_text(
+                    s.browser_ext_port_label,
+                    lay.bridge_port_label,
+                    f_meta,
+                    pal.text_secondary,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                );
+                draw_input_box(
+                    &mut canvas,
+                    lay.bridge_port_box,
+                    st.focused_edit == Some(ID_SET_BRIDGE_PORT),
+                    &pal,
+                    dpi,
+                    bw,
+                );
+                if !has_modal && lay.bridge_port_box.top >= th {
+                    hits.push(HitZone {
+                        rect: lay.bridge_port_box,
+                        action: HitAction::FocusField(ID_SET_BRIDGE_PORT),
+                        pointer: false,
+                    });
                 }
             }
 
@@ -2577,7 +2656,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     &mut canvas,
                     lay.bridge_install_btn,
                     s.btn_install_ext,
-                    BtnKind::Secondary,
+                    BtnKind::Primary,
                     hov,
                     &pal,
                     dpi,
@@ -2585,6 +2664,33 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     f_meta,
                     f_body,
                 );
+                if !snap.config.ext_guide_seen && lay.bridge_install_btn.top - scale(8, dpi) >= th {
+                    let badge_txt = match lang {
+                        Language::ZhCn => "推荐",
+                        Language::EnUs => "NEW",
+                    };
+                    let badge_w = scale(34, dpi);
+                    let badge_h = scale(16, dpi);
+                    let badge_r = rect_xywh(
+                        lay.bridge_install_btn.right - badge_w + scale(6, dpi),
+                        lay.bridge_install_btn.top - scale(7, dpi),
+                        badge_w,
+                        badge_h,
+                    );
+                    canvas.fill_round_rect(
+                        badge_r,
+                        badge_h as f32 * 0.5,
+                        pal.danger,
+                        Some((pal.card_bg, scale_f(1.5, dpi))),
+                    );
+                    canvas.draw_text(
+                        badge_txt,
+                        badge_r,
+                        f_badge,
+                        rgb(255, 255, 255),
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    );
+                }
                 if !has_modal && lay.bridge_install_btn.top >= th {
                     hits.push(HitZone {
                         rect: lay.bridge_install_btn,
@@ -3535,13 +3641,13 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     }
                 }
                 OverlayKind::ExtGuide => {
-                    let cw = scale(548, dpi).min((width - scale(40, dpi)).max(scale(420, dpi)));
-                    let ch = scale(286, dpi).min((height - scale(48, dpi)).max(scale(250, dpi)));
+                    let cw = scale(544, dpi).min((width - scale(40, dpi)).max(scale(420, dpi)));
+                    let ch = scale(378, dpi).min((height - scale(48, dpi)).max(scale(330, dpi)));
                     let cx = (width - cw) / 2;
                     let cy = (height - ch) / 2;
                     let card = rect_xywh(cx, cy, cw, ch);
                     let header_h = scale(48, dpi);
-                    let footer_h = scale(58, dpi);
+                    let footer_h = scale(52, dpi);
                     let header_div_y = cy + header_h;
                     let footer_div_y = cy + ch - footer_h;
                     let pad = scale(20, dpi);
@@ -3627,7 +3733,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     }
 
                     let embedded = has_embedded_extension();
-                    let badge_r = rect_xywh(inner_x, header_div_y + scale(14, dpi), inner_w, scale(24, dpi));
+                    let badge_r = rect_xywh(inner_x, header_div_y + scale(12, dpi), inner_w, scale(20, dpi));
                     canvas.draw_text(
                         if embedded {
                             s.ext_badge_offline_ready
@@ -3640,60 +3746,96 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
 
-                    let steps_r = rect_xywh(
-                        inner_x,
-                        badge_r.bottom + scale(8, dpi),
-                        inner_w,
-                        scale(92, dpi),
+                    let step_pad_x = scale(14, dpi);
+                    let step_pad_y = scale(11, dpi);
+                    let step_h = scale(82, dpi);
+                    let step_rad = scale_f(8.5, dpi);
+                    let btn_h = scale(30, dpi);
+                    let gap = scale(8, dpi);
+
+                    // Step 1: Open browser extensions page & enable Developer Mode
+                    let step1_r = rect_xywh(inner_x, badge_r.bottom + scale(10, dpi), inner_w, step_h);
+                    canvas.fill_round_rect(step1_r, step_rad, pal.card_bg, Some((pal.border, bw)));
+                    let step1_title = match lang {
+                        Language::ZhCn => "① 打开浏览器扩展页，并开启右上角「开发者模式」",
+                        Language::EnUs => "1. Open your browser's Extensions page and enable Developer Mode",
+                    };
+                    let step1_txt_r = rect_xywh(
+                        step1_r.left + step_pad_x,
+                        step1_r.top + step_pad_y,
+                        inner_w - step_pad_x * 2,
+                        scale(20, dpi),
                     );
                     canvas.draw_text(
-                        s.ext_guide_steps,
-                        steps_r,
-                        f_meta,
+                        step1_title,
+                        step1_txt_r,
+                        f_body,
                         pal.text,
-                        DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
-
-                    if let Some((ref msg, is_err)) = st.ext_guide_status {
-                        let status_r = RECT {
-                            left: inner_x,
-                            top: steps_r.bottom + scale(4, dpi),
-                            right: inner_x + inner_w,
-                            bottom: footer_div_y - scale(6, dpi),
-                        };
-                        canvas.draw_text(
-                            msg,
-                            status_r,
-                            f_meta,
-                            if is_err { pal.danger } else { pal.accent },
-                            DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL,
-                        );
-                    }
-
-                    let btn_h = scale(32, dpi);
-                    let btn_y = footer_div_y + (footer_h - btn_h) / 2;
-                    let gap = scale(8, dpi);
-                    let rel_w = scale(98, dpi);
-                    let copy_w = if embedded { scale(86, dpi) } else { 0 };
-                    let extra_gap = if embedded { gap } else { 0 };
-                    let browser_w = scale(140, dpi);
-                    let prim_w = (inner_w - rel_w - browser_w - copy_w - gap * 2 - extra_gap)
-                        .max(scale(116, dpi));
-                    let prim_r = rect_xywh(inner_x, btn_y, prim_w, btn_h);
-                    let copy_r = rect_xywh(prim_r.right + gap, btn_y, copy_w, btn_h);
-                    let browser_x = if embedded {
-                        copy_r.right + gap
-                    } else {
-                        prim_r.right + gap
-                    };
-                    let browser_r = rect_xywh(browser_x, btn_y, browser_w, btn_h);
-                    let rel_r = rect_xywh(
-                        browser_r.right + gap,
-                        btn_y,
-                        (inner_x + inner_w - (browser_r.right + gap)).max(scale(84, dpi)),
+                    let browser_btn_r = rect_xywh(
+                        step1_r.left + step_pad_x,
+                        step1_txt_r.bottom + scale(8, dpi),
+                        scale(152, dpi),
                         btn_h,
                     );
+                    let browser_hov = !alert_on_top && hovered_hit == Some(hits.len());
+                    draw_button(
+                        &mut canvas,
+                        browser_btn_r,
+                        s.btn_open_ext_page,
+                        BtnKind::Secondary,
+                        browser_hov,
+                        &pal,
+                        dpi,
+                        bw,
+                        f_meta,
+                        f_body,
+                    );
+                    if !alert_on_top {
+                        hits.push(HitZone {
+                            rect: browser_btn_r,
+                            action: HitAction::FormBtn(ID_EXT_OPEN_BROWSER),
+                            pointer: true,
+                        });
+                    }
+                    let step1_hint = match lang {
+                        Language::ZhCn => "同时复制扩展页地址，可直接 Ctrl+V 粘贴",
+                        Language::EnUs => "Also copies the extensions URL for quick paste",
+                    };
+                    canvas.draw_text(
+                        step1_hint,
+                        RECT {
+                            left: browser_btn_r.right + scale(10, dpi),
+                            top: browser_btn_r.top,
+                            right: step1_r.right - step_pad_x,
+                            bottom: browser_btn_r.bottom,
+                        },
+                        f_meta,
+                        pal.text_muted,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
 
+                    // Step 2: Open extension folder or copy path & load unpacked
+                    let step2_r = rect_xywh(inner_x, step1_r.bottom + scale(10, dpi), inner_w, step_h);
+                    canvas.fill_round_rect(step2_r, step_rad, pal.card_bg, Some((pal.border, bw)));
+                    let step2_title = match lang {
+                        Language::ZhCn => "② 拖入扩展文件夹，或点「加载已解压的扩展程序」粘贴路径",
+                        Language::EnUs => "2. Drag the folder onto the page, or Load Unpacked with the path",
+                    };
+                    let step2_txt_r = rect_xywh(
+                        step2_r.left + step_pad_x,
+                        step2_r.top + step_pad_y,
+                        inner_w - step_pad_x * 2,
+                        scale(20, dpi),
+                    );
+                    canvas.draw_text(
+                        step2_title,
+                        step2_txt_r,
+                        f_body,
+                        pal.text,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
                     let prim_lbl = if embedded {
                         s.btn_export_open_ext
                     } else {
@@ -3704,44 +3846,121 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     } else {
                         s.btn_copy_ext_path
                     };
-
-                    let mut btns: Vec<(usize, RECT, &str, BtnKind)> = vec![(
-                        ID_EXT_PRIMARY,
+                    let prim_r = rect_xywh(
+                        step2_r.left + step_pad_x,
+                        step2_txt_r.bottom + scale(8, dpi),
+                        scale(152, dpi),
+                        btn_h,
+                    );
+                    let prim_hov = !alert_on_top && hovered_hit == Some(hits.len());
+                    draw_button(
+                        &mut canvas,
                         prim_r,
                         prim_lbl,
                         BtnKind::Primary,
-                    )];
+                        prim_hov,
+                        &pal,
+                        dpi,
+                        bw,
+                        f_meta,
+                        f_body,
+                    );
+                    if !alert_on_top {
+                        hits.push(HitZone {
+                            rect: prim_r,
+                            action: HitAction::FormBtn(ID_EXT_PRIMARY),
+                            pointer: true,
+                        });
+                    }
                     if embedded {
-                        btns.push((
-                            ID_EXT_COPY_PATH,
+                        let copy_r = rect_xywh(prim_r.right + gap, prim_r.top, scale(98, dpi), btn_h);
+                        let copy_hov = !alert_on_top && hovered_hit == Some(hits.len());
+                        draw_button(
+                            &mut canvas,
                             copy_r,
                             copy_lbl,
                             BtnKind::Secondary,
-                        ));
-                    }
-                    btns.push((
-                        ID_EXT_OPEN_BROWSER,
-                        browser_r,
-                        s.btn_open_ext_page,
-                        BtnKind::Secondary,
-                    ));
-                    btns.push((
-                        ID_EXT_RELEASES,
-                        rel_r,
-                        s.btn_open_releases,
-                        BtnKind::Secondary,
-                    ));
-
-                    for (bid, r, lbl, kind) in btns {
-                        let hov = !alert_on_top && hovered_hit == Some(hits.len());
-                        draw_button(&mut canvas, r, lbl, kind, hov, &pal, dpi, bw, f_meta, f_body);
+                            copy_hov,
+                            &pal,
+                            dpi,
+                            bw,
+                            f_meta,
+                            f_body,
+                        );
                         if !alert_on_top {
                             hits.push(HitZone {
-                                rect: r,
-                                action: HitAction::FormBtn(bid),
+                                rect: copy_r,
+                                action: HitAction::FormBtn(ID_EXT_COPY_PATH),
                                 pointer: true,
                             });
                         }
+                    }
+
+                    // Status / exported path feedback area (generous 2-line height so full path never clips)
+                    if let Some((ref msg, is_err)) = st.ext_guide_status {
+                        let status_r = RECT {
+                            left: inner_x,
+                            top: step2_r.bottom + scale(10, dpi),
+                            right: inner_x + inner_w,
+                            bottom: footer_div_y - scale(8, dpi),
+                        };
+                        canvas.draw_text(
+                            msg,
+                            status_r,
+                            f_meta,
+                            if is_err { pal.danger } else { pal.accent },
+                            DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL,
+                        );
+                    }
+
+                    // Footer: Release Page on left, Close on right
+                    let foot_btn_y = footer_div_y + (footer_h - btn_h) / 2;
+                    let rel_r = rect_xywh(inner_x, foot_btn_y, scale(108, dpi), btn_h);
+                    let rel_hov = !alert_on_top && hovered_hit == Some(hits.len());
+                    draw_button(
+                        &mut canvas,
+                        rel_r,
+                        s.btn_open_releases,
+                        BtnKind::Secondary,
+                        rel_hov,
+                        &pal,
+                        dpi,
+                        bw,
+                        f_meta,
+                        f_body,
+                    );
+                    if !alert_on_top {
+                        hits.push(HitZone {
+                            rect: rel_r,
+                            action: HitAction::FormBtn(ID_EXT_RELEASES),
+                            pointer: true,
+                        });
+                    }
+                    let done_lbl = match lang {
+                        Language::ZhCn => "关闭",
+                        Language::EnUs => "Close",
+                    };
+                    let done_w = scale(78, dpi);
+                    let done_r = rect_xywh(inner_x + inner_w - done_w, foot_btn_y, done_w, btn_h);
+                    let done_hov = !alert_on_top && hovered_hit == Some(hits.len());
+                    draw_button(
+                        &mut canvas,
+                        done_r,
+                        done_lbl,
+                        BtnKind::Secondary,
+                        done_hov,
+                        &pal,
+                        dpi,
+                        bw,
+                        f_meta,
+                        f_body,
+                    );
+                    if !alert_on_top {
+                        hits.push(HitZone {
+                            rect: done_r,
+                            action: HitAction::CloseOverlay,
+                            pointer: true,
+                        });
                     }
                 }
             }
@@ -4518,8 +4737,10 @@ unsafe extern "system" fn main_wnd_proc(
                                     ID_SET_CLOSE_QUIT => st.settings_form.minimize_to_tray = false,
                                     ID_SET_ZH => st.settings_form.language = Language::ZhCn,
                                     ID_SET_EN => st.settings_form.language = Language::EnUs,
-                                    ID_SET_BRIDGE_ON => st.settings_form.browser_bridge_enabled = true,
-                                    ID_SET_BRIDGE_OFF => st.settings_form.browser_bridge_enabled = false,
+                                    ID_SET_BRIDGE_TOGGLE => {
+                                        st.settings_form.browser_bridge_enabled =
+                                            !st.settings_form.browser_bridge_enabled;
+                                    }
                                     _ => {}
                                 }
                             }

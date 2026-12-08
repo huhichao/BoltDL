@@ -55,10 +55,71 @@ pub fn export_embedded_extension_to(dest: &Path) -> Result<PathBuf, String> {
     Ok(dest.to_path_buf())
 }
 
+#[cfg(target_os = "windows")]
+fn read_win_reg_string(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value_name: Option<&str>,
+) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+
+    let subkey_w: Vec<u16> = OsStr::new(subkey)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_w: Option<Vec<u16>> = value_name.map(|v| {
+        OsStr::new(v)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    });
+    let val_ptr = val_w
+        .as_ref()
+        .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+
+    let mut byte_len: u32 = 0;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            val_ptr,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if status.is_err() || byte_len < 2 {
+        return None;
+    }
+
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            val_ptr,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+            Some(&mut byte_len),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
 /// Directly launches an installed Chromium-based browser (Chrome / Edge / Brave / Arc / Chromium)
 /// at its internal Extensions management page (`chrome://extensions`, `edge://extensions`, etc.).
-/// Returns `Ok(browser_name)` on success, or `Err(())` if no supported browser binary was found.
-pub fn open_browser_extensions_page() -> Result<&'static str, ()> {
+/// Returns `Ok((browser_name, extensions_url))` on success, or `Err(())` if no supported browser binary was found.
+pub fn open_browser_extensions_page_with_url() -> Result<(&'static str, &'static str), ()> {
     #[cfg(target_os = "macos")]
     {
         let home_apps = std::env::var_os("HOME")
@@ -94,7 +155,7 @@ pub fn open_browser_extensions_page() -> Result<&'static str, ()> {
                             .arg("-a")
                             .arg(&app_path)
                             .spawn();
-                        return Ok(name);
+                        return Ok((name, url));
                     }
                 }
             }
@@ -104,6 +165,13 @@ pub fn open_browser_extensions_page() -> Result<&'static str, ()> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
         let roots: Vec<PathBuf> = [
             std::env::var_os("ProgramFiles"),
             std::env::var_os("ProgramFiles(x86)"),
@@ -114,19 +182,74 @@ pub fn open_browser_extensions_page() -> Result<&'static str, ()> {
         .map(PathBuf::from)
         .collect();
 
-        let candidates: &[(&str, &str, &str)] = &[
-            ("Google Chrome", r"Google\Chrome\Application\chrome.exe", "chrome://extensions"),
-            ("Microsoft Edge", r"Microsoft\Edge\Application\msedge.exe", "edge://extensions"),
-            ("Brave Browser", r"BraveSoftware\Brave-Browser\Application\brave.exe", "brave://extensions"),
+        // Tuple: (display_name, exe_filename, default_rel_path, extensions_url)
+        let mut candidates: Vec<(&str, &str, &str, &str)> = vec![
+            ("Google Chrome", "chrome.exe", r"Google\Chrome\Application\chrome.exe", "chrome://extensions"),
+            ("Microsoft Edge", "msedge.exe", r"Microsoft\Edge\Application\msedge.exe", "edge://extensions"),
+            ("Brave Browser", "brave.exe", r"BraveSoftware\Brave-Browser\Application\brave.exe", "brave://extensions"),
         ];
 
-        for &(name, rel_bin, url) in candidates {
+        // Prioritize the user's current default browser when it is Chromium-based.
+        if let Some(prog_id) = read_win_reg_string(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            Some("ProgId"),
+        ) {
+            let lower = prog_id.to_ascii_lowercase();
+            let preferred_idx = if lower.contains("msedge") {
+                Some(1)
+            } else if lower.contains("brave") {
+                Some(2)
+            } else if lower.contains("chrome") {
+                Some(0)
+            } else {
+                None
+            };
+            if let Some(idx) = preferred_idx {
+                let item = candidates.remove(idx);
+                candidates.insert(0, item);
+            }
+        }
+
+        let launch_browser = |exe: &Path, url: &str| -> bool {
+            let exe_w: Vec<u16> = exe
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let url_w: Vec<u16> = OsStr::new(url)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let res = unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(exe_w.as_ptr()),
+                    PCWSTR(url_w.as_ptr()),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            (res.0 as isize) > 32
+        };
+
+        for &(name, exe_name, rel_bin, url) in &candidates {
+            // 1. Check Windows App Paths registry (handles custom install drives like D:\)
+            let app_path_key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}");
+            for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+                if let Some(raw) = read_win_reg_string(hive, &app_path_key, None) {
+                    let exe = PathBuf::from(raw.trim_matches('"'));
+                    if exe.is_file() && launch_browser(&exe, url) {
+                        return Ok((name, url));
+                    }
+                }
+            }
+            // 2. Check standard Program Files / LocalAppData paths
             for root in &roots {
                 let exe = root.join(rel_bin);
-                if exe.is_file() {
-                    if std::process::Command::new(&exe).arg(url).spawn().is_ok() {
-                        return Ok(name);
-                    }
+                if exe.is_file() && launch_browser(&exe, url) {
+                    return Ok((name, url));
                 }
             }
         }
@@ -137,6 +260,13 @@ pub fn open_browser_extensions_page() -> Result<&'static str, ()> {
     {
         Err(())
     }
+}
+
+/// Directly launches an installed Chromium-based browser at its internal Extensions page.
+/// Returns `Ok(browser_name)` on success, or `Err(())` if no supported browser binary was found.
+#[allow(dead_code)]
+pub fn open_browser_extensions_page() -> Result<&'static str, ()> {
+    open_browser_extensions_page_with_url().map(|(name, _)| name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

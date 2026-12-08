@@ -283,6 +283,9 @@ pub struct AppConfig {
     /// Optional API token for strict local bridge authentication (None = zero-config extension Origin check).
     #[serde(default)]
     pub browser_bridge_token: Option<String>,
+    /// Whether the user has opened the browser extension install guide at least once.
+    #[serde(default)]
+    pub ext_guide_seen: bool,
 }
 
 fn default_min_split_bytes() -> u64 {
@@ -314,6 +317,7 @@ impl Default for AppConfig {
             browser_bridge_enabled: default_browser_bridge_enabled(),
             browser_bridge_port: default_browser_bridge_port(),
             browser_bridge_token: None,
+            ext_guide_seen: false,
         }
     }
 }

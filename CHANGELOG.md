@@ -6,6 +6,36 @@ All notable changes to **BoltDL** are documented in this file.
 
 ---
 
+## [v0.2.2] - 2026-12-08
+
+### English
+
+#### Added
+- **Cross-Browser MV3 Extension & Local Bridge**: Added a built-in loopback HTTP bridge and MV3 browser extension for Chrome, Edge, Brave, Arc, and Firefox with automatic download interception, page media sniffer, `Alt`-hold bypass, `boltdl://` wake-up protocol, and offline wake-up prompt with browser fallback.
+- **Offline Bundled Extension & Interactive Install Guide**: Desktop builds now embed the Chrome/Edge extension offline and provide a two-step guided modal (open browser extensions page with automatic URL copy fallback, export/open isolated extension folder, Copy Path, and a one-time onboarding badge on Settings & Install Extension).
+- **Windows Installer & macOS Drag-to-Applications DMG**: Added a lightweight Inno Setup 6 Windows installer (`BoltDL-windows-x64-setup.exe`) with automatic Simplified Chinese / English UI detection, user-selectable install directory, desktop shortcut, optional auto-start, and `boltdl://` protocol registration, plus a polished macOS drag-to-Applications DMG installer.
+- **About Modal & Startup Timer**: Added a native About dialog with GitHub & Releases update links on both macOS and Windows, and a subtle top-left startup duration indicator.
+
+#### Improved & Fixed
+- **Windows Extension Settings & Native Checkbox**: Added an SDF anti-aliased native checkbox (`draw_checkmark`), compacted the browser extension settings into a single macOS-aligned row with a primary blue Install Extension button, and prioritized the user's default Chromium browser via `ShellExecuteW` when opening the extensions page.
+
+---
+
+### 简体中文
+
+#### 新增
+- **跨浏览器 MV3 扩展与本地桥接**：内置 `127.0.0.1` 本地接口与 Chrome / Edge / Brave / Arc / Firefox 浏览器扩展，支持自动拦截接管下载、网页媒体嗅探、按住 `Alt` 临时绕过、`boltdl://` 协议唤醒以及客户端未启动时的唤醒/回退提示。
+- **离线内置扩展与两步安装引导**：桌面端直接内嵌离线浏览器扩展，内置清晰的两步引导弹窗（第一步唤起浏览器扩展页并同步复制扩展页地址兜底，第二步导出/打开独立扩展目录或一键复制路径），并在设置入口和安装扩展按钮上新增一次性红点与「推荐」角标。
+- **Windows 安装程序与 macOS 拖拽 DMG**：新增轻量级 Inno Setup 6 Windows 安装包（`BoltDL-windows-x64-setup.exe`），支持按系统语言自动切换简中/英文安装界面、自定义安装目录、桌面快捷方式、可选开机自启与 `boltdl://` 协议注册；同时升级 macOS 拖拽安装 DMG。
+- **关于弹窗与启动耗时显示**：macOS / Windows 双端新增「关于」弹窗（含 GitHub 与 Releases 更新入口），并在窗口左上角展示启动耗时。
+
+#### 优化与修复
+- **Windows 扩展设置与自绘复选框**：新增 SDF 抗锯齿复选框（`draw_checkmark`），将浏览器扩展设置收拢为与 macOS 一致的紧凑单行并将「安装扩展...」升级为蓝色主按钮；修复 Windows 唤起默认浏览器扩展页及状态路径裁切问题。
+
+**Full Changelog**: https://github.com/huhichao/BoltDL/compare/v0.2.0...v0.2.2
+
+---
+
 ## [v0.2.0] - 2026-12-07
 
 ### English

@@ -1,9 +1,9 @@
-; BoltDL Windows Installer (Inno Setup 6)
+﻿; BoltDL Windows Installer (Inno Setup 6)
 ; Lightweight (~1.3 MB), per-user install (no UAC required), user-selectable folder,
 ; Desktop & Start Menu shortcuts, boltdl:// protocol registration, clean uninstall.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.2.2"
 #endif
 
 #ifndef BinDir
@@ -39,12 +39,15 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=force
 RestartApplications=no
+LanguageDetectionMethod=uilanguage
+UsePreviousLanguage=no
+ShowLanguageDialog=no
 
 [Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
 #if FileExists("ChineseSimplified.isl")
 Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 #endif
-Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
 english.TaskDesktop=Create a &desktop shortcut

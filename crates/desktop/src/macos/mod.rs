@@ -3356,6 +3356,7 @@ impl AppDelegate {
             old.panel.close();
         }
         let shared = self.ivars().shared.get().unwrap();
+        shared.manager.mark_ext_guide_seen();
         let lang = shared.manager.config().language;
         let s = tr(lang);
         let embedded = has_embedded_extension();

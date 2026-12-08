@@ -351,6 +351,59 @@ impl Canvas {
         }
     }
 
+    /// Crisp anti-aliased checkmark `✓` centered at `(cx, cy)` inside a box of `size`.
+    pub(crate) fn draw_checkmark(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        thickness: f32,
+        color: COLORREF,
+    ) {
+        let half_t = (thickness * 0.5).max(0.5);
+        let pad = (size * 0.5 + half_t + 1.5).ceil() as i32;
+        let x0 = (cx.floor() as i32 - pad).max(0).min(self.width);
+        let y0 = (cy.floor() as i32 - pad).max(0).min(self.height);
+        let x1 = (cx.ceil() as i32 + pad).max(0).min(self.width);
+        let y1 = (cy.ceil() as i32 + pad).max(0).min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let ax = cx - 0.27 * size;
+        let ay = cy + 0.02 * size;
+        let bx = cx - 0.06 * size;
+        let by = cy + 0.23 * size;
+        let dx_c = cx + 0.28 * size;
+        let dy_c = cy - 0.20 * size;
+        let seg_dist = |px: f32, py: f32, x_a: f32, y_a: f32, x_b: f32, y_b: f32| -> f32 {
+            let abx = x_b - x_a;
+            let aby = y_b - y_a;
+            let apx = px - x_a;
+            let apy = py - y_a;
+            let t = ((apx * abx + apy * aby) / (abx * abx + aby * aby)).clamp(0.0, 1.0);
+            let rx = apx - abx * t;
+            let ry = apy - aby * t;
+            (rx * rx + ry * ry).sqrt()
+        };
+        let (r, g, b) = unpack_rgb(color);
+        let stride = self.width as usize;
+        let buf = self.pixels_mut();
+        for y in y0..y1 {
+            let row = (y as usize) * stride;
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let d1 = seg_dist(px, py, ax, ay, bx, by);
+                let d2 = seg_dist(px, py, bx, by, dx_c, dy_c);
+                let d = d1.min(d2) - half_t;
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    buf[row + x as usize] = blend_over(buf[row + x as usize], r, g, b, cov);
+                }
+            }
+        }
+    }
+
     /// Analytic SDF anti-aliased rounded rectangle with optional crisp border.
     pub(crate) fn fill_round_rect(
         &mut self,

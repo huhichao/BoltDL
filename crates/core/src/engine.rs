@@ -480,6 +480,14 @@ impl DownloadManager {
         self.set_theme(ThemeMode::toggle_from_effective_dark(is_effective_dark))
     }
 
+    pub fn mark_ext_guide_seen(&self) {
+        let mut cfg = self.config();
+        if !cfg.ext_guide_seen {
+            cfg.ext_guide_seen = true;
+            let _ = self.update_config(cfg);
+        }
+    }
+
     pub fn has_active_tasks(&self) -> bool {
         self.inner
             .state

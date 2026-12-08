@@ -23,8 +23,8 @@ const elSaveToast = document.getElementById('save-toast') as HTMLSpanElement;
 function localize(): void {
   (document.getElementById('opt-title') as HTMLElement).textContent = t('optTitle');
   (document.getElementById('opt-subtitle') as HTMLElement).textContent = zh
-    ? '所有下载链接与登录 Cookie 仅发送至本机 127.0.0.1 的 BoltDL 进程，不经过任何远程服务器。'
-    : 'All URLs and cookies are sent strictly to your local 127.0.0.1 BoltDL app — never to any remote server.';
+    ? '所有下载链接与登录 Cookie 仅发送至本机 127.0.0.1 的 BoltDL 进程。提示：按住 Alt（macOS 为 Option）点击链接可单次绕过接管。'
+    : 'All URLs and cookies go strictly to your local 127.0.0.1 BoltDL app. Tip: Hold Alt (Option on macOS) while clicking to bypass interception once.';
 
   (document.getElementById('sec-interception') as HTMLElement).textContent = zh ? '下载接管规则' : 'Interception Rules';
   (document.getElementById('lbl-enabled') as HTMLElement).textContent = t('toggleAutoIntercept');

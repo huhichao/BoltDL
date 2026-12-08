@@ -74,6 +74,17 @@ ${ICON_PLIST}
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>BoltDL Protocol</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>boltdl</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF

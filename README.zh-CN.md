@@ -92,6 +92,21 @@ irm https://raw.githubusercontent.com/huhichao/BoltDL/main/scripts/install.ps1 |
 
 ---
 
+### 浏览器扩展（Chrome / Edge / Brave / Arc / Firefox）
+
+安装轻量级（仅 ~65 KB）官方浏览器扩展，点击下载即可自动携带 Cookie / Referer 交由 BoltDL 满速接管，并支持页面媒体流嗅探与批量抓取：
+
+| 浏览器 | Release 扩展包 | 安装方式 |
+| :--- | :--- | :--- |
+| **Chrome / Edge / Brave / Arc** | `BoltDL-extension-chrome.zip` | 解压后打开 `chrome://extensions/` → 开启「开发者模式」→ 点击「加载已解压的扩展程序」 |
+| **Firefox** | `BoltDL-extension-firefox.zip` | 打开 `about:debugging#/runtime/this-firefox` → 「临时载入附加组件」（或从 `extension/` 源码构建） |
+
+- **免配置自动连接**：自动发现本机 `127.0.0.1:16789` 接口（可在桌面端「⚙ 设置」中开关或修改端口），无需手动抄写 Token。
+- **离线无感回退 & 一键唤醒**：BoltDL 未运行时自动放行给浏览器原生下载（绝不吞文件），也可在扩展弹窗内一键通过 `boltdl://open` 唤醒桌面端。
+- **媒体流嗅探 & `Alt` 临时绕过**：实时嗅探当前标签页加载的音视频流（`.mp4`/`.webm`/`.m3u8`/音频含体积识别）与 DOM 批量资源；按住 **`Alt`**（macOS 为 **`Option`**）点击链接可单次绕过接管。
+
+---
+
 ### 命令行版（`boltdl-cli` · ~8 ms 瞬启）
 
 喜欢终端或脚本批量下载的用户，可以直接在 **[GitHub Releases](https://github.com/huhichao/BoltDL/releases/latest)** 下载独立的 `boltdl-cli`：
@@ -165,9 +180,10 @@ cargo build --release                  # 编译桌面端与 CLI Release 版本
 ```text
 BoltDL/
 ├── crates/
-│   ├── core/       # boltdl-core: 纯 Rust 异步下载引擎、动态分片调度、定位写入、i18n
+│   ├── core/       # boltdl-core: 纯 Rust 异步下载引擎、动态分片调度、定位写入、本地扩展 Bridge、i18n
 │   ├── cli/        # boltdl-cli:  独立 ~8 ms 命令行下载器
 │   └── desktop/    # boltdl:      macOS (AppKit) & Windows (Win32) 原生桌面端
+├── extension/      # 跨浏览器 Manifest V3 扩展（Chrome / Edge / Firefox，WXT + TypeScript）
 ├── scripts/        # 一键安装脚本与 macOS .app / .dmg 打包脚本
 └── .github/workflows/  # CI 与多平台自动打包发布工作流
 ```

@@ -38,3 +38,36 @@ jobs:
             target/${{ matrix.target }}/release/boltdl-cli
             target/${{ matrix.target }}/release/boltdl-cli.exe
           if-no-files-found: ignore
+
+  browser-extension:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck & unit tests
+        run: |
+          npm run typecheck
+          npm test
+      - name: Build & package Chrome and Firefox extensions
+        run: |
+          npm run zip
+          npm run zip:firefox
+          mkdir -p ../dist
+          cp .output/*-chrome.zip ../dist/BoltDL-extension-chrome.zip
+          cp .output/*-firefox.zip ../dist/BoltDL-extension-firefox.zip
+      - name: Upload extension artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: boltdl-browser-extension
+          path: |
+            dist/BoltDL-extension-chrome.zip
+            dist/BoltDL-extension-firefox.zip

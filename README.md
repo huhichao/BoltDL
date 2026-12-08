@@ -92,6 +92,21 @@ irm https://raw.githubusercontent.com/huhichao/BoltDL/main/scripts/install.ps1 |
 
 ---
 
+### Browser Extension (Chrome / Edge / Brave / Arc / Firefox)
+
+Install the lightweight (~65 KB) companion browser extension to seamlessly capture browser downloads with cookies & referer, sniff page media streams, and batch-grab links:
+
+| Browser | Release Package | How to Install |
+| :--- | :--- | :--- |
+| **Chrome / Edge / Brave / Arc** | `BoltDL-extension-chrome.zip` | Unzip, open `chrome://extensions/`, enable **Developer mode**, click **Load unpacked** |
+| **Firefox** | `BoltDL-extension-firefox.zip` | Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** (or build from `extension/`) |
+
+- **Zero-config local bridge**: Connects automatically to `127.0.0.1:16789` (configurable in Desktop **Settings**), no manual token setup required.
+- **Zero-loss offline fallback**: If BoltDL isn't running, downloads proceed in your browser normally — or click **Launch BoltDL App** (`boltdl://open`) in the popup.
+- **Smart bypass & sniffer**: Automatically skips `POST` exports, `blob:`/`data:`, and small files; hold **`Alt`** (`Option` on macOS) while clicking a link to bypass once; detects active-tab media streams (`.mp4`/`.webm`/`.m3u8`/audio) and lets you batch-grab page links.
+
+---
+
 ### Command-Line Tool (`boltdl-cli` · ~8 ms Startup)
 
 Prefer the terminal or scripting? Download `boltdl-cli` from **[GitHub Releases](https://github.com/huhichao/BoltDL/releases/latest)**:
@@ -165,9 +180,10 @@ cargo build --release                  # Build desktop & CLI release binaries
 ```text
 BoltDL/
 ├── crates/
-│   ├── core/       # boltdl-core: async download engine, dynamic scheduler, positional I/O, i18n
+│   ├── core/       # boltdl-core: async download engine, dynamic scheduler, positional I/O, local HTTP bridge, i18n
 │   ├── cli/        # boltdl-cli:  standalone ~8 ms CLI downloader
 │   └── desktop/    # boltdl:      native macOS (AppKit) & Windows (Win32) UI
+├── extension/      # Cross-browser Manifest V3 extension (Chrome / Edge / Firefox, WXT + TypeScript)
 ├── scripts/        # One-line installers & macOS .app / .dmg packagers
 └── .github/workflows/  # Automated CI & multi-platform GitHub Releases
 ```

@@ -90,6 +90,19 @@ export interface GrabbedResource {
   filename: string;
   ext: string;
   category: ResourceCategory;
+  sizeBytes?: number | null;
+  source?: 'dom' | 'network';
+}
+
+export interface SniffedMediaItem {
+  url: string;
+  filename: string;
+  contentType: string;
+  sizeBytes: number | null;
+  ext: string;
+  tabId: number;
+  pageUrl?: string;
+  capturedAt: number;
 }
 
 export type PopupStatusResponse = {
@@ -100,6 +113,7 @@ export type PopupStatusResponse = {
   settings: ExtensionSettings;
   activePort: number | null;
   currentHost: string | null;
+  sniffedMedia: SniffedMediaItem[];
 };
 
 export type RuntimeMessage =
@@ -109,4 +123,6 @@ export type RuntimeMessage =
   | { type: 'ADD_DOWNLOADS'; items: DownloadItemPayload[]; openWindow?: boolean }
   | { type: 'TASK_ACTION'; id: number; action: 'pause' | 'resume' | 'cancel' | 'reveal' }
   | { type: 'SHOW_DESKTOP_WINDOW' }
-  | { type: 'TEST_CONNECTION'; port: number; token: string };
+  | { type: 'TEST_CONNECTION'; port: number; token: string }
+  | { type: 'SET_ALT_BYPASS'; durationMs: number }
+  | { type: 'CLEAR_SNIFFED_MEDIA' };

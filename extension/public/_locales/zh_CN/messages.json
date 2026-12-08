@@ -129,5 +129,14 @@
   },
   "optConnFail": {
     "message": "无法连接到 BoltDL，请确认桌面端已启动且设置中已启用扩展接管。"
+  },
+  "btnLaunchApp": {
+    "message": "启动 BoltDL 桌面端"
+  },
+  "sniffedBanner": {
+    "message": "本页嗅探到 $1 个媒体流资源"
+  },
+  "sniffedOpen": {
+    "message": "查看下载"
   }
 }

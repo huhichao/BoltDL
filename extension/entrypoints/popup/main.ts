@@ -31,6 +31,10 @@ const btnToggleSite = document.getElementById('btn-toggle-site') as HTMLButtonEl
 const elQuickUrl = document.getElementById('quick-url') as HTMLInputElement;
 const btnSendUrl = document.getElementById('btn-send-url') as HTMLButtonElement;
 const btnGrabPage = document.getElementById('btn-grab-page') as HTMLButtonElement;
+const elMediaBanner = document.getElementById('media-banner') as HTMLDivElement;
+const elMediaBannerText = document.getElementById('lbl-media-banner') as HTMLSpanElement;
+const btnOpenMedia = document.getElementById('btn-open-media') as HTMLButtonElement;
+const btnLaunchApp = document.getElementById('btn-launch-app') as HTMLButtonElement;
 const elFeedback = document.getElementById('feedback-banner') as HTMLDivElement;
 
 const elTaskCounter = document.getElementById('task-counter') as HTMLSpanElement;
@@ -62,6 +66,8 @@ function applyStaticLabels(): void {
   btnOpenOptions.title = t('btnSettings');
   (document.getElementById('lbl-recent-tasks') as HTMLElement).textContent = t('sectionRecentTasks');
   (document.getElementById('lbl-offline-hint') as HTMLElement).textContent = t('offlineHint');
+  btnLaunchApp.textContent = t('btnLaunchApp');
+  btnOpenMedia.textContent = t('sniffedOpen');
   (document.getElementById('lbl-empty-tasks') as HTMLElement).textContent = t('emptyTasks');
   (document.getElementById('lbl-grabber-title') as HTMLElement).textContent = t('grabberTitle');
   btnGrabberBack.textContent = `← ${t('grabberBack')}`;
@@ -210,6 +216,14 @@ function renderStatus(status: PopupStatusResponse): void {
 
   elToggleIntercept.checked = status.settings.enabled;
 
+  const mediaCount = status.sniffedMedia?.length ?? 0;
+  if (mediaCount > 0) {
+    elMediaBannerText.textContent = t('sniffedBanner', String(mediaCount));
+    elMediaBanner.classList.remove('hidden');
+  } else {
+    elMediaBanner.classList.add('hidden');
+  }
+
   if (status.currentHost) {
     elSiteRow.classList.remove('hidden');
     elSiteHost.textContent = status.currentHost;
@@ -356,7 +370,14 @@ function renderGrabber(): void {
       ext.className = 'grabber-ext';
       ext.textContent = res.ext;
 
-      label.append(cb, name, ext);
+      if (res.sizeBytes && res.sizeBytes > 0) {
+        const sz = document.createElement('span');
+        sz.className = 'grabber-size';
+        sz.textContent = formatBytes(res.sizeBytes);
+        label.append(cb, name, sz, ext);
+      } else {
+        label.append(cb, name, ext);
+      }
       li.appendChild(label);
       elGrabberList.appendChild(li);
     }
@@ -370,51 +391,83 @@ function updateGrabberButton(): void {
   btnGrabberDownload.textContent = t('grabberDownloadSelected', String(count));
 }
 
-async function openGrabber(): Promise<void> {
+async function openGrabber(initialCategory: ResourceCategory | 'all' = 'all'): Promise<void> {
+  const dedup = new Map<string, GrabbedResource>();
+
+  // 1. Seed with live network-sniffed media streams captured for the active tab (with real sizes!).
+  for (const m of currentStatus?.sniffedMedia ?? []) {
+    dedup.set(m.url, {
+      url: m.url,
+      filename: m.filename,
+      ext: m.ext,
+      category: 'video',
+      sizeBytes: m.sizeBytes,
+      source: 'network',
+    });
+  }
+
+  // 2. Supplement with DOM-scanned links/media from the active tab when accessible.
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id) return;
-    grabbedPageUrl = tab.url ?? '';
-
-    const injected = await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      func: () => {
-        const urls = new Set<string>();
-        for (const a of document.querySelectorAll('a[href]')) {
-          const href = (a as HTMLAnchorElement).href;
-          if (href) urls.add(href);
+    if (tab?.id) {
+      grabbedPageUrl = tab.url ?? '';
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          const urls = new Set<string>();
+          for (const a of document.querySelectorAll('a[href]')) {
+            const href = (a as HTMLAnchorElement).href;
+            if (href) urls.add(href);
+          }
+          for (const media of document.querySelectorAll('video[src], audio[src], source[src], img[src]')) {
+            const src = (media as HTMLMediaElement | HTMLImageElement).src;
+            if (src) urls.add(src);
+          }
+          return Array.from(urls);
+        },
+      });
+      const rawUrls = (injected?.[0]?.result as string[] | undefined) ?? [];
+      for (const raw of rawUrls) {
+        const classified = classifyGrabbedUrl(raw);
+        if (classified && !dedup.has(classified.url)) {
+          dedup.set(classified.url, { ...classified, source: 'dom' });
         }
-        for (const media of document.querySelectorAll('video[src], audio[src], source[src], img[src]')) {
-          const src = (media as HTMLMediaElement | HTMLImageElement).src;
-          if (src) urls.add(src);
-        }
-        return Array.from(urls);
-      },
-    });
-
-    const rawUrls = (injected?.[0]?.result as string[] | undefined) ?? [];
-    const dedup = new Map<string, GrabbedResource>();
-    for (const raw of rawUrls) {
-      const classified = classifyGrabbedUrl(raw);
-      if (classified && !dedup.has(classified.url)) {
-        dedup.set(classified.url, classified);
       }
     }
-
-    grabbedAll = Array.from(dedup.values());
-    activeCategory = 'all';
-    selectedUrls = new Set(
-      grabbedAll.filter((r) => r.category !== 'image').map((r) => r.url),
-    );
-    elMainView.classList.add('hidden');
-    elGrabberView.classList.remove('hidden');
-    renderGrabber();
   } catch {
-    showFeedback(
-      zh ? '当前系统页面不支持抓取资源' : 'Cannot scan resources on this browser page',
-      true,
-    );
+    if (dedup.size === 0) {
+      showFeedback(
+        zh ? '当前系统页面不支持抓取资源' : 'Cannot scan resources on this browser page',
+        true,
+      );
+      return;
+    }
   }
+
+  grabbedAll = Array.from(dedup.values());
+  activeCategory = initialCategory;
+  selectedUrls = new Set(
+    grabbedAll
+      .filter((r) => (initialCategory === 'video' ? r.category === 'video' : r.category !== 'image'))
+      .map((r) => r.url),
+  );
+  elMainView.classList.add('hidden');
+  elGrabberView.classList.remove('hidden');
+  renderGrabber();
+}
+
+function launchDesktopApp(): void {
+  if (currentStatus?.online) {
+    void sendMsg({ type: 'SHOW_DESKTOP_WINDOW' });
+    return;
+  }
+  // Wake desktop app via registered boltdl:// custom URL scheme
+  const link = document.createElement('a');
+  link.href = 'boltdl://open';
+  link.click();
+  window.setTimeout(() => {
+    void refreshStatus();
+  }, 1200);
 }
 
 // ---------- Event Wiring ----------
@@ -446,7 +499,15 @@ elQuickUrl.addEventListener('keydown', (e) => {
 });
 
 btnGrabPage.addEventListener('click', () => {
-  void openGrabber();
+  void openGrabber('all');
+});
+
+btnOpenMedia.addEventListener('click', () => {
+  void openGrabber('video');
+});
+
+btnLaunchApp.addEventListener('click', () => {
+  launchDesktopApp();
 });
 
 btnGrabberBack.addEventListener('click', () => {
@@ -488,7 +549,7 @@ btnGrabberDownload.addEventListener('click', () => {
 });
 
 btnOpenApp.addEventListener('click', () => {
-  void sendMsg({ type: 'SHOW_DESKTOP_WINDOW' });
+  launchDesktopApp();
 });
 
 btnOpenOptions.addEventListener('click', () => {

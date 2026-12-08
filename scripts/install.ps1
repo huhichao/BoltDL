@@ -32,5 +32,12 @@ foreach ($LinkPath in $Shortcuts) {
     $Shortcut.Save()
 }
 
+# Register boltdl:// custom URL protocol (HKCU, no admin required) for browser extension wake-up
+$ProtoBase = "HKCU:\Software\Classes\boltdl"
+New-Item -Path "$ProtoBase\shell\open\command" -Force | Out-Null
+Set-ItemProperty -Path $ProtoBase -Name "(default)" -Value "URL:BoltDL Protocol"
+Set-ItemProperty -Path $ProtoBase -Name "URL Protocol" -Value ""
+Set-ItemProperty -Path "$ProtoBase\shell\open\command" -Name "(default)" -Value "`"$ExePath`" `"%1`""
+
 Write-Host "BoltDL installed to $ExePath!" -ForegroundColor Green
 Start-Process -FilePath $ExePath

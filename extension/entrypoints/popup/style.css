@@ -350,6 +350,50 @@ body {
   color: var(--red);
 }
 
+.media-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(15, 111, 255, 0.09);
+  border: 1px solid rgba(15, 111, 255, 0.24);
+}
+
+.media-banner-text {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.media-banner-btn {
+  flex-shrink: 0;
+  border: none;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 9px;
+  cursor: pointer;
+}
+
+.media-banner-btn:hover {
+  background: var(--accent-hover);
+}
+
+.launch-btn {
+  margin-top: 10px;
+}
+
+.grabber-size {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .tasks-section {
   display: flex;
   flex-direction: column;

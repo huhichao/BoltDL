@@ -14,7 +14,16 @@ import {
   isSupportedDownloadUrl,
   shouldInterceptDownload,
 } from '../lib/interceptor';
-import { getSettings, saveSettings } from '../lib/storage';
+import { detectSniffedMedia } from '../lib/media';
+import {
+  clearTabMedia,
+  getSettings,
+  getTabMedia,
+  isAltBypassActive,
+  recordTabMedia,
+  saveSettings,
+  setAltBypassWindow,
+} from '../lib/storage';
 import type {
   DownloadItemPayload,
   PopupStatusResponse,
@@ -258,6 +267,11 @@ async function tryInterceptDownloadItem(item: chrome.downloads.DownloadItem): Pr
     return false;
   }
 
+  // Respect temporary Alt/Option-click bypass so user can drop down to browser-native download on demand.
+  if (await isAltBypassActive()) {
+    return false;
+  }
+
   const targetUrl = item.finalUrl || item.url;
   if (!targetUrl) return false;
 
@@ -319,18 +333,24 @@ async function tryInterceptDownloadItem(item: chrome.downloads.DownloadItem): Pr
   return true;
 }
 
-async function getActiveTabHost(): Promise<string | null> {
+async function getActiveTabInfo(): Promise<{ tabId: number; host: string | null }> {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    return extractHostname(tab?.url);
+    return {
+      tabId: tab?.id ?? -1,
+      host: extractHostname(tab?.url),
+    };
   } catch {
-    return null;
+    return { tabId: -1, host: null };
   }
 }
 
 async function handleGetStatus(): Promise<PopupStatusResponse> {
-  const [settings, currentHost] = await Promise.all([getSettings(), getActiveTabHost()]);
-  const discovered = await discoverBridge(settings.port, settings.token);
+  const [settings, tabInfo] = await Promise.all([getSettings(), getActiveTabInfo()]);
+  const [discovered, sniffedMedia] = await Promise.all([
+    discoverBridge(settings.port, settings.token),
+    getTabMedia(tabInfo.tabId),
+  ]);
   if (!discovered) {
     return {
       online: false,
@@ -339,7 +359,8 @@ async function handleGetStatus(): Promise<PopupStatusResponse> {
       tasks: [],
       settings,
       activePort: null,
-      currentHost,
+      currentHost: tabInfo.host,
+      sniffedMedia,
     };
   }
 
@@ -351,7 +372,8 @@ async function handleGetStatus(): Promise<PopupStatusResponse> {
       tasks: [],
       settings,
       activePort: discovered.port,
-      currentHost,
+      currentHost: tabInfo.host,
+      sniffedMedia,
     };
   }
 
@@ -363,7 +385,8 @@ async function handleGetStatus(): Promise<PopupStatusResponse> {
     tasks: tasksResp?.tasks ?? [],
     settings,
     activePort: discovered.port,
-    currentHost,
+    currentHost: tabInfo.host,
+    sniffedMedia,
   };
 }
 
@@ -387,6 +410,34 @@ export default defineBackground(() => {
     { urls: ['http://*/*', 'https://*/*'] },
     ['requestHeaders'],
   );
+
+  // Passive read-only media stream sniffer (captures real video/audio/HLS URLs & Content-Length).
+  chrome.webRequest.onResponseStarted.addListener(
+    (details) => {
+      const detected = detectSniffedMedia({
+        url: details.url,
+        tabId: details.tabId,
+        statusCode: details.statusCode,
+        responseHeaders: details.responseHeaders,
+        pageUrl: details.initiator ?? (details as { documentUrl?: string }).documentUrl,
+      });
+      if (detected) {
+        void recordTabMedia(detected);
+      }
+    },
+    { urls: ['http://*/*', 'https://*/*'] },
+    ['responseHeaders'],
+  );
+
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    void clearTabMedia(tabId);
+  });
+
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo.status === 'loading' && changeInfo.url) {
+      void clearTabMedia(tabId);
+    }
+  });
 
   // Context menu handler with guaranteed visual/notification feedback.
   chrome.contextMenus.onClicked.addListener((info, tab) => {
@@ -512,6 +563,17 @@ export default defineBackground(() => {
             } else {
               sendResponse({ ok: false, health: null, port: null });
             }
+            return;
+          }
+          case 'SET_ALT_BYPASS': {
+            await setAltBypassWindow(rawMsg.durationMs);
+            sendResponse({ ok: true });
+            return;
+          }
+          case 'CLEAR_SNIFFED_MEDIA': {
+            const tabInfo = await getActiveTabInfo();
+            await clearTabMedia(tabInfo.tabId);
+            sendResponse({ ok: true });
             return;
           }
         }

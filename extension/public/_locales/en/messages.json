@@ -129,5 +129,14 @@
   },
   "optConnFail": {
     "message": "Unable to reach BoltDL. Make sure the desktop app is open and extension bridge is enabled."
+  },
+  "btnLaunchApp": {
+    "message": "Launch BoltDL App"
+  },
+  "sniffedBanner": {
+    "message": "$1 media stream(s) detected on this page"
+  },
+  "sniffedOpen": {
+    "message": "Inspect"
   }
 }

@@ -368,6 +368,33 @@ struct OkResp {
     ok: bool,
 }
 
+/// Checks whether the HTTP `Host` header targets loopback (`127.0.0.1`, `localhost`, or `[::1]`).
+/// Blocks DNS rebinding attacks where `http://evil.com:<port>` resolves to `127.0.0.1` and sends
+/// same-origin requests whose `Host` header is `evil.com:<port>`.
+pub fn is_allowed_host(host: Option<&str>) -> bool {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .map(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(false);
+    }
+    let hostname = match lower.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            h
+        }
+        None => lower.as_str(),
+    };
+    matches!(hostname, "127.0.0.1" | "localhost")
+}
+
 /// Checks whether a browser `Origin` header is allowed to access the local bridge.
 /// - `None` (local tools / tests without browser Origin): allowed.
 /// - Browser extension origins (`chrome-extension://`, `moz-extension://`, `safari-web-extension://`, `extension://`): allowed.
@@ -553,6 +580,11 @@ async fn write_http_response(
 }
 
 fn dispatch_request(req: &HttpRequest, state: &BridgeState) -> HttpResponse {
+    let host = req.headers.get("host").map(|s| s.as_str());
+    if !is_allowed_host(host) {
+        return HttpResponse::error(403, "Forbidden", "Host not allowed");
+    }
+
     let origin = req.headers.get("origin").map(|s| s.as_str());
     if !is_allowed_origin(origin) {
         return HttpResponse::error(403, "Forbidden", "Origin not allowed");
@@ -868,6 +900,17 @@ mod tests {
     }
 
     #[test]
+    fn test_host_policy_blocks_dns_rebinding() {
+        assert!(is_allowed_host(Some("127.0.0.1")));
+        assert!(is_allowed_host(Some("127.0.0.1:16789")));
+        assert!(is_allowed_host(Some("localhost:16789")));
+        assert!(is_allowed_host(Some("[::1]:16789")));
+        assert!(!is_allowed_host(None));
+        assert!(!is_allowed_host(Some("evil.com:16789")));
+        assert!(!is_allowed_host(Some("127.0.0.1.evil.com:16789")));
+    }
+
+    #[test]
     fn test_allowed_bridge_url_schemes() {
         assert!(is_allowed_bridge_url("https://example.com/file.zip"));
         assert!(is_allowed_bridge_url("http://127.0.0.1:8080/a.bin"));
@@ -977,13 +1020,27 @@ mod tests {
         .await;
         assert!(bad_dl.starts_with("HTTP/1.1 400 Bad Request"), "bad_dl={bad_dl}");
 
-        // 6. POST /api/v1/tasks/{id}/open returns 404 for unknown task and 403 for web origin
+        // 6. POST /api/v1/tasks/{id}/open returns 404 for unknown task and 403 for web origin / DNS rebinding
         let open_web = send_raw_http(
             active_port,
             "POST /api/v1/tasks/999/open HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.site\r\nX-BoltDL-Client: browser-extension\r\nContent-Length: 0\r\n\r\n",
         )
         .await;
         assert!(open_web.starts_with("HTTP/1.1 403 Forbidden"), "open_web={open_web}");
+
+        let rebind_get = send_raw_http(
+            active_port,
+            "GET /api/v1/tasks HTTP/1.1\r\nHost: evil.attacker.com:16789\r\n\r\n",
+        )
+        .await;
+        assert!(rebind_get.starts_with("HTTP/1.1 403 Forbidden"), "rebind_get={rebind_get}");
+
+        let rebind_open = send_raw_http(
+            active_port,
+            "POST /api/v1/tasks/1/open HTTP/1.1\r\nHost: evil.attacker.com:16789\r\nX-BoltDL-Client: browser-extension\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(rebind_open.starts_with("HTTP/1.1 403 Forbidden"), "rebind_open={rebind_open}");
 
         let open_missing = send_raw_http(
             active_port,

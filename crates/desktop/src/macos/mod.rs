@@ -1,6 +1,6 @@
 use crate::platform::{
-    export_embedded_extension, export_embedded_extension_to, extract_http_urls,
-    format_startup_secs, format_task_meta, format_task_right_status, has_embedded_extension,
+    export_embedded_extension, extension_install_dir, extract_http_urls, format_startup_secs,
+    format_task_meta, format_task_right_status, has_embedded_extension,
     open_browser_extensions_page, open_file, open_url, reveal_in_folder, reveal_task_in_folder,
     truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE, CHROME_EXTENSIONS_URL,
     EXTENSION_RELEASE_ZIP_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
@@ -1551,6 +1551,7 @@ struct AppDelegateIvars {
 struct ExtGuideHandles {
     panel: Retained<NSPanel>,
     status_label: Retained<NSTextField>,
+    copy_path_btn: Option<Retained<NSButton>>,
 }
 
 struct AddModalHandles {
@@ -1839,35 +1840,24 @@ define_class!(
             }
         }
 
-        #[unsafe(method(onExtExportCustom:))]
-        fn on_ext_export_custom(&self, _sender: Option<&AnyObject>) {
+        #[unsafe(method(onExtCopyPath:))]
+        fn on_ext_copy_path(&self, _sender: Option<&AnyObject>) {
             let Some(shared) = self.ivars().shared.get() else {
                 return;
             };
-            let mtm = MainThreadMarker::from(self);
             let s = tr(shared.manager.config().language);
-            let Some(parent) = pick_directory(mtm) else {
-                return;
-            };
-            let target = parent.join("BoltDL-Extension");
-            match export_embedded_extension_to(&target) {
-                Ok(dir) => {
-                    reveal_in_folder(&dir);
-                    if let Some(h) = self.ivars().ext_panel.borrow().as_ref() {
-                        h.status_label.setTextColor(Some(&accent_blue()));
-                        h.status_label.setStringValue(&ns_str(&format!(
-                            "{}\n{}",
-                            s.ext_exported_msg,
-                            dir.display()
-                        )));
-                    }
+            let dir = export_embedded_extension().unwrap_or_else(|_| extension_install_dir());
+            copy_to_pasteboard(&dir.to_string_lossy());
+            if let Some(h) = self.ivars().ext_panel.borrow().as_ref() {
+                if let Some(btn) = &h.copy_path_btn {
+                    btn.setTitle(&ns_str(s.btn_copied_path));
                 }
-                Err(err) => {
-                    if let Some(h) = self.ivars().ext_panel.borrow().as_ref() {
-                        h.status_label.setTextColor(Some(&NSColor::systemRedColor()));
-                        h.status_label.setStringValue(&ns_str(&err));
-                    }
-                }
+                h.status_label.setTextColor(Some(&accent_blue()));
+                h.status_label.setStringValue(&ns_str(&format!(
+                    "{}\n{}",
+                    s.ext_exported_msg,
+                    dir.display()
+                )));
             }
         }
 
@@ -3422,10 +3412,20 @@ impl AppDelegate {
         steps.setTextColor(Some(&NSColor::labelColor()));
         content.addSubview(&steps);
 
-        let status_label = NSTextField::wrappingLabelWithString(&ns_str(""), mtm);
+        let initial_status = if embedded {
+            match export_embedded_extension() {
+                Ok(dir) => format!("{}\n{}", s.ext_exported_msg, dir.display()),
+                Err(err) => err,
+            }
+        } else {
+            String::new()
+        };
+
+        let status_label = NSTextField::wrappingLabelWithString(&ns_str(&initial_status), mtm);
+        status_label.setSelectable(true);
         status_label.setFrame(CGRect::new(
             CGPoint::new(22.0, 58.0),
-            CGSize::new(panel_w - 44.0, 42.0),
+            CGSize::new(panel_w - 44.0, 44.0),
         ));
         status_label.setFont(Some(&NSFont::systemFontOfSize_weight(
             11.5,
@@ -3452,11 +3452,31 @@ impl AppDelegate {
         };
         primary_btn.setFrame(CGRect::new(
             CGPoint::new(22.0, 18.0),
-            CGSize::new(140.0, 32.0),
+            CGSize::new(136.0, 32.0),
         ));
         primary_btn.setBezelStyle(NSBezelStyle::Push);
         primary_btn.setKeyEquivalent(&ns_str("\r"));
         content.addSubview(&primary_btn);
+
+        let copy_path_btn = if embedded {
+            let btn = unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &ns_str(s.btn_copy_ext_path),
+                    Some(self),
+                    Some(sel!(onExtCopyPath:)),
+                    mtm,
+                )
+            };
+            btn.setFrame(CGRect::new(
+                CGPoint::new(166.0, 18.0),
+                CGSize::new(90.0, 32.0),
+            ));
+            btn.setBezelStyle(NSBezelStyle::Push);
+            content.addSubview(&btn);
+            Some(btn)
+        } else {
+            None
+        };
 
         let open_browser_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -3467,28 +3487,11 @@ impl AppDelegate {
             )
         };
         open_browser_btn.setFrame(CGRect::new(
-            CGPoint::new(170.0, 18.0),
-            CGSize::new(152.0, 32.0),
+            CGPoint::new(264.0, 18.0),
+            CGSize::new(148.0, 32.0),
         ));
         open_browser_btn.setBezelStyle(NSBezelStyle::Push);
         content.addSubview(&open_browser_btn);
-
-        if embedded {
-            let custom_btn = unsafe {
-                NSButton::buttonWithTitle_target_action(
-                    &ns_str(s.btn_export_ext_custom),
-                    Some(self),
-                    Some(sel!(onExtExportCustom:)),
-                    mtm,
-                )
-            };
-            custom_btn.setFrame(CGRect::new(
-                CGPoint::new(330.0, 18.0),
-                CGSize::new(92.0, 32.0),
-            ));
-            custom_btn.setBezelStyle(NSBezelStyle::Push);
-            content.addSubview(&custom_btn);
-        }
 
         let releases_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -3499,8 +3502,8 @@ impl AppDelegate {
             )
         };
         releases_btn.setFrame(CGRect::new(
-            CGPoint::new(430.0, 18.0),
-            CGSize::new(96.0, 32.0),
+            CGPoint::new(420.0, 18.0),
+            CGSize::new(106.0, 32.0),
         ));
         releases_btn.setBezelStyle(NSBezelStyle::Push);
         content.addSubview(&releases_btn);
@@ -3510,6 +3513,7 @@ impl AppDelegate {
         *self.ivars().ext_panel.borrow_mut() = Some(ExtGuideHandles {
             panel,
             status_label,
+            copy_path_btn,
         });
     }
 }

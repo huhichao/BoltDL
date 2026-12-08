@@ -14,10 +14,13 @@ pub fn has_embedded_extension() -> bool {
     !EMBEDDED_EXTENSION_FILES.is_empty()
 }
 
-/// Persistent folder where BoltDL unpacks its bundled browser extension so cleaning `~/Downloads`
-/// never breaks the user's loaded extension.
+/// Persistent, isolated folder where BoltDL unpacks its bundled browser extension.
+/// Kept under `extensions/BoltDL-Extension` so revealing it in Finder/Explorer shows ONLY the
+/// extension folder (never mixed with `state.json` or `dht.json`).
 pub fn extension_install_dir() -> PathBuf {
-    default_data_dir().join("browser-extension")
+    default_data_dir()
+        .join("extensions")
+        .join("BoltDL-Extension")
 }
 
 /// Exports the bundled Chrome/Edge MV3 extension into `extension_install_dir()` (offline, zero network).

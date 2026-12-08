@@ -4,8 +4,8 @@ mod canvas;
 
 use canvas::{rgb, Canvas};
 use crate::platform::{
-    export_embedded_extension, export_embedded_extension_to, extract_http_urls,
-    format_startup_secs, format_task_meta, format_task_right_status, has_embedded_extension,
+    export_embedded_extension, extension_install_dir, extract_http_urls, format_startup_secs,
+    format_task_meta, format_task_right_status, has_embedded_extension,
     open_browser_extensions_page, open_file, open_url, reveal_in_folder, reveal_task_in_folder,
     truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE, CHROME_EXTENSIONS_URL,
     EXTENSION_RELEASE_ZIP_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
@@ -122,7 +122,7 @@ const ID_SET_BRIDGE_ON: usize = 2017;
 const ID_SET_BRIDGE_OFF: usize = 2018;
 const ID_SET_INSTALL_EXT: usize = 2019;
 const ID_EXT_PRIMARY: usize = 2020;
-const ID_EXT_CUSTOM_DIR: usize = 2021;
+const ID_EXT_COPY_PATH: usize = 2021;
 const ID_EXT_OPEN_BROWSER: usize = 2022;
 const ID_EXT_RELEASES: usize = 2023;
 
@@ -433,6 +433,7 @@ struct WinAppState {
     overlay: Option<OverlayKind>,
     overlay_card_rect: Option<RECT>,
     ext_guide_status: Option<(String, bool)>,
+    ext_path_copied: bool,
     alert: Option<AlertOverlay>,
     alert_card_rect: Option<RECT>,
     active_edits: Vec<EditEntry>,
@@ -1720,8 +1721,17 @@ unsafe fn open_ext_guide_overlay(hwnd: HWND) {
     set_active_edits_visible(false);
     APP_STATE.with(|c| {
         if let Some(st) = c.borrow_mut().as_mut() {
+            let s = tr(st.snapshot.config.language);
             st.overlay = Some(OverlayKind::ExtGuide);
-            st.ext_guide_status = None;
+            st.ext_path_copied = false;
+            st.ext_guide_status = if has_embedded_extension() {
+                match export_embedded_extension() {
+                    Ok(dir) => Some((format!("{}\n{}", s.ext_exported_msg, dir.display()), false)),
+                    Err(e) => Some((e, true)),
+                }
+            } else {
+                None
+            };
             st.hovered_hit = None;
         }
     });
@@ -1941,28 +1951,20 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
             });
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
-        ID_EXT_CUSTOM_DIR => {
-            if let Some(parent) = pick_folder_windows(hwnd) {
-                let target = parent.join("BoltDL-Extension");
-                APP_STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        let s = tr(st.snapshot.config.language);
-                        match export_embedded_extension_to(&target) {
-                            Ok(dir) => {
-                                reveal_in_folder(&dir);
-                                st.ext_guide_status = Some((
-                                    format!("{}\n{}", s.ext_exported_msg, dir.display()),
-                                    false,
-                                ));
-                            }
-                            Err(e) => {
-                                st.ext_guide_status = Some((e, true));
-                            }
-                        }
-                    }
-                });
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
+        ID_EXT_COPY_PATH => {
+            let dir = export_embedded_extension().unwrap_or_else(|_| extension_install_dir());
+            write_clipboard_text(hwnd, &dir.to_string_lossy());
+            APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    let s = tr(st.snapshot.config.language);
+                    st.ext_path_copied = true;
+                    st.ext_guide_status = Some((
+                        format!("{}\n{}", s.ext_exported_msg, dir.display()),
+                        false,
+                    ));
+                }
+            });
+            let _ = InvalidateRect(Some(hwnd), None, false);
         }
         ID_EXT_OPEN_BROWSER => {
             let opened = open_browser_extensions_page().is_ok();
@@ -3668,24 +3670,24 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     let btn_h = scale(32, dpi);
                     let btn_y = footer_div_y + (footer_h - btn_h) / 2;
                     let gap = scale(8, dpi);
-                    let rel_w = scale(92, dpi);
-                    let custom_w = if embedded { scale(84, dpi) } else { 0 };
+                    let rel_w = scale(98, dpi);
+                    let copy_w = if embedded { scale(86, dpi) } else { 0 };
                     let extra_gap = if embedded { gap } else { 0 };
-                    let browser_w = scale(142, dpi);
-                    let prim_w = (inner_w - rel_w - browser_w - custom_w - gap * 2 - extra_gap)
+                    let browser_w = scale(140, dpi);
+                    let prim_w = (inner_w - rel_w - browser_w - copy_w - gap * 2 - extra_gap)
                         .max(scale(116, dpi));
                     let prim_r = rect_xywh(inner_x, btn_y, prim_w, btn_h);
-                    let browser_r = rect_xywh(prim_r.right + gap, btn_y, browser_w, btn_h);
-                    let custom_r = rect_xywh(browser_r.right + gap, btn_y, custom_w, btn_h);
-                    let rel_x = if embedded {
-                        custom_r.right + gap
+                    let copy_r = rect_xywh(prim_r.right + gap, btn_y, copy_w, btn_h);
+                    let browser_x = if embedded {
+                        copy_r.right + gap
                     } else {
-                        browser_r.right + gap
+                        prim_r.right + gap
                     };
+                    let browser_r = rect_xywh(browser_x, btn_y, browser_w, btn_h);
                     let rel_r = rect_xywh(
-                        rel_x,
+                        browser_r.right + gap,
                         btn_y,
-                        (inner_x + inner_w - rel_x).max(scale(84, dpi)),
+                        (inner_x + inner_w - (browser_r.right + gap)).max(scale(84, dpi)),
                         btn_h,
                     );
 
@@ -3694,19 +3696,32 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     } else {
                         s.btn_download_ext_online
                     };
+                    let copy_lbl = if st.ext_path_copied {
+                        s.btn_copied_path
+                    } else {
+                        s.btn_copy_ext_path
+                    };
 
-                    let mut btns: Vec<(usize, RECT, &str, BtnKind)> = vec![
-                        (ID_EXT_PRIMARY, prim_r, prim_lbl, BtnKind::Primary),
-                        (ID_EXT_OPEN_BROWSER, browser_r, s.btn_open_ext_page, BtnKind::Secondary),
-                    ];
+                    let mut btns: Vec<(usize, RECT, &str, BtnKind)> = vec![(
+                        ID_EXT_PRIMARY,
+                        prim_r,
+                        prim_lbl,
+                        BtnKind::Primary,
+                    )];
                     if embedded {
                         btns.push((
-                            ID_EXT_CUSTOM_DIR,
-                            custom_r,
-                            s.btn_export_ext_custom,
+                            ID_EXT_COPY_PATH,
+                            copy_r,
+                            copy_lbl,
                             BtnKind::Secondary,
                         ));
                     }
+                    btns.push((
+                        ID_EXT_OPEN_BROWSER,
+                        browser_r,
+                        s.btn_open_ext_page,
+                        BtnKind::Secondary,
+                    ));
                     btns.push((
                         ID_EXT_RELEASES,
                         rel_r,
@@ -4891,6 +4906,7 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
                 overlay: None,
                 overlay_card_rect: None,
                 ext_guide_status: None,
+                ext_path_copied: false,
                 alert: None,
                 alert_card_rect: None,
                 active_edits: Vec::new(),

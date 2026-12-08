@@ -210,7 +210,7 @@ jobs:
                   ("**Windows 10 / 11 (x64)** ⭐ 推荐", "BoltDL-windows-x64-setup.exe", "安装向导（自选目录、快捷方式） · Installer"),
                   ("**Windows 10 / 11 (x64)** 便携版", "BoltDL-windows-x64.exe", "单文件免安装 · Standalone Portable"),
                   ("**Windows 10 / 11 (x64)** 压缩包", "BoltDL-windows-x64.zip", "含桌面版 + CLI · Desktop + CLI Bundle"),
-                  ("**macOS Apple Silicon (M1–M4)**", "BoltDL-macos-arm64.dmg", "拖入 Applications 安装 · Drag to Applications"),
+                  ("**macOS (Apple Silicon / M 系列)**", "BoltDL-macos-arm64.dmg", "拖入 Applications 安装 · Drag to Applications"),
                   ("**macOS Intel (x64)**", "BoltDL-macos-x64.dmg", "拖入 Applications 安装 · Drag to Applications"),
               ],
           )

@@ -68,7 +68,7 @@
 
 | 系统平台 | 下载文件 | 安装方式 |
 | :--- | :--- | :--- |
-| **macOS（M1 / M2 / M3 / M4 芯片）** | `BoltDL-macos-arm64.dmg` | 双击打开 `.dmg`，按指引将 `BoltDL` 拖进 **Applications（应用程序）** |
+| **macOS（Apple Silicon / M 系列芯片）** | `BoltDL-macos-arm64.dmg` | 双击打开 `.dmg`，按指引将 `BoltDL` 拖进 **Applications（应用程序）** |
 | **macOS（Intel 芯片）** | `BoltDL-macos-x64.dmg` | 双击打开 `.dmg`，按指引将 `BoltDL` 拖进 **Applications（应用程序）** |
 | **Windows 10 / 11 安装版（小白推荐）** | `BoltDL-windows-x64-setup.exe` | 双击运行安装向导，**可自选安装目录**，自动创建桌面快捷方式与卸载入口 |
 | **Windows 10 / 11 绿色便携版** | `BoltDL-windows-x64.exe` | 单文件免安装，双击即可使用 |

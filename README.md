@@ -68,7 +68,7 @@ Download directly from **[GitHub Releases](https://github.com/huhichao/BoltDL/re
 
 | Platform | File | How to Install |
 | :--- | :--- | :--- |
-| **macOS (Apple Silicon M1–M4)** | `BoltDL-macos-arm64.dmg` | Double-click `.dmg`, follow the visual guide to drag `BoltDL` into **Applications** |
+| **macOS (Apple Silicon, M-series)** | `BoltDL-macos-arm64.dmg` | Double-click `.dmg`, follow the visual guide to drag `BoltDL` into **Applications** |
 | **macOS (Intel)** | `BoltDL-macos-x64.dmg` | Double-click `.dmg`, follow the visual guide to drag `BoltDL` into **Applications** |
 | **Windows 10 / 11 Installer (Recommended)** | `BoltDL-windows-x64-setup.exe` | Standard setup wizard with **custom install folder**, Desktop & Start Menu shortcuts |
 | **Windows 10 / 11 Portable** | `BoltDL-windows-x64.exe` | Portable single file — **double-click to run** |

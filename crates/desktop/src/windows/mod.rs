@@ -3530,8 +3530,8 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     }
                 }
                 OverlayKind::ExtGuide => {
-                    let cw = scale(616, dpi).min((width - scale(40, dpi)).max(scale(420, dpi)));
-                    let ch = scale(346, dpi).min((height - scale(48, dpi)).max(scale(290, dpi)));
+                    let cw = scale(548, dpi).min((width - scale(40, dpi)).max(scale(420, dpi)));
+                    let ch = scale(286, dpi).min((height - scale(48, dpi)).max(scale(250, dpi)));
                     let cx = (width - cw) / 2;
                     let cy = (height - ch) / 2;
                     let card = rect_xywh(cx, cy, cw, ch);
@@ -3639,7 +3639,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         inner_x,
                         badge_r.bottom + scale(8, dpi),
                         inner_w,
-                        scale(136, dpi),
+                        scale(92, dpi),
                     );
                     canvas.draw_text(
                         s.ext_guide_steps,
@@ -3668,24 +3668,24 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     let btn_h = scale(32, dpi);
                     let btn_y = footer_div_y + (footer_h - btn_h) / 2;
                     let gap = scale(8, dpi);
-                    let rel_w = scale(134, dpi);
-                    let browser_w = scale(152, dpi);
-                    let custom_w = if embedded { scale(88, dpi) } else { 0 };
+                    let rel_w = scale(92, dpi);
+                    let custom_w = if embedded { scale(84, dpi) } else { 0 };
                     let extra_gap = if embedded { gap } else { 0 };
+                    let browser_w = scale(142, dpi);
                     let prim_w = (inner_w - rel_w - browser_w - custom_w - gap * 2 - extra_gap)
-                        .max(scale(128, dpi));
+                        .max(scale(116, dpi));
                     let prim_r = rect_xywh(inner_x, btn_y, prim_w, btn_h);
-                    let custom_r = rect_xywh(prim_r.right + gap, btn_y, custom_w, btn_h);
-                    let browser_x = if embedded {
+                    let browser_r = rect_xywh(prim_r.right + gap, btn_y, browser_w, btn_h);
+                    let custom_r = rect_xywh(browser_r.right + gap, btn_y, custom_w, btn_h);
+                    let rel_x = if embedded {
                         custom_r.right + gap
                     } else {
-                        prim_r.right + gap
+                        browser_r.right + gap
                     };
-                    let browser_r = rect_xywh(browser_x, btn_y, browser_w, btn_h);
                     let rel_r = rect_xywh(
-                        browser_r.right + gap,
+                        rel_x,
                         btn_y,
-                        (inner_x + inner_w - (browser_r.right + gap)).max(scale(96, dpi)),
+                        (inner_x + inner_w - rel_x).max(scale(84, dpi)),
                         btn_h,
                     );
 
@@ -3695,12 +3695,10 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         s.btn_download_ext_online
                     };
 
-                    let mut btns: Vec<(usize, RECT, &str, BtnKind)> = vec![(
-                        ID_EXT_PRIMARY,
-                        prim_r,
-                        prim_lbl,
-                        BtnKind::Primary,
-                    )];
+                    let mut btns: Vec<(usize, RECT, &str, BtnKind)> = vec![
+                        (ID_EXT_PRIMARY, prim_r, prim_lbl, BtnKind::Primary),
+                        (ID_EXT_OPEN_BROWSER, browser_r, s.btn_open_ext_page, BtnKind::Secondary),
+                    ];
                     if embedded {
                         btns.push((
                             ID_EXT_CUSTOM_DIR,
@@ -3709,12 +3707,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
                             BtnKind::Secondary,
                         ));
                     }
-                    btns.push((
-                        ID_EXT_OPEN_BROWSER,
-                        browser_r,
-                        s.btn_open_ext_page,
-                        BtnKind::Secondary,
-                    ));
                     btns.push((
                         ID_EXT_RELEASES,
                         rel_r,

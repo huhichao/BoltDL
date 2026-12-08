@@ -3370,8 +3370,8 @@ impl AppDelegate {
         let s = tr(lang);
         let embedded = has_embedded_extension();
 
-        let panel_w = 638.0;
-        let panel_h = 342.0;
+        let panel_w = 548.0;
+        let panel_h = 266.0;
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
@@ -3395,8 +3395,8 @@ impl AppDelegate {
             mtm,
         );
         badge.setFrame(CGRect::new(
-            CGPoint::new(22.0, panel_h - 46.0),
-            CGSize::new(panel_w - 44.0, 30.0),
+            CGPoint::new(22.0, panel_h - 42.0),
+            CGSize::new(panel_w - 44.0, 22.0),
         ));
         badge.setFont(Some(&NSFont::systemFontOfSize_weight(
             12.5,
@@ -3412,11 +3412,11 @@ impl AppDelegate {
 
         let steps = NSTextField::wrappingLabelWithString(&ns_str(s.ext_guide_steps), mtm);
         steps.setFrame(CGRect::new(
-            CGPoint::new(22.0, 126.0),
-            CGSize::new(panel_w - 44.0, 160.0),
+            CGPoint::new(22.0, 108.0),
+            CGSize::new(panel_w - 44.0, 106.0),
         ));
         steps.setFont(Some(&NSFont::systemFontOfSize_weight(
-            12.5,
+            13.0,
             unsafe { NSFontWeightRegular },
         )));
         steps.setTextColor(Some(&NSColor::labelColor()));
@@ -3424,8 +3424,8 @@ impl AppDelegate {
 
         let status_label = NSTextField::wrappingLabelWithString(&ns_str(""), mtm);
         status_label.setFrame(CGRect::new(
-            CGPoint::new(22.0, 64.0),
-            CGSize::new(panel_w - 44.0, 52.0),
+            CGPoint::new(22.0, 58.0),
+            CGSize::new(panel_w - 44.0, 42.0),
         ));
         status_label.setFont(Some(&NSFont::systemFontOfSize_weight(
             11.5,
@@ -3452,11 +3452,26 @@ impl AppDelegate {
         };
         primary_btn.setFrame(CGRect::new(
             CGPoint::new(22.0, 18.0),
-            CGSize::new(166.0, 32.0),
+            CGSize::new(140.0, 32.0),
         ));
         primary_btn.setBezelStyle(NSBezelStyle::Push);
         primary_btn.setKeyEquivalent(&ns_str("\r"));
         content.addSubview(&primary_btn);
+
+        let open_browser_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &ns_str(s.btn_open_ext_page),
+                Some(self),
+                Some(sel!(onExtOpenBrowserPage:)),
+                mtm,
+            )
+        };
+        open_browser_btn.setFrame(CGRect::new(
+            CGPoint::new(170.0, 18.0),
+            CGSize::new(152.0, 32.0),
+        ));
+        open_browser_btn.setBezelStyle(NSBezelStyle::Push);
+        content.addSubview(&open_browser_btn);
 
         if embedded {
             let custom_btn = unsafe {
@@ -3468,27 +3483,12 @@ impl AppDelegate {
                 )
             };
             custom_btn.setFrame(CGRect::new(
-                CGPoint::new(196.0, 18.0),
-                CGSize::new(96.0, 32.0),
+                CGPoint::new(330.0, 18.0),
+                CGSize::new(92.0, 32.0),
             ));
             custom_btn.setBezelStyle(NSBezelStyle::Push);
             content.addSubview(&custom_btn);
         }
-
-        let open_browser_btn = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &ns_str(s.btn_open_ext_page),
-                Some(self),
-                Some(sel!(onExtOpenBrowserPage:)),
-                mtm,
-            )
-        };
-        open_browser_btn.setFrame(CGRect::new(
-            CGPoint::new(300.0, 18.0),
-            CGSize::new(164.0, 32.0),
-        ));
-        open_browser_btn.setBezelStyle(NSBezelStyle::Push);
-        content.addSubview(&open_browser_btn);
 
         let releases_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -3499,8 +3499,8 @@ impl AppDelegate {
             )
         };
         releases_btn.setFrame(CGRect::new(
-            CGPoint::new(472.0, 18.0),
-            CGSize::new(144.0, 32.0),
+            CGPoint::new(430.0, 18.0),
+            CGSize::new(96.0, 32.0),
         ));
         releases_btn.setBezelStyle(NSBezelStyle::Push);
         content.addSubview(&releases_btn);

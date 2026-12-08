@@ -1,7 +1,7 @@
 use crate::platform::{
-    extract_http_urls, format_task_meta, format_task_right_status, open_file, open_url,
-    reveal_in_folder, reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE,
-    GITHUB_RELEASES_URL, GITHUB_REPO_URL,
+    extract_http_urls, format_startup_secs, format_task_meta, format_task_right_status, open_file,
+    open_url, reveal_in_folder, reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR,
+    APP_LICENSE, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
     format_speed, parse_header_lines, theme_button_label, tr, BridgeHandle, BridgeHooks,
@@ -478,7 +478,11 @@ define_class!(
 
             let ver_font =
                 NSFont::monospacedDigitSystemFontOfSize_weight(10.5, unsafe { NSFontWeightRegular });
-            let ver_text = format!("v{} · {:.0}ms", env!("CARGO_PKG_VERSION"), shared.startup_ms.get());
+            let ver_text = format!(
+                "v{} · {}",
+                env!("CARGO_PKG_VERSION"),
+                format_startup_secs(shared.startup_ms.get())
+            );
             draw_text(
                 &ver_text,
                 CGPoint::new(20.0, 66.0),

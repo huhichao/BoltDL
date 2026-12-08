@@ -30,6 +30,16 @@ pub fn extract_http_urls(raw: &str) -> Option<String> {
     extract_clipboard_download_text(raw)
 }
 
+/// Formats startup duration in seconds (`0.01s`..`0.99s` with 2 decimals, `>= 1.0s` with 1 decimal).
+pub fn format_startup_secs(startup_ms: f64) -> String {
+    let secs = (startup_ms / 1000.0).max(0.01);
+    if secs < 1.0 {
+        format!("{secs:.2}s")
+    } else {
+        format!("{secs:.1}s")
+    }
+}
+
 pub fn open_url(url: &str) {
     #[cfg(target_os = "macos")]
     {
@@ -405,5 +415,12 @@ mod tests {
     fn test_extract_clipboard_supports_curl_and_urls() {
         let curl_text = "curl 'https://example.com/a.zip' -H 'Referer: https://example.com'";
         assert!(extract_http_urls(curl_text).is_some());
+    }
+
+    #[test]
+    fn test_format_startup_secs() {
+        assert_eq!(format_startup_secs(4.2), "0.01s");
+        assert_eq!(format_startup_secs(380.0), "0.38s");
+        assert_eq!(format_startup_secs(2340.0), "2.3s");
     }
 }

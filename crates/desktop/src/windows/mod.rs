@@ -4,9 +4,9 @@ mod canvas;
 
 use canvas::{rgb, Canvas};
 use crate::platform::{
-    extract_http_urls, format_task_meta, format_task_right_status, open_file, open_url,
-    reveal_in_folder, reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE,
-    GITHUB_RELEASES_URL, GITHUB_REPO_URL,
+    extract_http_urls, format_startup_secs, format_task_meta, format_task_right_status, open_file,
+    open_url, reveal_in_folder, reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR,
+    APP_LICENSE, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
     format_speed, parse_header_lines, theme_button_label, tr, BridgeHandle, BridgeHooks,
@@ -2187,7 +2187,11 @@ unsafe fn paint_main_window(hwnd: HWND) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
         canvas.draw_text(
-            &format!("v{} · {:.0}ms", env!("CARGO_PKG_VERSION"), st.startup_ms),
+            &format!(
+                "v{} · {}",
+                env!("CARGO_PKG_VERSION"),
+                format_startup_secs(st.startup_ms)
+            ),
             RECT {
                 left: scale(20, dpi),
                 top: scale(44, dpi),

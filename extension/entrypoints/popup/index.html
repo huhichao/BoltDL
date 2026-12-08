@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>BoltDL</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <div class="brand">
+          <img class="brand-icon" src="/icons/icon-32.png" alt="BoltDL" width="22" height="22" />
+          <div class="brand-text">
+            <span class="brand-name">BoltDL</span>
+            <span id="status-pill" class="status-pill offline">
+              <span class="status-dot"></span>
+              <span id="status-label">Offline</span>
+            </span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <span id="total-speed" class="speed-badge hidden"></span>
+          <button id="btn-open-app" class="icon-btn" type="button" title="Open BoltDL">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M11 3h6v6" />
+              <path d="M17 3l-8 8" />
+              <path d="M15 11v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4" />
+            </svg>
+          </button>
+          <button id="btn-open-options" class="icon-btn" type="button" title="Settings">
+            <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="10" cy="10" r="2.6" />
+              <path d="M16.2 12.2a1.3 1.3 0 0 0 .26 1.43l.05.05a1.55 1.55 0 1 1-2.2 2.2l-.05-.05a1.3 1.3 0 0 0-1.43-.26 1.3 1.3 0 0 0-.78 1.19v.14a1.55 1.55 0 1 1-3.1 0v-.08a1.3 1.3 0 0 0-.85-1.19 1.3 1.3 0 0 0-1.43.26l-.05.05a1.55 1.55 0 1 1-2.2-2.2l.05-.05a1.3 1.3 0 0 0 .26-1.43 1.3 1.3 0 0 0-1.19-.78H3.4a1.55 1.55 0 1 1 0-3.1h.08a1.3 1.3 0 0 0 1.19-.85 1.3 1.3 0 0 0-.26-1.43l-.05-.05a1.55 1.55 0 1 1 2.2-2.2l.05.05a1.3 1.3 0 0 0 1.43.26h.06a1.3 1.3 0 0 0 .78-1.19V3.4a1.55 1.55 0 1 1 3.1 0v.08a1.3 1.3 0 0 0 .78 1.19 1.3 1.3 0 0 0 1.43-.26l.05-.05a1.55 1.55 0 1 1 2.2 2.2l-.05.05a1.3 1.3 0 0 0-.26 1.43v.06a1.3 1.3 0 0 0 1.19.78h.14a1.55 1.55 0 1 1 0 3.1h-.08a1.3 1.3 0 0 0-1.19.78Z" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Main View -->
+      <main id="main-view" class="view">
+        <section class="card controls-card">
+          <label class="toggle-row" for="toggle-intercept">
+            <span id="lbl-auto-intercept" class="toggle-label">Auto-intercept downloads</span>
+            <input id="toggle-intercept" type="checkbox" class="switch" />
+          </label>
+          <div id="site-row" class="site-row hidden">
+            <span id="site-host" class="site-host"></span>
+            <button id="btn-toggle-site" class="chip-btn" type="button"></button>
+          </div>
+        </section>
+
+        <section class="quick-bar">
+          <input
+            id="quick-url"
+            class="url-input"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="Paste URL, magnet:?, or thunder://..."
+          />
+          <button id="btn-send-url" class="primary-btn" type="button">Download</button>
+        </section>
+
+        <div class="action-strip">
+          <button id="btn-grab-page" class="secondary-btn full-width" type="button">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 3v10" />
+              <path d="M6.5 9.5L10 13l3.5-3.5" />
+              <path d="M4 15.5h12" />
+            </svg>
+            <span id="lbl-grab-page">Grab Page Links</span>
+          </button>
+        </div>
+
+        <div id="feedback-banner" class="feedback-banner hidden"></div>
+
+        <section class="tasks-section">
+          <div class="section-header">
+            <span id="lbl-recent-tasks" class="section-title">Recent Tasks</span>
+            <span id="task-counter" class="section-meta"></span>
+          </div>
+          <div id="offline-card" class="empty-card hidden">
+            <p id="lbl-offline-hint" class="empty-text"></p>
+          </div>
+          <div id="empty-tasks" class="empty-card hidden">
+            <p id="lbl-empty-tasks" class="empty-text"></p>
+          </div>
+          <ul id="task-list" class="task-list"></ul>
+        </section>
+      </main>
+
+      <!-- Page Resource Grabber View -->
+      <section id="grabber-view" class="view hidden">
+        <div class="grabber-toolbar">
+          <button id="btn-grabber-back" class="ghost-btn" type="button">← Back</button>
+          <span id="lbl-grabber-title" class="grabber-title">Page Resources</span>
+          <button id="btn-grabber-select-all" class="ghost-btn" type="button">Select All</button>
+        </div>
+
+        <div id="grabber-cats" class="cat-strip"></div>
+
+        <div id="grabber-empty" class="empty-card hidden">
+          <p id="lbl-grabber-empty" class="empty-text"></p>
+        </div>
+
+        <ul id="grabber-list" class="grabber-list"></ul>
+
+        <div class="grabber-footer">
+          <button id="btn-grabber-download" class="primary-btn full-width" type="button" disabled>
+            Download (0)
+          </button>
+        </div>
+      </section>
+    </div>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

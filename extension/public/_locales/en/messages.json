@@ -1,0 +1,133 @@
+{
+  "extName": {
+    "message": "BoltDL — Fast Download Manager",
+    "description": "Extension name"
+  },
+  "extDescription": {
+    "message": "Seamlessly send browser downloads, authenticated links, magnets, and page resources to the native BoltDL desktop app.",
+    "description": "Extension description"
+  },
+  "ctxDownloadLink": {
+    "message": "Download Link with BoltDL"
+  },
+  "ctxDownloadMedia": {
+    "message": "Download Media with BoltDL"
+  },
+  "ctxDownloadSelection": {
+    "message": "Download Selected Links with BoltDL"
+  },
+  "statusOnline": {
+    "message": "Connected"
+  },
+  "statusOffline": {
+    "message": "BoltDL Offline"
+  },
+  "statusAuthRequired": {
+    "message": "Token Required"
+  },
+  "toggleAutoIntercept": {
+    "message": "Auto-intercept downloads"
+  },
+  "sitePause": {
+    "message": "Disable on this site"
+  },
+  "siteResume": {
+    "message": "Enable on this site"
+  },
+  "quickUrlPlaceholder": {
+    "message": "Paste URL, magnet:?, or thunder://..."
+  },
+  "btnSend": {
+    "message": "Download"
+  },
+  "btnGrabPage": {
+    "message": "Grab Page Links"
+  },
+  "btnOpenApp": {
+    "message": "Open BoltDL"
+  },
+  "btnSettings": {
+    "message": "Settings"
+  },
+  "sectionRecentTasks": {
+    "message": "Recent Tasks"
+  },
+  "emptyTasks": {
+    "message": "No active or recent downloads"
+  },
+  "offlineHint": {
+    "message": "Launch BoltDL desktop app to accelerate downloads. While offline, browser downloads proceed normally."
+  },
+  "notifySentTitle": {
+    "message": "Sent to BoltDL"
+  },
+  "notifySentSingle": {
+    "message": "Downloading $1"
+  },
+  "notifySentBatch": {
+    "message": "Added $1 downloads to BoltDL"
+  },
+  "notifyOfflineTitle": {
+    "message": "BoltDL is not running"
+  },
+  "notifyOfflineBody": {
+    "message": "Please open the BoltDL desktop app first."
+  },
+  "notifyInvalidSelection": {
+    "message": "No valid download links found in selection."
+  },
+  "grabberTitle": {
+    "message": "Page Resources"
+  },
+  "grabberBack": {
+    "message": "Back"
+  },
+  "grabberSelectAll": {
+    "message": "Select All"
+  },
+  "grabberDownloadSelected": {
+    "message": "Download ($1)"
+  },
+  "grabberEmpty": {
+    "message": "No downloadable links detected on this page."
+  },
+  "catAll": {
+    "message": "All"
+  },
+  "catArchive": {
+    "message": "Archives"
+  },
+  "catInstaller": {
+    "message": "Installers"
+  },
+  "catVideo": {
+    "message": "Video"
+  },
+  "catTorrent": {
+    "message": "Torrents"
+  },
+  "catDocument": {
+    "message": "Docs"
+  },
+  "catImage": {
+    "message": "Images"
+  },
+  "optTitle": {
+    "message": "BoltDL Extension Settings"
+  },
+  "optSaved": {
+    "message": "Settings saved"
+  },
+  "optSave": {
+    "message": "Save Changes"
+  },
+  "optTestConn": {
+    "message": "Test Connection"
+  },
+  "optConnOk": {
+    "message": "Connected to BoltDL v$1 on port $2"
+  },
+  "optConnFail": {
+    "message": "Unable to reach BoltDL. Make sure the desktop app is open and extension bridge is enabled."
+  }
+}

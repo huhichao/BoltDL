@@ -5,15 +5,17 @@ mod canvas;
 use canvas::{rgb, Canvas};
 use crate::platform::{
     extract_http_urls, format_task_meta, format_task_right_status, open_file, open_url,
-    reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE,
+    reveal_in_folder, reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE,
     GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
-    format_speed, parse_header_lines, theme_button_label, tr, CloseDecision, DownloadManager,
-    DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus, ThemeMode,
+    format_speed, parse_header_lines, theme_button_label, tr, BridgeHandle, BridgeHooks,
+    CloseDecision, DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId,
+    TaskStatus, ThemeMode,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
@@ -113,6 +115,9 @@ const ID_SET_THEME_LIGHT: usize = 2012;
 const ID_SET_THEME_DARK: usize = 2013;
 const ID_SET_CLOSE_MIN: usize = 2014;
 const ID_SET_CLOSE_QUIT: usize = 2015;
+const ID_SET_BRIDGE_PORT: usize = 2016;
+const ID_SET_BRIDGE_ON: usize = 2017;
+const ID_SET_BRIDGE_OFF: usize = 2018;
 
 const ID_UPD_URL: usize = 3001;
 const ID_UPD_OK: usize = 3002;
@@ -275,6 +280,7 @@ struct SettingsFormState {
     theme: ThemeMode,
     minimize_to_tray: bool,
     language: Language,
+    browser_bridge_enabled: bool,
 }
 
 struct Palette {
@@ -1058,6 +1064,10 @@ struct SettingsPageLayout {
     spd_box: RECT,
     prx_label: RECT,
     prx_box: RECT,
+    bridge_label: RECT,
+    bridge_chips: [(usize, RECT); 2],
+    bridge_port_label: RECT,
+    bridge_port_box: RECT,
     card2: RECT,
     theme_label: RECT,
     theme_chips: [(usize, RECT); 3],
@@ -1127,6 +1137,21 @@ fn compute_settings_layout(width: i32, dpi: u32, scroll_y: i32) -> SettingsPageL
     let prx_label = rect_xywh(ix, y, iw, scale(18, dpi));
     y += scale(22, dpi);
     let prx_box = rect_xywh(ix, y, iw, scale(32, dpi));
+
+    y += scale(44, dpi);
+    let bridge_label = rect_xywh(ix, y, half_w, scale(18, dpi));
+    let bridge_port_label = rect_xywh(ix + half_w + scale(14, dpi), y, half_w, scale(18, dpi));
+    y += scale(22, dpi);
+    let b_gap = scale(8, dpi);
+    let b_w = (half_w - b_gap) / 2;
+    let bridge_chips = [
+        (ID_SET_BRIDGE_ON, rect_xywh(ix, y, b_w, scale(32, dpi))),
+        (
+            ID_SET_BRIDGE_OFF,
+            rect_xywh(ix + b_w + b_gap, y, half_w - b_w - b_gap, scale(32, dpi)),
+        ),
+    ];
+    let bridge_port_box = rect_xywh(ix + half_w + scale(14, dpi), y, half_w, scale(32, dpi));
 
     let c1_bottom = y + scale(32, dpi) + scale(18, dpi);
     let card1 = RECT {
@@ -1223,6 +1248,10 @@ fn compute_settings_layout(width: i32, dpi: u32, scroll_y: i32) -> SettingsPageL
         spd_box,
         prx_label,
         prx_box,
+        bridge_label,
+        bridge_chips,
+        bridge_port_label,
+        bridge_port_box,
         card2,
         theme_label,
         theme_chips,
@@ -1415,6 +1444,7 @@ unsafe fn sync_active_edits_layout(hwnd: HWND) {
                             ID_SET_CONCURRENT => lay.conc_box,
                             ID_SET_SPEED => lay.spd_box,
                             ID_SET_PROXY => lay.prx_box,
+                            ID_SET_BRIDGE_PORT => lay.bridge_port_box,
                             _ => return None,
                         };
                         let vis = !alert_open && r.top >= th + scale(2, dpi) && r.bottom <= height;
@@ -1452,6 +1482,7 @@ unsafe fn open_settings_view(hwnd: HWND) {
             theme: cfg.theme,
             minimize_to_tray: cfg.minimize_to_tray,
             language: cfg.language,
+            browser_bridge_enabled: cfg.browser_bridge_enabled,
         };
         (cfg, st.dark_mode)
     });
@@ -1474,6 +1505,12 @@ unsafe fn open_settings_view(hwnd: HWND) {
             lay.prx_box,
             cfg.proxy_url.unwrap_or_default(),
             Some("http://127.0.0.1:7890 / socks5://127.0.0.1:1080"),
+        ),
+        (
+            ID_SET_BRIDGE_PORT,
+            lay.bridge_port_box,
+            cfg.browser_bridge_port.to_string(),
+            Some("16789"),
         ),
     ] {
         if let Some(e) = spawn_child_edit(hwnd, font, dark_mode, dpi, rect, id, &val, false, ph) {
@@ -1855,6 +1892,10 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
                 .parse::<u64>()
                 .ok();
             let proxy = get_control_text(hwnd, ID_SET_PROXY);
+            let bridge_port = get_control_text(hwnd, ID_SET_BRIDGE_PORT)
+                .trim()
+                .parse::<u16>()
+                .ok();
 
             let next_dark = APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
@@ -1876,6 +1917,12 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
                     } else {
                         Some(proxy.trim().to_string())
                     };
+                    cfg.browser_bridge_enabled = st.settings_form.browser_bridge_enabled;
+                    if let Some(p) = bridge_port {
+                        if p >= 1024 {
+                            cfg.browser_bridge_port = p;
+                        }
+                    }
                     cfg.theme = st.settings_form.theme;
                     cfg.minimize_to_tray = st.settings_form.minimize_to_tray;
                     cfg.language = st.settings_form.language;
@@ -2317,6 +2364,12 @@ unsafe fn paint_main_window(hwnd: HWND) {
                 (ID_SET_CONCURRENT, lay.conc_label, lay.conc_box, s.label_max_concurrent),
                 (ID_SET_SPEED, lay.spd_label, lay.spd_box, s.label_speed_limit),
                 (ID_SET_PROXY, lay.prx_label, lay.prx_box, s.label_proxy),
+                (
+                    ID_SET_BRIDGE_PORT,
+                    lay.bridge_port_label,
+                    lay.bridge_port_box,
+                    s.browser_ext_port_label,
+                ),
             ] {
                 if box_r.bottom > th {
                     canvas.draw_text(
@@ -2361,6 +2414,46 @@ unsafe fn paint_main_window(hwnd: HWND) {
             }
 
             let form = st.settings_form;
+            if lay.bridge_label.bottom > th {
+                canvas.draw_text(
+                    s.label_browser_ext,
+                    lay.bridge_label,
+                    f_meta,
+                    pal.text_secondary,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            let (on_lbl, off_lbl) = match st.snapshot.config.language {
+                Language::ZhCn => ("开启", "关闭"),
+                Language::EnUs => ("On", "Off"),
+            };
+            for (cid, r, lbl, sel) in [
+                (
+                    lay.bridge_chips[0].0,
+                    lay.bridge_chips[0].1,
+                    on_lbl,
+                    form.browser_bridge_enabled,
+                ),
+                (
+                    lay.bridge_chips[1].0,
+                    lay.bridge_chips[1].1,
+                    off_lbl,
+                    !form.browser_bridge_enabled,
+                ),
+            ] {
+                if r.bottom > th {
+                    let hov = !has_modal && hovered_hit == Some(hits.len());
+                    draw_choice_chip(&mut canvas, r, lbl, sel, hov, &pal, dpi, bw, f_meta, f_body);
+                    if !has_modal && r.top >= th {
+                        hits.push(HitZone {
+                            rect: r,
+                            action: HitAction::SettingsChoice(cid),
+                            pointer: true,
+                        });
+                    }
+                }
+            }
+
             if lay.theme_label.bottom > th {
                 canvas.draw_text(s.label_theme, lay.theme_label, f_meta, pal.text_secondary, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             }
@@ -4075,6 +4168,8 @@ unsafe extern "system" fn main_wnd_proc(
                                     ID_SET_CLOSE_QUIT => st.settings_form.minimize_to_tray = false,
                                     ID_SET_ZH => st.settings_form.language = Language::ZhCn,
                                     ID_SET_EN => st.settings_form.language = Language::EnUs,
+                                    ID_SET_BRIDGE_ON => st.settings_form.browser_bridge_enabled = true,
+                                    ID_SET_BRIDGE_OFF => st.settings_form.browser_bridge_enabled = false,
                                     _ => {}
                                 }
                             }
@@ -4442,6 +4537,7 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
             theme: snap.config.theme,
             minimize_to_tray: snap.config.minimize_to_tray,
             language: snap.config.language,
+            browser_bridge_enabled: snap.config.browser_bridge_enabled,
         };
         APP_STATE.with(|c| {
             *c.borrow_mut() = Some(WinAppState {
@@ -4477,6 +4573,18 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         let _ = ShowWindow(hwnd, SW_SHOW);
 
         let hwnd_raw = hwnd.0 as usize;
+        let bridge = BridgeHandle::start(
+            manager.clone(),
+            BridgeHooks {
+                show_window: Some(Arc::new(move || {
+                    let h = HWND(hwnd_raw as *mut std::ffi::c_void);
+                    let _ = PostMessageW(Some(h), WM_APP_SHOW, WPARAM(0), LPARAM(0));
+                })),
+                reveal_path: Some(Arc::new(|path| {
+                    reveal_in_folder(&path);
+                })),
+            },
+        );
         let mut rx = manager.subscribe();
         manager.runtime_handle().spawn(async move {
             loop {
@@ -4503,6 +4611,7 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
             DispatchMessageW(&msg);
         }
 
+        bridge.stop();
         let _ = DeleteObject(HGDIOBJ(edit_light_brush.0));
         let _ = DeleteObject(HGDIOBJ(edit_dark_brush.0));
         CoUninitialize();

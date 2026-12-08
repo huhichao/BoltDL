@@ -1,11 +1,12 @@
 use crate::platform::{
     extract_http_urls, format_task_meta, format_task_right_status, open_file, open_url,
-    reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE,
+    reveal_in_folder, reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE,
     GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
-    format_speed, parse_header_lines, theme_button_label, tr, CloseDecision, DownloadManager,
-    DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus, ThemeMode,
+    format_speed, parse_header_lines, theme_button_label, tr, BridgeHandle, BridgeHooks,
+    CloseDecision, DownloadManager, DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId,
+    TaskStatus, ThemeMode,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
@@ -1556,6 +1557,8 @@ struct SettingsModalHandles {
     concurrent_field: Retained<NSTextField>,
     speed_field: Retained<NSTextField>,
     proxy_field: Retained<NSTextField>,
+    bridge_enable_btn: Retained<NSButton>,
+    bridge_port_field: Retained<NSTextField>,
     theme_system_btn: Retained<NSButton>,
     theme_light_btn: Retained<NSButton>,
     theme_dark_btn: Retained<NSButton>,
@@ -2111,6 +2114,12 @@ define_class!(
                 } else {
                     Some(proxy.trim().to_string())
                 };
+                cfg.browser_bridge_enabled = h.bridge_enable_btn.state() == NSControlStateValueOn;
+                if let Ok(p) = h.bridge_port_field.stringValue().to_string().trim().parse::<u16>() {
+                    if p >= 1024 {
+                        cfg.browser_bridge_port = p;
+                    }
+                }
                 cfg.theme = if h.theme_light_btn.state() == NSControlStateValueOn {
                     ThemeMode::Light
                 } else if h.theme_dark_btn.state() == NSControlStateValueOn {
@@ -2802,7 +2811,7 @@ impl AppDelegate {
         let s = tr(cfg.language);
 
         let panel_w = 460.0;
-        let panel_h = 498.0;
+        let panel_h = 558.0;
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
@@ -2827,10 +2836,10 @@ impl AppDelegate {
             content.addSubview(&lbl);
         };
 
-        add_label(s.label_save_dir, 20.0, 458.0, panel_w - 40.0);
+        add_label(s.label_save_dir, 20.0, 518.0, panel_w - 40.0);
         let dir_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 428.0), CGSize::new(panel_w - 130.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 488.0), CGSize::new(panel_w - 130.0, 24.0)),
         );
         dir_field.setStringValue(&ns_str(&cfg.default_dir.to_string_lossy()));
         content.addSubview(&dir_field);
@@ -2844,46 +2853,74 @@ impl AppDelegate {
             )
         };
         browse_btn.setFrame(CGRect::new(
-            CGPoint::new(panel_w - 102.0, 424.0),
+            CGPoint::new(panel_w - 102.0, 484.0),
             CGSize::new(82.0, 32.0),
         ));
         browse_btn.setBezelStyle(NSBezelStyle::Push);
         content.addSubview(&browse_btn);
 
-        add_label(s.label_threads, 20.0, 396.0, 200.0);
+        add_label(s.label_threads, 20.0, 456.0, 200.0);
         let threads_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 366.0), CGSize::new(195.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 426.0), CGSize::new(195.0, 24.0)),
         );
         threads_field.setStringValue(&ns_str(&cfg.default_connections.to_string()));
         content.addSubview(&threads_field);
 
-        add_label(s.label_max_concurrent, 235.0, 396.0, 205.0);
+        add_label(s.label_max_concurrent, 235.0, 456.0, 205.0);
         let concurrent_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(235.0, 366.0), CGSize::new(205.0, 24.0)),
+            CGRect::new(CGPoint::new(235.0, 426.0), CGSize::new(205.0, 24.0)),
         );
         concurrent_field.setStringValue(&ns_str(&cfg.max_concurrent_tasks.to_string()));
         content.addSubview(&concurrent_field);
 
-        add_label(s.label_speed_limit, 20.0, 334.0, panel_w - 40.0);
+        add_label(s.label_speed_limit, 20.0, 394.0, panel_w - 40.0);
         let speed_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 304.0), CGSize::new(panel_w - 40.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 364.0), CGSize::new(panel_w - 40.0, 24.0)),
         );
         speed_field.setStringValue(&ns_str(&(cfg.speed_limit_bps / 1024).to_string()));
         content.addSubview(&speed_field);
 
-        add_label(s.label_proxy, 20.0, 274.0, panel_w - 40.0);
+        add_label(s.label_proxy, 20.0, 334.0, panel_w - 40.0);
         let proxy_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 244.0), CGSize::new(panel_w - 40.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 304.0), CGSize::new(panel_w - 40.0, 24.0)),
         );
         proxy_field.setPlaceholderString(Some(&ns_str(s.placeholder_proxy)));
         if let Some(p) = &cfg.proxy_url {
             proxy_field.setStringValue(&ns_str(p));
         }
         content.addSubview(&proxy_field);
+
+        add_label(s.label_browser_ext, 20.0, 274.0, panel_w - 40.0);
+        let bridge_enable_btn = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                &ns_str(s.browser_ext_enable),
+                None,
+                None,
+                mtm,
+            )
+        };
+        bridge_enable_btn.setFrame(CGRect::new(
+            CGPoint::new(20.0, 244.0),
+            CGSize::new(190.0, 22.0),
+        ));
+        bridge_enable_btn.setState(if cfg.browser_bridge_enabled {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        content.addSubview(&bridge_enable_btn);
+
+        add_label(s.browser_ext_port_label, 235.0, 246.0, 74.0);
+        let bridge_port_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            CGRect::new(CGPoint::new(315.0, 244.0), CGSize::new(125.0, 24.0)),
+        );
+        bridge_port_field.setStringValue(&ns_str(&cfg.browser_bridge_port.to_string()));
+        content.addSubview(&bridge_port_field);
 
         add_label(s.label_theme, 20.0, 214.0, panel_w - 40.0);
         let theme_system_btn = unsafe {
@@ -3077,6 +3114,8 @@ impl AppDelegate {
             concurrent_field,
             speed_field,
             proxy_field,
+            bridge_enable_btn,
+            bridge_port_field,
             theme_system_btn,
             theme_light_btn,
             theme_dark_btn,
@@ -3226,6 +3265,33 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         }
     });
 
+    // Local 127.0.0.1 HTTP Bridge for the BoltDL browser extension (0% idle CPU).
+    let del_addr_show = shared.delegate_addr.clone();
+    let bridge = BridgeHandle::start(
+        manager.clone(),
+        BridgeHooks {
+            show_window: Some(Arc::new(move || {
+                let addr = del_addr_show.load(Ordering::Acquire);
+                if addr != 0 {
+                    unsafe {
+                        let target = &*(addr as *const AnyObject);
+                        let modes = NSArray::from_slice(&[NSRunLoopCommonModes]);
+                        let _: () = msg_send![
+                            target,
+                            performSelectorOnMainThread: sel!(onShowWindow:),
+                            withObject: Option::<&AnyObject>::None,
+                            waitUntilDone: false,
+                            modes: &*modes
+                        ];
+                    }
+                }
+            })),
+            reveal_path: Some(Arc::new(|path| {
+                reveal_in_folder(&path);
+            })),
+        },
+    );
+
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
 
@@ -3233,6 +3299,7 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
     let proto = ProtocolObject::from_ref(&*delegate);
     app.setDelegate(Some(proto));
     app.run();
+    bridge.stop();
 }
 
 #[cfg(test)]

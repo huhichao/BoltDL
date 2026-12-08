@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="manifest.open_in_tab" content="true" />
+    <title>BoltDL Settings</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="page">
+      <header class="page-header">
+        <div class="brand">
+          <img src="/icons/icon-48.png" alt="BoltDL" width="32" height="32" />
+          <div>
+            <h1 id="opt-title">BoltDL Extension Settings</h1>
+            <p id="opt-subtitle" class="subtitle"></p>
+          </div>
+        </div>
+      </header>
+
+      <section class="card">
+        <h2 id="sec-interception">Interception</h2>
+
+        <label class="row-toggle" for="opt-enabled">
+          <span id="lbl-enabled">Auto-intercept browser downloads</span>
+          <input id="opt-enabled" type="checkbox" class="switch" />
+        </label>
+
+        <label class="row-toggle" for="opt-torrents">
+          <span id="lbl-torrents">Always intercept .torrent files (auto P2P in BoltDL)</span>
+          <input id="opt-torrents" type="checkbox" class="switch" />
+        </label>
+
+        <label class="row-toggle" for="opt-bypass-post">
+          <span id="lbl-bypass-post">Bypass POST-initiated downloads (recommended for exports/banking)</span>
+          <input id="opt-bypass-post" type="checkbox" class="switch" />
+        </label>
+
+        <label class="row-toggle" for="opt-open-window">
+          <span id="lbl-open-window">Bring BoltDL window to front when adding downloads</span>
+          <input id="opt-open-window" type="checkbox" class="switch" />
+        </label>
+
+        <label class="row-toggle" for="opt-notifications">
+          <span id="lbl-notifications">Show notification when a download is handed to BoltDL</span>
+          <input id="opt-notifications" type="checkbox" class="switch" />
+        </label>
+
+        <div class="field-group">
+          <label id="lbl-min-size" for="opt-min-size">Minimum file size to intercept (KB, 0 = all)</label>
+          <input id="opt-min-size" type="number" min="0" max="1048576" class="text-input" />
+        </div>
+
+        <div class="field-group">
+          <label id="lbl-excluded-exts" for="opt-excluded-exts">Excluded extensions (comma-separated)</label>
+          <input id="opt-excluded-exts" type="text" class="text-input" placeholder="html, htm, mhtml, crx" />
+        </div>
+
+        <div class="field-group">
+          <label id="lbl-excluded-domains" for="opt-excluded-domains">Excluded domains (one per line, supports *.example.com)</label>
+          <textarea id="opt-excluded-domains" rows="4" class="text-area" placeholder="example.com&#10;*.internal.corp"></textarea>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2 id="sec-connection">Desktop Bridge Connection</h2>
+
+        <div class="field-row">
+          <div class="field-group">
+            <label id="lbl-port" for="opt-port">Local Bridge Port (default 16789)</label>
+            <input id="opt-port" type="number" min="1024" max="65535" class="text-input" />
+          </div>
+          <div class="field-group">
+            <label id="lbl-token" for="opt-token">Optional API Token (leave blank by default)</label>
+            <input id="opt-token" type="password" class="text-input" autocomplete="off" />
+          </div>
+        </div>
+
+        <div class="conn-actions">
+          <button id="btn-test" class="secondary-btn" type="button">Test Connection</button>
+          <span id="conn-result" class="conn-result"></span>
+        </div>
+      </section>
+
+      <footer class="footer">
+        <span id="save-toast" class="save-toast"></span>
+        <button id="btn-save" class="primary-btn" type="button">Save Changes</button>
+      </footer>
+    </div>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

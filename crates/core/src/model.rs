@@ -274,10 +274,29 @@ pub struct AppConfig {
     /// Minimum remaining bytes required to split an active segment in half.
     #[serde(default = "default_min_split_bytes")]
     pub min_split_bytes: u64,
+    /// Enable the local 127.0.0.1 HTTP bridge for the BoltDL browser extension.
+    #[serde(default = "default_browser_bridge_enabled")]
+    pub browser_bridge_enabled: bool,
+    /// Preferred loopback port for the browser extension bridge (auto-scans +0..+4 on conflict).
+    #[serde(default = "default_browser_bridge_port")]
+    pub browser_bridge_port: u16,
+    /// Optional API token for strict local bridge authentication (None = zero-config extension Origin check).
+    #[serde(default)]
+    pub browser_bridge_token: Option<String>,
 }
 
 fn default_min_split_bytes() -> u64 {
     1024 * 1024 // 1 MiB
+}
+
+fn default_browser_bridge_enabled() -> bool {
+    true
+}
+
+pub const DEFAULT_BROWSER_BRIDGE_PORT: u16 = 16789;
+
+fn default_browser_bridge_port() -> u16 {
+    DEFAULT_BROWSER_BRIDGE_PORT
 }
 
 impl Default for AppConfig {
@@ -292,6 +311,9 @@ impl Default for AppConfig {
             theme: ThemeMode::System,
             minimize_to_tray: true,
             min_split_bytes: default_min_split_bytes(),
+            browser_bridge_enabled: default_browser_bridge_enabled(),
+            browser_bridge_port: default_browser_bridge_port(),
+            browser_bridge_token: None,
         }
     }
 }

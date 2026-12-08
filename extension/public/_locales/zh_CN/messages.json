@@ -1,0 +1,133 @@
+{
+  "extName": {
+    "message": "BoltDL — 极速原生下载器扩展",
+    "description": "Extension name"
+  },
+  "extDescription": {
+    "message": "自动接管浏览器下载并携带 Cookie 与 Referer，支持右键直链/磁力/专链下载与页面资源批量抓取。",
+    "description": "Extension description"
+  },
+  "ctxDownloadLink": {
+    "message": "使用 BoltDL 下载链接"
+  },
+  "ctxDownloadMedia": {
+    "message": "使用 BoltDL 下载媒体"
+  },
+  "ctxDownloadSelection": {
+    "message": "使用 BoltDL 下载选中链接"
+  },
+  "statusOnline": {
+    "message": "已连接"
+  },
+  "statusOffline": {
+    "message": "BoltDL 未运行"
+  },
+  "statusAuthRequired": {
+    "message": "需要密钥"
+  },
+  "toggleAutoIntercept": {
+    "message": "自动接管浏览器下载"
+  },
+  "sitePause": {
+    "message": "此站点不接管"
+  },
+  "siteResume": {
+    "message": "恢复此站点接管"
+  },
+  "quickUrlPlaceholder": {
+    "message": "粘贴直链、magnet:? 或 thunder://..."
+  },
+  "btnSend": {
+    "message": "下载"
+  },
+  "btnGrabPage": {
+    "message": "抓取本页资源"
+  },
+  "btnOpenApp": {
+    "message": "打开 BoltDL"
+  },
+  "btnSettings": {
+    "message": "扩展设置"
+  },
+  "sectionRecentTasks": {
+    "message": "最近任务"
+  },
+  "emptyTasks": {
+    "message": "暂无进行中或近期任务"
+  },
+  "offlineHint": {
+    "message": "打开 BoltDL 桌面端即可多线程高速接管。离线时下载将自动回退给浏览器，不会丢失文件。"
+  },
+  "notifySentTitle": {
+    "message": "已交由 BoltDL 下载"
+  },
+  "notifySentSingle": {
+    "message": "开始下载：$1"
+  },
+  "notifySentBatch": {
+    "message": "已向 BoltDL 推送 $1 个下载任务"
+  },
+  "notifyOfflineTitle": {
+    "message": "BoltDL 桌面端未运行"
+  },
+  "notifyOfflineBody": {
+    "message": "请先启动 BoltDL 桌面客户端后再试。"
+  },
+  "notifyInvalidSelection": {
+    "message": "选中内容中未检测到可下载链接。"
+  },
+  "grabberTitle": {
+    "message": "本页可下载资源"
+  },
+  "grabberBack": {
+    "message": "返回"
+  },
+  "grabberSelectAll": {
+    "message": "全选"
+  },
+  "grabberDownloadSelected": {
+    "message": "下载所选 ($1)"
+  },
+  "grabberEmpty": {
+    "message": "当前页面未嗅探到可下载资源。"
+  },
+  "catAll": {
+    "message": "全部"
+  },
+  "catArchive": {
+    "message": "压缩包"
+  },
+  "catInstaller": {
+    "message": "安装包"
+  },
+  "catVideo": {
+    "message": "视频"
+  },
+  "catTorrent": {
+    "message": "种子/磁力"
+  },
+  "catDocument": {
+    "message": "文档"
+  },
+  "catImage": {
+    "message": "图片"
+  },
+  "optTitle": {
+    "message": "BoltDL 浏览器扩展设置"
+  },
+  "optSaved": {
+    "message": "设置已保存"
+  },
+  "optSave": {
+    "message": "保存设置"
+  },
+  "optTestConn": {
+    "message": "测试连接"
+  },
+  "optConnOk": {
+    "message": "已连接到 BoltDL v$1（端口 $2）"
+  },
+  "optConnFail": {
+    "message": "无法连接到 BoltDL，请确认桌面端已启动且设置中已启用扩展接管。"
+  }
+}

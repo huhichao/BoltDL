@@ -151,6 +151,9 @@ pub struct Strings {
     pub about_license_label: &'static str,
     pub btn_github: &'static str,
     pub btn_check_updates: &'static str,
+    pub label_browser_ext: &'static str,
+    pub browser_ext_enable: &'static str,
+    pub browser_ext_port_label: &'static str,
 }
 
 pub const ZH_CN: Strings = Strings {
@@ -242,6 +245,9 @@ pub const ZH_CN: Strings = Strings {
     about_license_label: "开源协议",
     btn_github: "前往 GitHub",
     btn_check_updates: "检查更新",
+    label_browser_ext: "浏览器扩展接管（本地接口）",
+    browser_ext_enable: "启用扩展接管",
+    browser_ext_port_label: "监听端口",
 };
 
 pub const EN_US: Strings = Strings {
@@ -333,6 +339,9 @@ pub const EN_US: Strings = Strings {
     about_license_label: "License",
     btn_github: "GitHub",
     btn_check_updates: "Check Updates",
+    label_browser_ext: "Browser Extension (Local Bridge)",
+    browser_ext_enable: "Enable extension",
+    browser_ext_port_label: "Port",
 };
 
 pub fn tr(lang: Language) -> &'static Strings {

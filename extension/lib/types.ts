@@ -40,14 +40,18 @@ export interface BridgeHealth {
   language: string;
   theme: string;
   auth_required: boolean;
+  media_tools_ready?: boolean;
 }
 
 export interface BridgeTaskSummary {
   id: number;
-  kind: 'http' | 'torrent';
+  kind: 'http' | 'torrent' | 'media';
   filename: string;
   url: string;
   status: 'queued' | 'probing' | 'downloading' | 'paused' | 'completed' | 'failed' | 'canceled';
+  phase?: string | null;
+  status_detail?: string | null;
+  indeterminate?: boolean;
   error: string | null;
   total_size: number | null;
   downloaded_bytes: number;
@@ -65,11 +69,28 @@ export interface BridgeTasksResponse {
   tasks: BridgeTaskSummary[];
 }
 
+export interface EphemeralCookiePayload {
+  domain: string;
+  host_only: boolean;
+  path: string;
+  secure: boolean;
+  http_only: boolean;
+  expiration_date?: number | null;
+  name: string;
+  value: string;
+}
+
+export type MediaTrackKind = 'muxed' | 'video' | 'audio' | 'playlist';
+
 export interface DownloadItemPayload {
   url: string;
+  audio_url?: string;
   filename?: string;
   referrer?: string;
   headers?: Array<[string, string]>;
+  media_mode?: 'auto' | 'force_http' | 'force_media';
+  format_selector?: string;
+  cookies?: EphemeralCookiePayload[];
 }
 
 export interface CreateDownloadsResponse {
@@ -89,11 +110,13 @@ export type ResourceCategory =
 
 export interface GrabbedResource {
   url: string;
+  audioUrl?: string;
   filename: string;
   ext: string;
   category: ResourceCategory;
   sizeBytes?: number | null;
   source?: 'dom' | 'network';
+  trackKind?: MediaTrackKind;
 }
 
 export interface SniffedMediaItem {
@@ -105,6 +128,9 @@ export interface SniffedMediaItem {
   tabId: number;
   pageUrl?: string;
   capturedAt: number;
+  lastSeenAt?: number;
+  hitCount?: number;
+  trackKind?: MediaTrackKind;
 }
 
 export type PopupStatusResponse = {
@@ -115,6 +141,9 @@ export type PopupStatusResponse = {
   settings: ExtensionSettings;
   activePort: number | null;
   currentHost: string | null;
+  currentTabUrl: string | null;
+  currentTabTitle: string | null;
+  isCurrentVideoPage: boolean;
   sniffedMedia: SniffedMediaItem[];
 };
 
@@ -130,6 +159,7 @@ export type RuntimeMessage =
   | { type: 'UPDATE_SETTINGS'; patch: Partial<ExtensionSettings> }
   | { type: 'TOGGLE_SITE_EXCLUSION'; host: string }
   | { type: 'ADD_DOWNLOADS'; items: DownloadItemPayload[]; openWindow?: boolean }
+  | { type: 'DOWNLOAD_CURRENT_VIDEO' }
   | { type: 'TASK_ACTION'; id: number; action: 'pause' | 'resume' | 'cancel' | 'reveal' | 'open' }
   | { type: 'SHOW_DESKTOP_WINDOW' }
   | { type: 'TEST_CONNECTION'; port: number; token: string }

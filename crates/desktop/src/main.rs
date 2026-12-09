@@ -35,7 +35,46 @@ fn parse_cli_download_arg(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+fn install_crash_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "Box<dyn Any>".to_string()
+        };
+        let bt = std::backtrace::Backtrace::force_capture();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let report = format!("[{ts}] PANIC at {loc}: {msg}\n{bt}\n---\n");
+
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let dir = std::path::PathBuf::from(appdata).join("BoltDL");
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("crash.log"))
+            {
+                use std::io::Write;
+                let _ = f.write_all(report.as_bytes());
+                let _ = f.flush();
+            }
+        }
+        prev(info);
+    }));
+}
+
 fn main() {
+    install_crash_panic_hook();
     let start_instant = Instant::now();
     let initial_urls: Vec<String> = std::env::args()
         .skip(1)

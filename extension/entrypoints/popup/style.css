@@ -333,6 +333,12 @@ body {
   border-color: var(--accent);
 }
 
+.action-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .full-width {
   width: 100%;
 }
@@ -522,6 +528,20 @@ body {
 
 .progress-fill.active {
   background: linear-gradient(90deg, var(--accent), var(--cyan));
+}
+
+.progress-fill.indeterminate {
+  width: 32%;
+  animation: progress-indeterminate 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes progress-indeterminate {
+  from {
+    transform: translateX(0%);
+  }
+  to {
+    transform: translateX(212%);
+  }
 }
 
 .task-meta {

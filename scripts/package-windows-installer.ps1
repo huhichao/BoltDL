@@ -1,15 +1,17 @@
 <#
 .SYNOPSIS
-    Build BoltDL Chrome extension, Release binaries, and Windows Inno Setup installer.
+    Build BoltDL Chrome extension, Release binaries, and Windows installer (NSIS by default, or Inno Setup via -UseInno).
 .EXAMPLE
     .\scripts\package-windows-installer.ps1
     .\scripts\package-windows-installer.ps1 -SkipBuild -SkipExtension
+    .\scripts\package-windows-installer.ps1 -UseInno -SkipBuild -SkipExtension
 #>
 [CmdletBinding()]
 param(
     [string]$Version = "",
     [switch]$SkipExtension,
     [switch]$SkipBuild,
+    [switch]$UseInno,
     [string]$Target = ""
 )
 
@@ -27,19 +29,35 @@ try {
         }
     }
 
-    # 1. Locate Inno Setup 6 compiler (ISCC.exe)
-    $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
-    $iscc = if ($isccCmd) { $isccCmd.Source } else { $null }
-    if (-not $iscc) {
-        $candidates = @(
-            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
-            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
-            "C:\Program Files\Inno Setup 6\ISCC.exe"
-        )
-        $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-    }
-    if (-not $iscc) {
-        throw "Inno Setup 6 (ISCC.exe) not found. Install it with: winget install --id JRSoftware.InnoSetup -e --scope user"
+    # 1. Locate installer compiler (NSIS makensis by default, or Inno Setup ISCC with -UseInno)
+    if ($UseInno) {
+        $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+        $iscc = if ($isccCmd) { $isccCmd.Source } else { $null }
+        if (-not $iscc) {
+            $candidates = @(
+                "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
+                "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+                "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+        }
+        if (-not $iscc) {
+            throw "Inno Setup 6 (ISCC.exe) not found. Install it with: winget install --id JRSoftware.InnoSetup -e --scope user"
+        }
+    } else {
+        $nsisCmd = Get-Command makensis -ErrorAction SilentlyContinue
+        $makensis = if ($nsisCmd) { $nsisCmd.Source } else { $null }
+        if (-not $makensis) {
+            $candidates = @(
+                "C:\Program Files (x86)\NSIS\makensis.exe",
+                "C:\Program Files\NSIS\makensis.exe",
+                "$env:LOCALAPPDATA\Programs\NSIS\makensis.exe"
+            )
+            $makensis = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+        }
+        if (-not $makensis) {
+            throw "NSIS (makensis.exe) not found. Install it with: winget install --id NSIS.NSIS -e --scope user"
+        }
     }
 
     # 2. Build Chrome extension so crates/desktop/build.rs embeds it
@@ -58,10 +76,13 @@ try {
         }
     }
 
-    # 3. Build Release binaries
+    # 3. Build Release binary (desktop only for NSIS installer; add CLI if -UseInno)
     if (-not $SkipBuild) {
         Write-Host "==> Building Rust release binaries..." -ForegroundColor Cyan
-        $cargoArgs = @("build", "--release", "-p", "boltdl-desktop", "-p", "boltdl-cli")
+        $cargoArgs = @("build", "--release", "-p", "boltdl-desktop")
+        if ($UseInno) {
+            $cargoArgs += @("-p", "boltdl-cli")
+        }
         if ($Target) {
             $cargoArgs += @("--target", $Target)
         }
@@ -78,10 +99,16 @@ try {
 
     New-Item -ItemType Directory -Force -Path (Join-Path $RepoRoot "dist") | Out-Null
 
-    # 4. Compile Inno Setup installer
-    Write-Host "==> Packaging Windows installer (v$Version)..." -ForegroundColor Cyan
-    & $iscc "/DAppVersion=$Version" "/DBinDir=$binRelDir" (Join-Path $RepoRoot "scripts\installer\BoltDL.iss")
-    if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed" }
+    # 4. Compile Windows installer
+    if ($UseInno) {
+        Write-Host "==> Packaging Windows installer via Inno Setup (v$Version)..." -ForegroundColor Cyan
+        & $iscc "/DAppVersion=$Version" "/DBinDir=$binRelDir" (Join-Path $RepoRoot "scripts\installer\BoltDL.iss")
+        if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed" }
+    } else {
+        Write-Host "==> Packaging Windows installer via NSIS (v$Version)..." -ForegroundColor Cyan
+        & $makensis "/INPUTCHARSET" "UTF8" "/DAppVersion=$Version" "/DBinDir=$binRelDir" "/DOutDir=..\..\dist" (Join-Path $RepoRoot "scripts\installer\BoltDL.nsi")
+        if ($LASTEXITCODE -ne 0) { throw "makensis.exe failed" }
+    }
 
     $setupExe = Join-Path $RepoRoot "dist\BoltDL-windows-x64-setup.exe"
     $sizeMB = [Math]::Round((Get-Item $setupExe).Length / 1MB, 2)

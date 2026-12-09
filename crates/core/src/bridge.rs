@@ -1,7 +1,7 @@
 use crate::engine::DownloadManager;
 use crate::model::{
-    DownloadRequest, DownloadTask, EngineEvent, TaskId, TaskKind, TaskStatus,
-    DEFAULT_BROWSER_BRIDGE_PORT,
+    DownloadRequest, DownloadTask, EngineEvent, EphemeralCookie, MediaMode, TaskId, TaskKind,
+    TaskStatus, DEFAULT_BROWSER_BRIDGE_PORT,
 };
 use crate::probe::{sanitize_filename, upsert_header};
 use serde::{Deserialize, Serialize};
@@ -266,6 +266,7 @@ struct HealthResp {
     language: &'static str,
     theme: &'static str,
     auth_required: bool,
+    media_tools_ready: bool,
 }
 
 #[derive(Serialize)]
@@ -275,6 +276,9 @@ struct TaskSummary {
     filename: String,
     url: String,
     status: &'static str,
+    phase: Option<&'static str>,
+    status_detail: Option<String>,
+    indeterminate: bool,
     error: Option<String>,
     total_size: Option<u64>,
     downloaded_bytes: u64,
@@ -298,6 +302,24 @@ impl TaskSummary {
         let kind = match t.kind {
             TaskKind::Http => "http",
             TaskKind::Torrent => "torrent",
+            TaskKind::Media => "media",
+        };
+        let phase = if t.is_media() {
+            match t.media_phase {
+                crate::model::MediaPhase::InstallingTools => Some("installing_tools"),
+                crate::model::MediaPhase::Probing => Some("probing"),
+                crate::model::MediaPhase::Downloading => Some("downloading"),
+                crate::model::MediaPhase::Merging => Some("merging"),
+                crate::model::MediaPhase::None => None,
+            }
+        } else if t.is_torrent() {
+            match t.bt_phase {
+                crate::model::BtPhase::ResolvingMetadata => Some("resolving_meta"),
+                crate::model::BtPhase::CheckingFiles => Some("checking_files"),
+                _ => None,
+            }
+        } else {
+            None
         };
         Self {
             id: t.id,
@@ -305,6 +327,9 @@ impl TaskSummary {
             filename: t.filename.clone(),
             url: t.url.clone(),
             status,
+            phase,
+            status_detail: t.status_detail.clone(),
+            indeterminate: t.is_indeterminate_progress(),
             error,
             total_size: t.total_size,
             downloaded_bytes: t.downloaded_bytes,
@@ -329,6 +354,8 @@ struct TasksResp {
 struct DownloadItemInput {
     url: String,
     #[serde(default)]
+    audio_url: Option<String>,
+    #[serde(default)]
     filename: Option<String>,
     #[serde(default)]
     referrer: Option<String>,
@@ -336,6 +363,12 @@ struct DownloadItemInput {
     headers: Vec<(String, String)>,
     #[serde(default)]
     connections: Option<usize>,
+    #[serde(default)]
+    media_mode: MediaMode,
+    #[serde(default)]
+    format_selector: Option<String>,
+    #[serde(default)]
+    cookies: Vec<EphemeralCookie>,
 }
 
 #[derive(Deserialize)]
@@ -345,6 +378,8 @@ struct CreateDownloadsReq {
     #[serde(default)]
     url: Option<String>,
     #[serde(default)]
+    audio_url: Option<String>,
+    #[serde(default)]
     filename: Option<String>,
     #[serde(default)]
     referrer: Option<String>,
@@ -352,6 +387,12 @@ struct CreateDownloadsReq {
     headers: Vec<(String, String)>,
     #[serde(default)]
     connections: Option<usize>,
+    #[serde(default)]
+    media_mode: MediaMode,
+    #[serde(default)]
+    format_selector: Option<String>,
+    #[serde(default)]
+    cookies: Vec<EphemeralCookie>,
     #[serde(default)]
     open_window: bool,
 }
@@ -630,6 +671,11 @@ fn dispatch_request(req: &HttpRequest, state: &BridgeState) -> HttpResponse {
                 language: snap.config.language.code(),
                 theme,
                 auth_required: !auth_ok,
+                media_tools_ready: if auth_ok {
+                    state.manager.media_tools_status().is_ready()
+                } else {
+                    false
+                },
             },
         );
     }
@@ -724,10 +770,14 @@ fn handle_create_downloads(req: &HttpRequest, state: &BridgeState) -> HttpRespon
         if let Some(url) = payload.url {
             items.push(DownloadItemInput {
                 url,
+                audio_url: payload.audio_url,
                 filename: payload.filename,
                 referrer: payload.referrer,
                 headers: payload.headers,
                 connections: payload.connections,
+                media_mode: payload.media_mode,
+                format_selector: payload.format_selector,
+                cookies: payload.cookies,
             });
         }
     }
@@ -771,12 +821,26 @@ fn handle_create_downloads(req: &HttpRequest, state: &BridgeState) -> HttpRespon
             })
             .filter(|s| !s.is_empty() && s != "download.bin");
 
+        let audio_url = item
+            .audio_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && is_allowed_bridge_url(s))
+            .map(ToString::to_string);
+
         let dl_req = DownloadRequest {
             url: trimmed_url,
+            audio_url,
             save_dir: None, // Always use BoltDL's configured default_dir for path safety
             filename: safe_filename,
             connections: item.connections.map(|c| c.clamp(1, 32)),
             headers,
+            media_mode: item.media_mode,
+            format_selector: item.format_selector,
+            allow_html: false,
+            ephemeral_cookies: item.cookies,
+            cookies_file: None,
+            info_json_path: None,
         };
 
         match state.manager.add_download(dl_req) {

@@ -301,11 +301,11 @@ pub fn meta_path_for(part_path: &Path) -> PathBuf {
 fn split_stem_ext(filename: &str) -> (&str, &str) {
     // Handle common double extensions like `.tar.gz`, `.tar.xz`, `.tar.zst`.
     for compound in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst"] {
-        if filename.len() > compound.len()
-            && filename[filename.len() - compound.len()..].eq_ignore_ascii_case(compound)
-        {
+        if filename.len() > compound.len() {
             let cut = filename.len() - compound.len();
-            return (&filename[..cut], &filename[cut + 1..]);
+            if filename.is_char_boundary(cut) && filename[cut..].eq_ignore_ascii_case(compound) {
+                return (&filename[..cut], &filename[cut + 1..]);
+            }
         }
     }
     match filename.rsplit_once('.') {

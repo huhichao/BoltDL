@@ -1,10 +1,16 @@
+use crate::media::{
+    cleanup_stale_temp_cookies, probe_media as run_media_probe, run_media_download,
+    MediaDownloadParams, MediaEvent, MediaProbeResult,
+};
 use crate::model::{
     now_unix_secs, AppConfig, BtPhase, CoreError, CoreResult, DownloadRequest, DownloadTask,
-    EngineEvent, EngineSnapshot, SegmentProgress, TaskId, TaskKind, TaskStatus, ThemeMode,
+    EngineEvent, EngineSnapshot, EphemeralCookie, MediaPhase, SegmentProgress, TaskId, TaskKind,
+    TaskStatus, ThemeMode,
 };
 use crate::probe::{
-    apply_custom_headers, is_local_torrent_file, open_initial_stream, parse_curl_command,
-    parse_download_inputs, resolve_download_input, sanitize_filename, status_error,
+    apply_custom_headers, is_huggingface_auth_host, is_huggingface_host, is_local_torrent_file,
+    open_initial_stream_with_options, parse_curl_command, parse_download_inputs,
+    resolve_download_input, sanitize_filename, should_use_media_engine, status_error,
     validate_http_url, ResolvedInput,
 };
 use crate::scheduler::{DynamicScheduler, SegmentHandle};
@@ -13,6 +19,10 @@ use crate::storage::{
     part_path_for, PositionalFile,
 };
 use crate::store::{PartResumeMeta, PersistedState, StateStore};
+use crate::tools::{
+    detect_media_tools, ensure_media_tools, MediaToolsInstallState, MediaToolsStatus,
+    ToolInstallProgress,
+};
 use crate::torrent::{
     detach_torrent, inspect_local_torrent_file, inspect_torrent_bytes, resolve_magnet_metadata,
     resolve_torrent_paths, start_torrent_from_bytes, BtRuntime,
@@ -291,10 +301,20 @@ impl DoubleBufferWriter {
     }
 }
 
+/// Ephemeral runtime-only context for `TaskKind::Media` tasks.
+/// Strictly in-memory: never serialized to `state.json` and cleared when the task finishes/cancels.
+#[derive(Default, Clone)]
+struct EphemeralMediaCtx {
+    cookies: Vec<EphemeralCookie>,
+    cookies_file: Option<PathBuf>,
+    info_json_path: Option<PathBuf>,
+}
+
 struct ManagerInner {
     store: StateStore,
     state: Mutex<PersistedState>,
     controls: Mutex<HashMap<TaskId, Arc<TaskControl>>>,
+    ephemeral_media: Mutex<HashMap<TaskId, EphemeralMediaCtx>>,
     clients: Mutex<Arc<HttpClients>>,
     limiter: Arc<RateLimiter>,
     bt: Arc<BtRuntime>,
@@ -302,6 +322,8 @@ struct ManagerInner {
     wake_ticker: Notify,
     save_notify: Notify,
     dirty_seq: AtomicU64,
+    media_install_state: Mutex<MediaToolsInstallState>,
+    media_install_lock: tokio::sync::Mutex<()>,
     rt_handle: tokio::runtime::Handle,
     _owned_rt: Option<tokio::runtime::Runtime>,
 }
@@ -358,6 +380,7 @@ impl DownloadManager {
         owned_rt: Option<tokio::runtime::Runtime>,
     ) -> CoreResult<Self> {
         let persisted = store.load();
+        cleanup_stale_temp_cookies();
         let clients = Arc::new(
             HttpClients::build(persisted.config.proxy_url.as_deref())
                 .or_else(|_| HttpClients::build(None))?,
@@ -370,6 +393,7 @@ impl DownloadManager {
             store,
             state: Mutex::new(persisted),
             controls: Mutex::new(HashMap::new()),
+            ephemeral_media: Mutex::new(HashMap::new()),
             clients: Mutex::new(clients),
             limiter,
             bt,
@@ -377,6 +401,8 @@ impl DownloadManager {
             wake_ticker: Notify::new(),
             save_notify: Notify::new(),
             dirty_seq: AtomicU64::new(0),
+            media_install_state: Mutex::new(MediaToolsInstallState::default()),
+            media_install_lock: tokio::sync::Mutex::new(()),
             rt_handle,
             _owned_rt: owned_rt,
         });
@@ -488,6 +514,204 @@ impl DownloadManager {
         }
     }
 
+    pub fn tools_data_dir(&self) -> PathBuf {
+        self.inner
+            .store
+            .data_dir()
+            .unwrap_or_else(default_data_dir)
+    }
+
+    /// Reports current readiness of optional external media tools (`yt-dlp`, `ffmpeg`, `deno`).
+    pub fn media_tools_status(&self) -> MediaToolsStatus {
+        let prefer = self.inner.state.lock().unwrap().config.prefer_system_media_tools;
+        detect_media_tools(&self.tools_data_dir(), prefer)
+    }
+
+    /// Reports live installation progress / last error of media tools for Settings & CLI UI.
+    pub fn media_tools_install_state(&self) -> MediaToolsInstallState {
+        self.inner.media_install_state.lock().unwrap().clone()
+    }
+
+    async fn ensure_media_tools_serialized<F>(
+        &self,
+        force_update: bool,
+        task_id: Option<TaskId>,
+        extra_cb: Option<F>,
+    ) -> CoreResult<MediaToolsStatus>
+    where
+        F: FnMut(&ToolInstallProgress) + Send + 'static,
+    {
+        let _guard = self.inner.media_install_lock.lock().await;
+        let (prefer, proxy, mirror) = {
+            let st = self.inner.state.lock().unwrap();
+            (
+                st.config.prefer_system_media_tools,
+                st.config.proxy_url.clone(),
+                st.config.media_tools_mirror_url.clone(),
+            )
+        };
+        let data_dir = self.tools_data_dir();
+
+        if !force_update {
+            let current = detect_media_tools(&data_dir, prefer);
+            if current.is_ready() {
+                return Ok(current);
+            }
+        }
+
+        {
+            let mut ist = self.inner.media_install_state.lock().unwrap();
+            *ist = MediaToolsInstallState {
+                installing: true,
+                percent: 1,
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                speed_bps: 0,
+                message: "Installing media tools...".to_string(),
+                last_error: None,
+            };
+        }
+        let _ = self.inner.events.send(EngineEvent::ConfigUpdated);
+
+        let inner = self.inner.clone();
+        let mut user_cb = extra_cb;
+        let res = ensure_media_tools(
+            &data_dir,
+            prefer,
+            proxy.as_deref(),
+            mirror.as_deref(),
+            force_update,
+            move |p| {
+                {
+                    let mut ist = inner.media_install_state.lock().unwrap();
+                    ist.installing = p.percent < 100;
+                    ist.percent = p.percent;
+                    ist.downloaded_bytes = p.downloaded_bytes;
+                    ist.total_bytes = p.total_bytes;
+                    ist.speed_bps = p.speed_bps;
+                    ist.message = p.message.clone();
+                }
+                if let Some(tid) = task_id {
+                    let mut st = inner.state.lock().unwrap();
+                    if let Some(t) = st.tasks.iter_mut().find(|t| t.id == tid) {
+                        t.downloaded_bytes = p.downloaded_bytes;
+                        t.total_size = (p.total_bytes > 0).then_some(p.total_bytes);
+                        t.speed_bps = p.speed_bps;
+                        t.media_progress_pct = Some(p.percent as f64);
+                        t.status_detail = (!p.message.trim().is_empty()).then(|| p.message.clone());
+                    }
+                    drop(st);
+                    let _ = inner.events.send(EngineEvent::SnapshotUpdated);
+                }
+                let _ = inner.events.send(EngineEvent::ConfigUpdated);
+                if let Some(ref mut cb) = user_cb {
+                    cb(&p);
+                }
+            },
+        )
+        .await;
+
+        match res {
+            Ok(status) => {
+                {
+                    let mut ist = self.inner.media_install_state.lock().unwrap();
+                    ist.installing = false;
+                    ist.percent = 100;
+                    ist.speed_bps = 0;
+                    ist.last_error = None;
+                }
+                {
+                    let mut st = self.inner.state.lock().unwrap();
+                    st.config.media_tools_last_check = now_unix_secs();
+                }
+                self.schedule_persist();
+                let _ = self.inner.events.send(EngineEvent::ConfigUpdated);
+                Ok(status)
+            }
+            Err(err) => {
+                {
+                    let mut ist = self.inner.media_install_state.lock().unwrap();
+                    ist.installing = false;
+                    ist.speed_bps = 0;
+                    ist.last_error = Some(err.to_string());
+                }
+                let _ = self.inner.events.send(EngineEvent::ConfigUpdated);
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn install_media_tools_async(&self, force_update: bool) -> CoreResult<MediaToolsStatus> {
+        self.ensure_media_tools_serialized::<fn(&ToolInstallProgress)>(force_update, None, None)
+            .await
+    }
+
+    pub fn install_media_tools(&self, force_update: bool) -> CoreResult<MediaToolsStatus> {
+        self.inner
+            .rt_handle
+            .block_on(self.install_media_tools_async(force_update))
+    }
+
+    pub fn install_media_tools_with_progress(
+        &self,
+        force_update: bool,
+        on_progress: impl FnMut(&ToolInstallProgress) + Send + 'static,
+    ) -> CoreResult<MediaToolsStatus> {
+        self.inner.rt_handle.block_on(
+            self.ensure_media_tools_serialized(force_update, None, Some(on_progress)),
+        )
+    }
+
+    pub async fn probe_media_async(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        ephemeral_cookies: &[EphemeralCookie],
+        cookies_file: Option<&std::path::Path>,
+    ) -> CoreResult<MediaProbeResult> {
+        let (prefer, proxy, lang) = {
+            let st = self.inner.state.lock().unwrap();
+            (
+                st.config.prefer_system_media_tools,
+                st.config.proxy_url.clone(),
+                st.config.language,
+            )
+        };
+        let data_dir = self.tools_data_dir();
+        let mut tools = detect_media_tools(&data_dir, prefer);
+        if !tools.is_ready() {
+            tools = self
+                .ensure_media_tools_serialized::<fn(&ToolInstallProgress)>(false, None, None)
+                .await?;
+        }
+        run_media_probe(
+            &tools,
+            &data_dir,
+            url,
+            headers,
+            ephemeral_cookies,
+            cookies_file,
+            proxy.as_deref(),
+            lang,
+        )
+        .await
+    }
+
+    pub fn probe_media(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        ephemeral_cookies: &[EphemeralCookie],
+        cookies_file: Option<&std::path::Path>,
+    ) -> CoreResult<MediaProbeResult> {
+        self.inner.rt_handle.block_on(self.probe_media_async(
+            url,
+            headers,
+            ephemeral_cookies,
+            cookies_file,
+        ))
+    }
+
     pub fn has_active_tasks(&self) -> bool {
         self.inner
             .state
@@ -563,104 +787,42 @@ impl DownloadManager {
         let id = match resolved {
             ResolvedInput::Http(parsed) => {
                 let trimmed = parsed.to_string();
-                let mut st = self.inner.state.lock().unwrap();
-                let id = st.next_id;
-                st.next_id += 1;
+                let use_media = should_use_media_engine(&parsed, req.media_mode);
 
-                let save_dir = req.save_dir.unwrap_or_else(|| st.config.default_dir.clone());
-                let has_custom_name = req
-                    .filename
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|s| !s.is_empty());
-                let initial_name = req
-                    .filename
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(sanitize_filename)
-                    .unwrap_or_else(|| {
-                        parsed
-                            .path_segments()
-                            .and_then(|mut s| s.next_back())
-                            .filter(|s| !s.is_empty())
-                            .map(|s| sanitize_filename(&crate::probe::percent_decode(s)))
-                            .unwrap_or_else(|| "download.bin".to_string())
-                    });
-                let connections = req
-                    .connections
-                    .unwrap_or(st.config.default_connections)
-                    .clamp(1, 32);
+                if use_media {
+                    let mut st = self.inner.state.lock().unwrap();
+                    let id = st.next_id;
+                    st.next_id += 1;
 
-                let reserved = collect_reserved_paths(&st.tasks, None);
+                    let save_dir = req.save_dir.unwrap_or_else(|| st.config.default_dir.clone());
+                    let has_custom_name = req
+                        .filename
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    let initial_name = req
+                        .filename
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(sanitize_filename)
+                        .unwrap_or_else(|| {
+                            parsed
+                                .host_str()
+                                .map(|h| format!("{h}.mp4"))
+                                .unwrap_or_else(|| "video.mp4".to_string())
+                        });
+                    let connections = req.connections.unwrap_or(8).clamp(1, 16);
+                    let final_path = save_dir.join(&initial_name);
+                    let part_path = save_dir.join(format!(".boltdl-media-{id}.part"));
 
-                // In ephemeral CLI mode, check if an interrupted `.boltdl.part` + `.meta` for this URL
-                // already exists on disk so re-running the same CLI command seamlessly resumes!
-                let direct_final = save_dir.join(&initial_name);
-                let direct_part = part_path_for(&direct_final);
-                let resumed_sidecar = if !self.inner.store.is_persistent()
-                    && !reserved.contains(&direct_part)
-                    && direct_part.exists()
-                {
-                    PartResumeMeta::load(&direct_part).filter(|m| {
-                        m.url == trimmed
-                            || m.final_url.as_deref() == Some(trimmed.as_str())
-                            || has_custom_name
-                    })
-                } else {
-                    None
-                };
-
-                let task = if let Some(meta) = resumed_sidecar {
-                    let downloaded: u64 = meta.segments.iter().map(|s| s.downloaded).sum();
-                    let mut merged_headers = meta.headers;
-                    for (k, v) in req.headers {
-                        crate::probe::upsert_header(&mut merged_headers, k, v);
-                    }
-                    DownloadTask {
+                    let task = DownloadTask {
                         id,
-                        kind: TaskKind::Http,
+                        kind: TaskKind::Media,
                         url: trimmed,
-                        final_url: meta.final_url,
-                        filename: initial_name,
-                        custom_filename: has_custom_name,
-                        is_directory: false,
-                        headers: merged_headers,
-                        save_dir,
-                        final_path: direct_final,
-                        part_path: direct_part,
-                        total_size: meta.total_size,
-                        downloaded_bytes: downloaded,
-                        supports_range: meta.supports_range,
-                        etag: meta.etag,
-                        last_modified: meta.last_modified,
-                        connections,
-                        active_workers: 0,
-                        peers_connected: 0,
-                        peers_seen: 0,
-                        bt_phase: BtPhase::None,
-                        status: TaskStatus::Queued,
-                        segments: meta.segments,
-                        speed_bps: 0,
-                        eta_secs: None,
-                        created_at: now_unix_secs(),
-                        completed_at: None,
-                        sha256: None,
-                    }
-                } else {
-                    let (final_path, part_path) =
-                        deduplicate_path_with_reserved(&save_dir, &initial_name, &reserved);
-                    let final_name = final_path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or(initial_name);
-
-                    DownloadTask {
-                        id,
-                        kind: TaskKind::Http,
-                        url: trimmed,
+                        audio_url: None,
                         final_url: None,
-                        filename: final_name,
+                        filename: initial_name,
                         custom_filename: has_custom_name,
                         is_directory: false,
                         headers: req.headers,
@@ -669,7 +831,7 @@ impl DownloadManager {
                         part_path,
                         total_size: None,
                         downloaded_bytes: 0,
-                        supports_range: false,
+                        supports_range: true,
                         etag: None,
                         last_modified: None,
                         connections,
@@ -677,6 +839,11 @@ impl DownloadManager {
                         peers_connected: 0,
                         peers_seen: 0,
                         bt_phase: BtPhase::None,
+                        media_phase: MediaPhase::None,
+                        media_format: req.format_selector,
+                        allow_html: req.allow_html,
+                        media_progress_pct: None,
+                        status_detail: None,
                         status: TaskStatus::Queued,
                         segments: Vec::new(),
                         speed_bps: 0,
@@ -684,11 +851,195 @@ impl DownloadManager {
                         created_at: now_unix_secs(),
                         completed_at: None,
                         sha256: None,
-                    }
-                };
+                    };
+                    st.tasks.insert(0, task);
+                    drop(st);
 
-                st.tasks.insert(0, task);
-                id
+                    if !req.ephemeral_cookies.is_empty()
+                        || req.cookies_file.is_some()
+                        || req.info_json_path.is_some()
+                    {
+                        self.inner.ephemeral_media.lock().unwrap().insert(
+                            id,
+                            EphemeralMediaCtx {
+                                cookies: req.ephemeral_cookies,
+                                cookies_file: req.cookies_file,
+                                info_json_path: req.info_json_path,
+                            },
+                        );
+                    }
+                    id
+                } else {
+                    let mut st = self.inner.state.lock().unwrap();
+                    let id = st.next_id;
+                    st.next_id += 1;
+
+                    let save_dir = req.save_dir.unwrap_or_else(|| st.config.default_dir.clone());
+                    let has_custom_name = req
+                        .filename
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    let initial_name = req
+                        .filename
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(sanitize_filename)
+                        .unwrap_or_else(|| {
+                            parsed
+                                .path_segments()
+                                .and_then(|mut s| s.next_back())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| sanitize_filename(&crate::probe::percent_decode(s)))
+                                .unwrap_or_else(|| "download.bin".to_string())
+                        });
+
+                    // HuggingFace optimization: inject configured HF token on first-party HF hosts,
+                    // or cap anonymous concurrency to avoid 403/429 rate-limiting.
+                    let mut headers = req.headers;
+                    let host = parsed.host_str().unwrap_or("");
+                    let has_auth_hdr = headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+                    let hf_token = st
+                        .config
+                        .hf_token
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let mut connections = req
+                        .connections
+                        .unwrap_or(st.config.default_connections)
+                        .clamp(1, 32);
+
+                    if is_huggingface_host(host) && !has_auth_hdr {
+                        if let Some(tok) = hf_token {
+                            if is_huggingface_auth_host(host) {
+                                crate::probe::upsert_header(
+                                    &mut headers,
+                                    "Authorization".to_string(),
+                                    format!("Bearer {tok}"),
+                                );
+                            }
+                        } else if req.connections.is_none()
+                            && st.config.hf_anon_max_connections > 0
+                        {
+                            connections = connections.min(st.config.hf_anon_max_connections);
+                        }
+                    }
+
+                    let reserved = collect_reserved_paths(&st.tasks, None);
+
+                    // In ephemeral CLI mode, check if an interrupted `.boltdl.part` + `.meta` for this URL
+                    // already exists on disk so re-running the same CLI command seamlessly resumes!
+                    let direct_final = save_dir.join(&initial_name);
+                    let direct_part = part_path_for(&direct_final);
+                    let resumed_sidecar = if !self.inner.store.is_persistent()
+                        && !reserved.contains(&direct_part)
+                        && direct_part.exists()
+                    {
+                        PartResumeMeta::load(&direct_part).filter(|m| {
+                            m.url == trimmed
+                                || m.final_url.as_deref() == Some(trimmed.as_str())
+                                || has_custom_name
+                        })
+                    } else {
+                        None
+                    };
+
+                    let task = if let Some(meta) = resumed_sidecar {
+                        let downloaded: u64 = meta.segments.iter().map(|s| s.downloaded).sum();
+                        let mut merged_headers = meta.headers;
+                        for (k, v) in headers {
+                            crate::probe::upsert_header(&mut merged_headers, k, v);
+                        }
+                        DownloadTask {
+                            id,
+                            kind: TaskKind::Http,
+                            url: trimmed,
+                            audio_url: req.audio_url,
+                            final_url: meta.final_url,
+                            filename: initial_name,
+                            custom_filename: has_custom_name,
+                            is_directory: false,
+                            headers: merged_headers,
+                            save_dir,
+                            final_path: direct_final,
+                            part_path: direct_part,
+                            total_size: meta.total_size,
+                            downloaded_bytes: downloaded,
+                            supports_range: meta.supports_range,
+                            etag: meta.etag,
+                            last_modified: meta.last_modified,
+                            connections,
+                            active_workers: 0,
+                            peers_connected: 0,
+                            peers_seen: 0,
+                            bt_phase: BtPhase::None,
+                            media_phase: MediaPhase::None,
+                            media_format: None,
+                            allow_html: req.allow_html,
+                            media_progress_pct: None,
+                            status_detail: None,
+                            status: TaskStatus::Queued,
+                            segments: meta.segments,
+                            speed_bps: 0,
+                            eta_secs: None,
+                            created_at: now_unix_secs(),
+                            completed_at: None,
+                            sha256: None,
+                        }
+                    } else {
+                        let (final_path, part_path) =
+                            deduplicate_path_with_reserved(&save_dir, &initial_name, &reserved);
+                        let final_name = final_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or(initial_name);
+
+                        DownloadTask {
+                            id,
+                            kind: TaskKind::Http,
+                            url: trimmed,
+                            audio_url: req.audio_url,
+                            final_url: None,
+                            filename: final_name,
+                            custom_filename: has_custom_name,
+                            is_directory: false,
+                            headers,
+                            save_dir,
+                            final_path,
+                            part_path,
+                            total_size: None,
+                            downloaded_bytes: 0,
+                            supports_range: false,
+                            etag: None,
+                            last_modified: None,
+                            connections,
+                            active_workers: 0,
+                            peers_connected: 0,
+                            peers_seen: 0,
+                            bt_phase: BtPhase::None,
+                            media_phase: MediaPhase::None,
+                            media_format: None,
+                            allow_html: req.allow_html,
+                            media_progress_pct: None,
+                            status_detail: None,
+                            status: TaskStatus::Queued,
+                            segments: Vec::new(),
+                            speed_bps: 0,
+                            eta_secs: None,
+                            created_at: now_unix_secs(),
+                            completed_at: None,
+                            sha256: None,
+                        }
+                    };
+
+                    st.tasks.insert(0, task);
+                    id
+                }
             }
             ResolvedInput::Magnet {
                 uri,
@@ -725,6 +1076,7 @@ impl DownloadManager {
                     id,
                     kind: TaskKind::Torrent,
                     url: uri,
+                    audio_url: None,
                     final_url: None,
                     filename: initial_name,
                     custom_filename: has_custom_name,
@@ -743,6 +1095,11 @@ impl DownloadManager {
                     peers_connected: 0,
                     peers_seen: 0,
                     bt_phase: BtPhase::None,
+                    media_phase: MediaPhase::None,
+                    media_format: None,
+                    allow_html: false,
+                    media_progress_pct: None,
+                    status_detail: None,
                     status: TaskStatus::Queued,
                     segments: Vec::new(),
                     speed_bps: 0,
@@ -796,6 +1153,7 @@ impl DownloadManager {
                     id,
                     kind: TaskKind::Torrent,
                     url: abs_path.to_string_lossy().into_owned(),
+                    audio_url: None,
                     final_url: None,
                     filename: effective_name,
                     custom_filename: has_custom_name,
@@ -814,6 +1172,11 @@ impl DownloadManager {
                     peers_connected: 0,
                     peers_seen: 0,
                     bt_phase: BtPhase::None,
+                    media_phase: MediaPhase::None,
+                    media_format: None,
+                    allow_html: false,
+                    media_progress_pct: None,
+                    status_detail: None,
                     status: TaskStatus::Queued,
                     segments: Vec::new(),
                     speed_bps: 0,
@@ -930,6 +1293,8 @@ impl DownloadManager {
                 task.peers_connected = 0;
                 task.peers_seen = 0;
                 task.bt_phase = BtPhase::None;
+                task.media_phase = MediaPhase::None;
+                task.status_detail = None;
             }
         }
         self.schedule_persist();
@@ -982,6 +1347,9 @@ impl DownloadManager {
             task.peers_connected = 0;
             task.peers_seen = 0;
             task.bt_phase = BtPhase::None;
+            task.media_phase = MediaPhase::None;
+            task.media_progress_pct = None;
+            task.status_detail = None;
             task.downloaded_bytes = 0;
             task.segments.clear();
             let bt_cleanup = if task.is_torrent()
@@ -994,6 +1362,7 @@ impl DownloadManager {
             };
             (task.part_path.clone(), bt_cleanup)
         };
+        self.inner.ephemeral_media.lock().unwrap().remove(&id);
         self.schedule_persist();
 
         PartResumeMeta::remove(&part_to_remove);
@@ -1026,6 +1395,7 @@ impl DownloadManager {
                 .ok_or(CoreError::NotFound(id))?;
             st.tasks.remove(pos)
         };
+        self.inner.ephemeral_media.lock().unwrap().remove(&id);
         self.schedule_persist();
 
         PartResumeMeta::remove(&removed.part_path);
@@ -1277,7 +1647,8 @@ impl DownloadManager {
 
             if let Err(err) = outcome {
                 if !ctrl.is_stopped() {
-                    let msg = err.to_string();
+                    let lang = mgr.inner.state.lock().unwrap().config.language;
+                    let msg = err.display_localized(lang);
                     {
                         let mut st = mgr.inner.state.lock().unwrap();
                         if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
@@ -1289,6 +1660,8 @@ impl DownloadManager {
                                 t.peers_connected = 0;
                                 t.peers_seen = 0;
                                 t.bt_phase = BtPhase::None;
+                                t.media_phase = MediaPhase::None;
+                                t.status_detail = None;
                             }
                         }
                     }
@@ -1551,6 +1924,260 @@ impl DownloadManager {
         }
     }
 
+    async fn run_media_task(
+        &self,
+        id: TaskId,
+        task: DownloadTask,
+        ctrl: Arc<TaskControl>,
+    ) -> CoreResult<()> {
+        let (prefer_system, proxy_url, mirror_url, speed_limit_bps, lang, last_check) = {
+            let st = self.inner.state.lock().unwrap();
+            (
+                st.config.prefer_system_media_tools,
+                st.config.proxy_url.clone(),
+                st.config.media_tools_mirror_url.clone(),
+                st.config.speed_limit_bps,
+                st.config.language,
+                st.config.media_tools_last_check,
+            )
+        };
+        let data_dir = self.tools_data_dir();
+
+        let mut tools = detect_media_tools(&data_dir, prefer_system);
+        if !tools.is_ready() {
+            {
+                let mut st = self.inner.state.lock().unwrap();
+                if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                    t.status = TaskStatus::Probing;
+                    t.media_phase = MediaPhase::InstallingTools;
+                    t.downloaded_bytes = 0;
+                    t.total_size = None;
+                    t.speed_bps = 0;
+                    t.media_progress_pct = Some(0.0);
+                }
+            }
+            let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+
+            tools = tokio::select! {
+                res = self.ensure_media_tools_serialized::<fn(&ToolInstallProgress)>(false, Some(id), None) => res?,
+                _ = ctrl.notify.notified() => return Ok(()),
+            };
+        } else {
+            // Best-effort 24h background update check for managed yt-dlp (zero idle cost).
+            let now = now_unix_secs();
+            let is_managed_ytdlp = tools
+                .yt_dlp
+                .as_ref()
+                .is_some_and(|t| t.source == crate::tools::ToolSource::Managed);
+            if is_managed_ytdlp && now.saturating_sub(last_check) >= 86_400 {
+                {
+                    let mut st = self.inner.state.lock().unwrap();
+                    st.config.media_tools_last_check = now;
+                }
+                self.schedule_persist();
+                let dd = data_dir.clone();
+                let px = proxy_url.clone();
+                let mr = mirror_url.clone();
+                self.inner.rt_handle.spawn(async move {
+                    let _ = crate::tools::install_yt_dlp(&dd, px.as_deref(), mr.as_deref()).await;
+                });
+            }
+        }
+
+        if ctrl.is_stopped() {
+            return Ok(());
+        }
+
+        let ephem = self
+            .inner
+            .ephemeral_media
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .unwrap_or_default();
+
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                t.status = TaskStatus::Probing;
+                t.media_phase = MediaPhase::Probing;
+                t.downloaded_bytes = 0;
+                t.total_size = None;
+                t.speed_bps = 0;
+                t.media_progress_pct = None;
+                t.status_detail = Some(crate::i18n::tr(lang).msg_extracting_media.to_string());
+                t.active_workers = 1;
+            }
+        }
+        let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+
+        let params = MediaDownloadParams {
+            url: &task.url,
+            save_dir: &task.save_dir,
+            custom_filename: task.custom_filename.then_some(task.filename.as_str()),
+            format_selector: task.media_format.as_deref(),
+            concurrent_fragments: task.connections.clamp(1, 16),
+            speed_limit_bps,
+            proxy_url: proxy_url.as_deref(),
+            headers: &task.headers,
+            ephemeral_cookies: &ephem.cookies,
+            cookies_file: ephem.cookies_file.as_deref(),
+            info_json_path: ephem.info_json_path.as_deref(),
+            lang,
+        };
+
+        let mgr = self.clone();
+        let ctrl_ref = ctrl.clone();
+        let last_emit = std::sync::Mutex::new(
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        );
+        let dest_opt = run_media_download(
+            &tools,
+            params,
+            &ctrl.notify,
+            || ctrl_ref.is_stopped(),
+            |ev| {
+                let mut force_emit = true;
+                {
+                    let mut st = mgr.inner.state.lock().unwrap();
+                    if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                        match ev {
+                            MediaEvent::Stage { is_merging, detail } => {
+                                if is_merging {
+                                    t.status = TaskStatus::Downloading;
+                                    t.media_phase = MediaPhase::Merging;
+                                    t.speed_bps = 0;
+                                    t.eta_secs = None;
+                                    t.status_detail = Some(detail);
+                                } else {
+                                    if t.downloaded_bytes == 0 && t.media_progress_pct.is_none() {
+                                        t.status = TaskStatus::Probing;
+                                        t.media_phase = MediaPhase::Probing;
+                                    }
+                                    t.status_detail = Some(detail);
+                                }
+                            }
+                            MediaEvent::Progress {
+                                percent,
+                                downloaded_bytes,
+                                total_bytes,
+                                speed_bps,
+                                eta_secs,
+                                stream_detail,
+                            } => {
+                                t.status = TaskStatus::Downloading;
+                                t.media_phase = MediaPhase::Downloading;
+                                if let Some(pct) = percent {
+                                    t.media_progress_pct = Some(pct);
+                                    if pct < 99.9 {
+                                        force_emit = false;
+                                    }
+                                } else {
+                                    force_emit = false;
+                                }
+                                if let Some(tot) = total_bytes.filter(|&v| v > 0) {
+                                    t.total_size = Some(tot);
+                                }
+                                if let Some(dl) = downloaded_bytes {
+                                    t.downloaded_bytes = dl;
+                                } else if let (Some(tot), Some(pct)) =
+                                    (t.total_size, t.media_progress_pct)
+                                {
+                                    t.downloaded_bytes =
+                                        ((tot as f64) * (pct / 100.0)).round() as u64;
+                                }
+                                if let Some(spd) = speed_bps {
+                                    t.speed_bps = spd;
+                                }
+                                if eta_secs.is_some() {
+                                    t.eta_secs = eta_secs;
+                                } else if let (Some(tot), Some(spd)) = (t.total_size, speed_bps) {
+                                    let rem = tot.saturating_sub(t.downloaded_bytes);
+                                    t.eta_secs = (spd > 0).then_some(rem / spd);
+                                }
+                                t.status_detail = stream_detail;
+                            }
+                            MediaEvent::Destination(path) => {
+                                if let Some(fname) =
+                                    path.file_name().map(|n| n.to_string_lossy().into_owned())
+                                {
+                                    if !fname.contains(".f") || !t.final_path.exists() {
+                                        t.filename = fname;
+                                        t.final_path = path;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let should_emit = if force_emit {
+                    true
+                } else if let Ok(mut ts) = last_emit.lock() {
+                    let now = std::time::Instant::now();
+                    if now.duration_since(*ts) >= std::time::Duration::from_millis(80) {
+                        *ts = now;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                if should_emit {
+                    let _ = mgr.inner.events.send(EngineEvent::SnapshotUpdated);
+                }
+            },
+        )
+        .await?;
+
+        if ctrl.is_stopped() {
+            if ctrl.reason() == Some(StopReason::Cancel) {
+                self.inner.ephemeral_media.lock().unwrap().remove(&id);
+            }
+            return Ok(());
+        }
+
+        // Completed: immediately purge ephemeral in-memory cookies for this task!
+        self.inner.ephemeral_media.lock().unwrap().remove(&id);
+
+        let completed_name = {
+            let mut st = self.inner.state.lock().unwrap();
+            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                if let Some(dest) = dest_opt {
+                    if let Some(fname) =
+                        dest.file_name().map(|n| n.to_string_lossy().into_owned())
+                    {
+                        t.filename = fname;
+                    }
+                    t.final_path = dest;
+                }
+                if let Ok(meta) = fs::metadata(&t.final_path) {
+                    t.total_size = Some(meta.len());
+                    t.downloaded_bytes = meta.len();
+                }
+                t.status = TaskStatus::Completed;
+                t.media_phase = MediaPhase::None;
+                t.media_progress_pct = Some(100.0);
+                t.status_detail = None;
+                t.speed_bps = 0;
+                t.eta_secs = None;
+                t.active_workers = 0;
+                t.completed_at = Some(now_unix_secs());
+                t.filename.clone()
+            } else {
+                task.filename.clone()
+            }
+        };
+
+        self.schedule_persist();
+        let _ = self.inner.events.send(EngineEvent::TaskCompleted {
+            id,
+            filename: completed_name,
+        });
+        Ok(())
+    }
+
     async fn run_task(&self, id: TaskId, ctrl: Arc<TaskControl>) -> CoreResult<()> {
         let (task, min_split_bytes) = {
             let st = self.inner.state.lock().unwrap();
@@ -1565,6 +2192,9 @@ impl DownloadManager {
 
         if task.is_torrent() {
             return self.run_torrent_task(id, task, ctrl).await;
+        }
+        if task.is_media() {
+            return self.run_media_task(id, task, ctrl).await;
         }
 
         let clients = self.inner.clients.lock().unwrap().clone();
@@ -1604,7 +2234,13 @@ impl DownloadManager {
         } else {
             // Single-RTT stream open: discovers metadata AND yields live byte-0 response stream!
             let init = tokio::select! {
-                res = open_initial_stream(&clients.h1, &clients.auto, &task.url, &task.headers) => res?,
+                res = open_initial_stream_with_options(
+                    &clients.h1,
+                    &clients.auto,
+                    &task.url,
+                    &task.headers,
+                    task.allow_html,
+                ) => res?,
                 _ = ctrl.notify.notified() => return Ok(()),
             };
 
@@ -1943,6 +2579,65 @@ impl DownloadManager {
             }
         }
 
+        // Optional paired audio-track fetch + lossless `ffmpeg -c copy` mux for separated streams.
+        if let Some(audio_url) = task.audio_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let (lang, prefer_system) = {
+                let st = self.inner.state.lock().unwrap();
+                (st.config.language, st.config.prefer_system_media_tools)
+            };
+            {
+                let mut st = self.inner.state.lock().unwrap();
+                if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                    t.media_phase = MediaPhase::Merging;
+                    t.status_detail = Some(match lang {
+                        crate::i18n::Language::ZhCn => "正在下载音频轨并无损合并...".to_string(),
+                        crate::i18n::Language::EnUs => "Downloading audio track & muxing...".to_string(),
+                    });
+                }
+            }
+            let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+
+            let parent_dir = final_path
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| task.save_dir.clone());
+            let ext = final_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mp4");
+            let audio_tmp = parent_dir.join(format!(".boltdl-audio-{id}.tmp"));
+            let merged_tmp = parent_dir.join(format!(".boltdl-mux-{id}.{ext}"));
+
+            let tools = detect_media_tools(&self.tools_data_dir(), prefer_system);
+            if tools.ffmpeg.is_some() {
+                if self
+                    .download_companion_track(&clients.auto, audio_url, &task.headers, &audio_tmp)
+                    .await
+                    .is_ok()
+                {
+                    if crate::media::mux_video_and_audio(&tools, &final_path, &audio_tmp, &merged_tmp)
+                        .await
+                        .is_ok()
+                        && fs::metadata(&merged_tmp).map(|m| m.len() > 0).unwrap_or(false)
+                    {
+                        let _ = fs::remove_file(&final_path);
+                        let _ = fs::rename(&merged_tmp, &final_path);
+                    }
+                }
+            }
+            let _ = fs::remove_file(&audio_tmp);
+            let _ = fs::remove_file(&merged_tmp);
+
+            {
+                let mut st = self.inner.state.lock().unwrap();
+                if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                    t.media_phase = MediaPhase::None;
+                    t.status_detail = None;
+                }
+            }
+        }
+
         let done_filename = {
             let mut st = self.inner.state.lock().unwrap();
             let mut name = String::new();
@@ -1952,6 +2647,7 @@ impl DownloadManager {
                     .unwrap_or(t.downloaded_bytes);
                 t.total_size = Some(actual_len);
                 t.downloaded_bytes = actual_len;
+                t.media_progress_pct = None;
                 t.status = TaskStatus::Completed;
                 t.speed_bps = 0;
                 t.eta_secs = Some(0);
@@ -1962,11 +2658,42 @@ impl DownloadManager {
             name
         };
         self.schedule_persist();
+        let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
 
         let _ = self.inner.events.send(EngineEvent::TaskCompleted {
             id,
             filename: done_filename,
         });
+        Ok(())
+    }
+
+    async fn download_companion_track(
+        &self,
+        client: &Client,
+        url: &str,
+        headers: &[(String, String)],
+        dest: &std::path::Path,
+    ) -> CoreResult<()> {
+        use tokio::io::AsyncWriteExt;
+        let mut req = client.get(url);
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("range") || k.eq_ignore_ascii_case("host") {
+                continue;
+            }
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let mut resp = req.send().await?;
+        if !resp.status().is_success() {
+            return Err(CoreError::Protocol(format!(
+                "Audio companion track HTTP {}",
+                resp.status()
+            )));
+        }
+        let mut file = tokio::fs::File::create(dest).await?;
+        while let Some(chunk) = resp.chunk().await? {
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
         Ok(())
     }
 
@@ -2154,7 +2881,7 @@ impl DownloadManager {
                             .map(|s| (s.snapshot(), s.active_worker_count()));
 
                         if let Some(t) = st.tasks.iter_mut().find(|t| t.id == *id) {
-                            if t.is_torrent() {
+                            if t.is_torrent() || t.is_media() {
                                 continue;
                             }
                             t.downloaded_bytes = match t.total_size {
@@ -2664,6 +3391,7 @@ mod tests {
                 filename: None,
                 connections: Some(8),
                 headers: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
 
@@ -2716,6 +3444,7 @@ mod tests {
                 filename: None,
                 connections: Some(8),
                 headers: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
 
@@ -2820,6 +3549,7 @@ mod tests {
                 filename: Some("flaky.bin".into()),
                 connections: Some(4),
                 headers: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
 
@@ -2871,6 +3601,7 @@ mod tests {
                 filename: Some("resumable.bin".into()),
                 connections: Some(4),
                 headers: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
 
@@ -2967,6 +3698,7 @@ mod tests {
                 filename: Some("pending.bin".into()),
                 connections: Some(1),
                 headers: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
         assert!(mgr.has_active_tasks());
@@ -3014,6 +3746,7 @@ mod tests {
                     filename: Some("cli_resume.bin".into()),
                     connections: Some(2),
                     headers: Vec::new(),
+                    ..Default::default()
                 })
                 .unwrap();
             for _ in 0..40 {
@@ -3046,6 +3779,7 @@ mod tests {
                 filename: Some("cli_resume.bin".into()),
                 connections: Some(4),
                 headers: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
 
@@ -3133,6 +3867,7 @@ mod tests {
                 filename: Some("thunder_out.bin".into()),
                 connections: Some(4),
                 headers: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
 
@@ -3240,7 +3975,6 @@ mod tests {
                     name: Some("p2p_payload.bin"),
                     trackers: vec![tracker_url],
                     piece_length: Some(16384),
-                    ..Default::default()
                 },
             )
             .await
@@ -3262,6 +3996,7 @@ mod tests {
                 filename: None,
                 connections: None,
                 headers: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
 
@@ -3377,7 +4112,6 @@ mod tests {
                     name: Some("auto_p2p.bin"),
                     trackers: vec![tracker_url],
                     piece_length: Some(16384),
-                    ..Default::default()
                 },
             )
             .await
@@ -3417,6 +4151,7 @@ mod tests {
                 filename: None,
                 connections: None,
                 headers: Vec::new(),
+                ..Default::default()
             })
             .unwrap();
 
@@ -3449,6 +4184,182 @@ mod tests {
         seeder.stop().await;
         tracker_task.abort();
         http_task.abort();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_hf_anon_cap_and_token_injection_and_ephemeral_cookies_never_persisted() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let root = std::env::temp_dir().join(format!(
+            "boltdl-test-hf-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = root.join("data");
+        let dl_dir = root.join("dl");
+        fs::create_dir_all(&dl_dir).unwrap();
+
+        let mgr = DownloadManager::with_runtime(data_dir.clone(), tokio::runtime::Handle::current())
+            .unwrap();
+        // Set max_concurrent_tasks = 0? No, keep queued/paused by inspecting config behavior:
+        // Use invalid local port or pause immediately; better yet test config + task fields before network finishes.
+        let mut cfg = mgr.config();
+        cfg.default_connections = 16;
+        cfg.hf_anon_max_connections = 4;
+        cfg.hf_token = None;
+        mgr.update_config(cfg).unwrap();
+
+        let id1 = mgr
+            .add_download(DownloadRequest {
+                url: "https://huggingface.co/org/repo/resolve/main/model.gguf".to_string(),
+                save_dir: Some(dl_dir.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = mgr.pause(id1);
+        let t1 = mgr.get_task(id1).unwrap();
+        assert_eq!(t1.connections, 4, "anonymous HF download should cap connections to 4");
+        assert!(
+            !t1.headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "no Authorization header without token"
+        );
+
+        let mut cfg = mgr.config();
+        cfg.hf_token = Some("hf_test_secret_123".to_string());
+        mgr.update_config(cfg).unwrap();
+
+        let id2 = mgr
+            .add_download(DownloadRequest {
+                url: "https://huggingface.co/org/repo/resolve/main/weights.safetensors".to_string(),
+                save_dir: Some(dl_dir.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = mgr.pause(id2);
+        let t2 = mgr.get_task(id2).unwrap();
+        assert_eq!(t2.connections, 16, "tokenized HF download should lift anonymous cap");
+        assert!(
+            t2.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("authorization") && v == "Bearer hf_test_secret_123"
+            }),
+            "first-party HF host should receive Bearer token"
+        );
+
+        // Ephemeral cookies passed for a media task must NEVER appear in state.json!
+        let id3 = mgr
+            .add_download(DownloadRequest {
+                url: "https://video.example.com/watch?v=demo123".to_string(),
+                save_dir: Some(dl_dir.clone()),
+                media_mode: crate::MediaMode::ForceMedia,
+                ephemeral_cookies: vec![EphemeralCookie {
+                    domain: ".example.com".to_string(),
+                    host_only: false,
+                    path: "/".to_string(),
+                    secure: true,
+                    http_only: true,
+                    expiration_date: None,
+                    name: "SESSIONID".to_string(),
+                    value: "SUPER_SECRET_COOKIE_VALUE".to_string(),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = mgr.pause(id3);
+        let t3 = mgr.get_task(id3).unwrap();
+        assert!(t3.is_media());
+        assert_eq!(t3.extension_badge(), "VIDEO");
+
+        mgr.shutdown_async().await;
+        if let Ok(state_raw) = fs::read_to_string(data_dir.join("state.json")) {
+            assert!(
+                !state_raw.contains("SUPER_SECRET_COOKIE_VALUE"),
+                "ephemeral cookies must never be serialized to state.json"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_html_response_guard_rejects_webpage_unless_allowed() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = s.read(&mut buf).await;
+                    let body = b"<!doctype html><html><body>Login Required</body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.write_all(body).await;
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "boltdl-test-html-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let mgr = DownloadManager::with_ephemeral_runtime(tokio::runtime::Handle::current()).unwrap();
+        let mut rx = mgr.subscribe();
+
+        // 1. Default (`allow_html: false`): requesting `.zip` that returns `text/html` must fail cleanly!
+        let id_blocked = mgr
+            .add_download(DownloadRequest {
+                url: format!("http://127.0.0.1:{port}/secret.zip"),
+                save_dir: Some(root.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        let fail_msg = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(EngineEvent::TaskFailed { id, error }) = rx.recv().await {
+                    if id == id_blocked {
+                        return error;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("expected html rejection");
+        assert!(fail_msg.contains("text/html"), "unexpected error: {fail_msg}");
+
+        // 2. Explicit `allow_html: true`: completes normally.
+        let id_allowed = mgr
+            .add_download(DownloadRequest {
+                url: format!("http://127.0.0.1:{port}/secret.zip"),
+                save_dir: Some(root.clone()),
+                allow_html: true,
+                ..Default::default()
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(EngineEvent::TaskCompleted { id, .. }) = rx.recv().await {
+                    if id == id_allowed {
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("expected allowed html download to complete");
+
+        mgr.shutdown_async().await;
+        server.abort();
         let _ = fs::remove_dir_all(&root);
     }
 }

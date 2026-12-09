@@ -266,6 +266,7 @@ dependencies = [
 name = "boltdl-core"
 version = "0.2.2"
 dependencies = [
+ "flate2",
  "libc",
  "librqbit",
  "librqbit-core",

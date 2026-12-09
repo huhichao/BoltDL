@@ -5,6 +5,7 @@ import {
   isHostExcluded,
   isSupportedDownloadUrl,
 } from '../../lib/interceptor';
+import { findMatchingAudioTrack, pickBestSniffedMedia } from '../../lib/media';
 import type {
   BridgeTaskSummary,
   GrabbedResource,
@@ -31,6 +32,8 @@ const btnToggleSite = document.getElementById('btn-toggle-site') as HTMLButtonEl
 
 const elQuickUrl = document.getElementById('quick-url') as HTMLInputElement;
 const btnSendUrl = document.getElementById('btn-send-url') as HTMLButtonElement;
+const btnDownloadVideo = document.getElementById('btn-download-video') as HTMLButtonElement;
+const lblDownloadVideo = document.getElementById('lbl-download-video') as HTMLSpanElement;
 const btnGrabPage = document.getElementById('btn-grab-page') as HTMLButtonElement;
 const elMediaBanner = document.getElementById('media-banner') as HTMLDivElement;
 const elMediaBannerText = document.getElementById('lbl-media-banner') as HTMLSpanElement;
@@ -62,6 +65,9 @@ function applyStaticLabels(): void {
   (document.getElementById('lbl-auto-intercept') as HTMLElement).textContent = t('toggleAutoIntercept');
   elQuickUrl.placeholder = t('quickUrlPlaceholder');
   btnSendUrl.textContent = t('btnSend');
+  lblDownloadVideo.textContent = zh
+    ? '下载当前视频（实时带登录态）'
+    : 'Download Video (Live Session)';
   (document.getElementById('lbl-grab-page') as HTMLElement).textContent = t('btnGrabPage');
   btnOpenApp.title = t('btnOpenApp');
   btnOpenOptions.title = t('btnSettings');
@@ -92,6 +98,12 @@ function showFeedback(text: string, isError = false): void {
 function formatTaskStatusText(task: BridgeTaskSummary): string {
   switch (task.status) {
     case 'downloading': {
+      if (task.phase === 'merging') {
+        return zh ? '合并音视频' : 'Merging';
+      }
+      if (task.kind === 'media' && task.speed_bps === 0 && task.downloaded_bytes === 0) {
+        return zh ? '解析地址中' : 'Extracting';
+      }
       const speed = formatSpeed(task.speed_bps);
       const eta = formatEta(task.eta_secs, zh);
       return eta !== '--' ? `${speed} · ${eta}` : speed;
@@ -99,6 +111,16 @@ function formatTaskStatusText(task: BridgeTaskSummary): string {
     case 'queued':
       return zh ? '等待中' : 'Queued';
     case 'probing':
+      if (task.phase === 'installing_tools') {
+        return task.speed_bps > 0
+          ? formatSpeed(task.speed_bps)
+          : zh
+            ? '安装组件中'
+            : 'Installing tools';
+      }
+      if (task.phase === 'probing') {
+        return zh ? '解析地址中' : 'Extracting';
+      }
       return zh ? '解析中' : 'Probing';
     case 'paused':
       return zh ? '已暂停' : 'Paused';
@@ -181,16 +203,21 @@ function renderTasks(tasks: BridgeTaskSummary[]): void {
     track.className = 'progress-track';
     const fill = document.createElement('div');
     const pct = Math.max(0, Math.min(100, Math.round(task.progress * 100)));
+    const isIndeterminate = Boolean(task.indeterminate);
     fill.className =
       'progress-fill' +
       (task.status === 'completed'
         ? ' done'
         : task.status === 'failed'
           ? ' failed'
-          : task.status === 'downloading'
-            ? ' active'
-            : '');
-    fill.style.width = `${task.status === 'completed' ? 100 : pct}%`;
+          : isIndeterminate
+            ? ' active indeterminate'
+            : task.status === 'downloading' || task.status === 'probing'
+              ? ' active'
+              : '');
+    if (!isIndeterminate) {
+      fill.style.width = `${task.status === 'completed' ? 100 : pct}%`;
+    }
     track.appendChild(fill);
 
     const meta = document.createElement('div');
@@ -198,7 +225,17 @@ function renderTasks(tasks: BridgeTaskSummary[]): void {
     const left = document.createElement('span');
     const downloaded = formatBytes(task.downloaded_bytes);
     const total = task.total_size ? formatBytes(task.total_size) : '--';
-    left.textContent = task.status === 'completed' ? total : `${downloaded} / ${total}`;
+    if (task.status === 'completed') {
+      left.textContent = total;
+    } else if (task.status_detail && task.downloaded_bytes === 0 && !task.total_size) {
+      left.textContent = task.status_detail;
+    } else if (!task.total_size && task.downloaded_bytes > 0) {
+      left.textContent = task.status_detail ? `${downloaded} · ${task.status_detail}` : downloaded;
+    } else if (task.status_detail) {
+      left.textContent = `${downloaded} / ${total} · ${task.status_detail}`;
+    } else {
+      left.textContent = `${downloaded} / ${total}`;
+    }
     const right = document.createElement('span');
     right.textContent = formatTaskStatusText(task);
     meta.append(left, right);
@@ -235,6 +272,12 @@ function renderStatus(status: PopupStatusResponse): void {
   elToggleIntercept.checked = status.settings.enabled;
 
   const mediaCount = status.sniffedMedia?.length ?? 0;
+  if (status.isCurrentVideoPage || mediaCount > 0) {
+    btnDownloadVideo.classList.remove('hidden');
+  } else {
+    btnDownloadVideo.classList.add('hidden');
+  }
+
   if (mediaCount > 0) {
     elMediaBannerText.textContent = t('sniffedBanner', String(mediaCount));
     elMediaBanner.classList.remove('hidden');
@@ -389,7 +432,7 @@ function renderGrabber(): void {
 
       const ext = document.createElement('span');
       ext.className = 'grabber-ext';
-      ext.textContent = res.ext;
+      ext.textContent = res.audioUrl ? `${res.ext}+A` : res.ext;
 
       if (res.sizeBytes && res.sizeBytes > 0) {
         const sz = document.createElement('span');
@@ -416,15 +459,43 @@ async function openGrabber(initialCategory: ResourceCategory | 'all' = 'all'): P
   const dedup = new Map<string, GrabbedResource>();
 
   // 1. Seed with live network-sniffed media streams captured for the active tab (with real sizes!).
-  for (const m of currentStatus?.sniffedMedia ?? []) {
-    dedup.set(m.url, {
+  const sniffedList = currentStatus?.sniffedMedia ?? [];
+  const pairedAudioUrls = new Set<string>();
+  const videoEntries: GrabbedResource[] = [];
+  for (const m of sniffedList) {
+    if (m.trackKind === 'audio') continue;
+    const pairedAudio =
+      m.trackKind === 'video' ? findMatchingAudioTrack(m, sniffedList) : null;
+    if (pairedAudio) {
+      pairedAudioUrls.add(pairedAudio.url);
+    }
+    videoEntries.push({
       url: m.url,
+      ...(pairedAudio ? { audioUrl: pairedAudio.url } : {}),
       filename: m.filename,
       ext: m.ext,
       category: 'video',
       sizeBytes: m.sizeBytes,
       source: 'network',
+      trackKind: m.trackKind,
     });
+  }
+  for (const v of videoEntries) {
+    dedup.set(v.url, v);
+  }
+  // Keep standalone audio tracks that were NOT already paired with a video stream.
+  for (const m of sniffedList) {
+    if (m.trackKind === 'audio' && !pairedAudioUrls.has(m.url)) {
+      dedup.set(m.url, {
+        url: m.url,
+        filename: m.filename,
+        ext: m.ext,
+        category: 'video',
+        sizeBytes: m.sizeBytes,
+        source: 'network',
+        trackKind: m.trackKind,
+      });
+    }
   }
 
   // 2. Supplement with DOM-scanned links/media from the active tab when accessible.
@@ -467,11 +538,18 @@ async function openGrabber(initialCategory: ResourceCategory | 'all' = 'all'): P
 
   grabbedAll = Array.from(dedup.values());
   activeCategory = initialCategory;
-  selectedUrls = new Set(
-    grabbedAll
-      .filter((r) => (initialCategory === 'video' ? r.category === 'video' : r.category !== 'image'))
-      .map((r) => r.url),
-  );
+  if (initialCategory === 'video') {
+    const best = pickBestSniffedMedia(currentStatus?.sniffedMedia ?? []);
+    if (best && dedup.has(best.url)) {
+      selectedUrls = new Set([best.url]);
+    } else {
+      selectedUrls = new Set(grabbedAll.filter((r) => r.category === 'video').slice(0, 1).map((r) => r.url));
+    }
+  } else {
+    selectedUrls = new Set(
+      grabbedAll.filter((r) => r.category !== 'image').map((r) => r.url),
+    );
+  }
   elMainView.classList.add('hidden');
   elGrabberView.classList.remove('hidden');
   renderGrabber();
@@ -551,6 +629,35 @@ btnOpenMedia.addEventListener('click', () => {
   void openGrabber('video');
 });
 
+btnDownloadVideo.addEventListener('click', () => {
+  void (async () => {
+    const sniffedVideos = (currentStatus?.sniffedMedia ?? []).filter(
+      (m) => m.trackKind !== 'audio',
+    );
+    if (sniffedVideos.length >= 2) {
+      await openGrabber('video');
+      return;
+    }
+
+    btnDownloadVideo.disabled = true;
+    try {
+      const res = await sendMsg<{ online: boolean; ok: boolean; errors?: string[] }>({
+        type: 'DOWNLOAD_CURRENT_VIDEO',
+      });
+      if (res.ok) {
+        showFeedback(t('notifySentTitle'));
+        await refreshStatus();
+      } else if (!res.online) {
+        showFeedback(t('notifyOfflineBody'), true);
+      } else {
+        showFeedback(res.errors?.[0] || 'Failed', true);
+      }
+    } finally {
+      btnDownloadVideo.disabled = false;
+    }
+  })();
+});
+
 btnLaunchApp.addEventListener('click', () => {
   void launchDesktopApp();
 });
@@ -574,10 +681,23 @@ btnGrabberDownload.addEventListener('click', () => {
   if (selectedUrls.size === 0) return;
   void (async () => {
     btnGrabberDownload.disabled = true;
-    const items = Array.from(selectedUrls).map((url) => ({
-      url,
-      referrer: grabbedPageUrl || undefined,
-    }));
+    const byUrl = new Map(grabbedAll.map((r) => [r.url, r]));
+    const items = Array.from(selectedUrls).map((url) => {
+      const meta = byUrl.get(url);
+      const extLower = (meta?.ext ?? '').toLowerCase();
+      const isPlaylist = extLower === 'm3u8' || extLower === 'mpd';
+      const media_mode =
+        meta?.source === 'network'
+          ? ((isPlaylist ? 'force_media' : 'force_http') as 'force_media' | 'force_http')
+          : undefined;
+      return {
+        url,
+        ...(meta?.audioUrl ? { audio_url: meta.audioUrl } : {}),
+        filename: meta?.filename || undefined,
+        referrer: grabbedPageUrl || undefined,
+        ...(media_mode ? { media_mode } : {}),
+      };
+    });
     const res = await sendMsg<{ online: boolean; ok: boolean; count: number }>({
       type: 'ADD_DOWNLOADS',
       items,

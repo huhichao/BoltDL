@@ -72,9 +72,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetDlgItem, GetMessageW,
-    GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, IsIconic, LoadCursorW, LoadIconW,
-    LoadImageW, MoveWindow, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
+    GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, KillTimer,
+    LoadCursorW, LoadIconW, LoadImageW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowTextW,
+    ShowWindow, TrackPopupMenu, TranslateMessage,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EN_KILLFOCUS, EN_SETFOCUS,
     ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, HICON, HMENU, HTCLIENT, IDC_ARROW,
     IDC_HAND, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MF_SEPARATOR, MF_STRING, MSG,
@@ -82,13 +83,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_COPYDATA,
     WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN,
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
 };
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_SHOW: u32 = WM_APP + 3;
+const TIMER_ANIM: usize = 1;
 
 const TRAY_ICON_ID: u32 = 1;
 /// Embedded `.ico` resource ID matching `set_icon_with_id(..., "1")` in `crates/desktop/build.rs`.
@@ -142,6 +144,7 @@ const CMD_CTX_OPEN: usize = 5001;
 const CMD_CTX_REVEAL: usize = 5002;
 const CMD_CTX_COPY_URL: usize = 5003;
 const CMD_CTX_UPDATE_URL: usize = 5004;
+const CMD_CTX_OPEN_IN_BROWSER: usize = 5005;
 const CMD_CTX_VIEW_ERROR: usize = 5006;
 const CMD_CTX_DELETE_RECORD: usize = 5007;
 const CMD_CTX_DELETE_FILE: usize = 5008;
@@ -445,6 +448,8 @@ struct WinAppState {
     edit_light_brush: HBRUSH,
     edit_dark_brush: HBRUSH,
     last_tray_tip: String,
+    anim_started: std::time::Instant,
+    anim_timer_on: bool,
 }
 
 thread_local! {
@@ -2321,6 +2326,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
             return;
         };
         let pal = Palette::for_theme(st.dark_mode);
+        let anim_ms = st.anim_started.elapsed().as_millis() as u64;
         let snap = &st.snapshot;
         let lang = snap.config.language;
         let s = tr(lang);
@@ -3081,21 +3087,37 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         canvas.fill_round_rect(track_r, bar_h as f32 * 0.5, pal.track_bg, None);
 
                         let ratio = task.progress_ratio();
-                        let fill_w = ((cw as f64) * ratio) as i32;
-                        if fill_w > 0 {
-                            let fill_col = match task.status {
-                                TaskStatus::Completed => pal.green,
-                                TaskStatus::Paused => pal.orange,
-                                TaskStatus::Failed(_) => pal.red,
-                                _ => pal.accent,
-                            };
+                        if task.is_indeterminate_progress() {
+                            let phase = ((anim_ms % 1400) as f64) / 1400.0;
+                            let seg_w = ((cw as f64) * 0.28).round().max(scale(28, dpi) as f64) as i32;
+                            let travel = (cw - seg_w).max(0);
+                            let t = if phase < 0.5 { phase * 2.0 } else { (1.0 - phase) * 2.0 };
+                            let eased = t * t * (3.0 - 2.0 * t);
+                            let sx = cx + ((travel as f64) * eased).round() as i32;
                             let fr = RECT {
-                                left: cx,
+                                left: sx,
                                 top: bar_y,
-                                right: cx + fill_w.max(scale(4, dpi)).min(cw),
+                                right: (sx + seg_w).min(cright),
                                 bottom: bar_y + bar_h,
                             };
-                            canvas.fill_round_rect(fr, bar_h as f32 * 0.5, fill_col, None);
+                            canvas.fill_round_rect(fr, bar_h as f32 * 0.5, pal.accent, None);
+                        } else {
+                            let fill_w = ((cw as f64) * ratio) as i32;
+                            if fill_w > 0 {
+                                let fill_col = match task.status {
+                                    TaskStatus::Completed => pal.green,
+                                    TaskStatus::Paused => pal.orange,
+                                    TaskStatus::Failed(_) => pal.red,
+                                    _ => pal.accent,
+                                };
+                                let fr = RECT {
+                                    left: cx,
+                                    top: bar_y,
+                                    right: cx + fill_w.max(scale(4, dpi)).min(cw),
+                                    bottom: bar_y + bar_h,
+                                };
+                                canvas.fill_round_rect(fr, bar_h as f32 * 0.5, fill_col, None);
+                            }
                         }
 
                         if show_seg {
@@ -4237,6 +4259,9 @@ unsafe fn show_card_context_menu(hwnd: HWND, task_id: TaskId) {
     if !matches!(task.status, TaskStatus::Completed) && !task.is_torrent() {
         add_item(CMD_CTX_UPDATE_URL, s.menu_update_url);
     }
+    if task.is_media() || (matches!(task.status, TaskStatus::Failed(_)) && !task.is_torrent()) {
+        add_item(CMD_CTX_OPEN_IN_BROWSER, s.menu_open_in_browser);
+    }
     if matches!(task.status, TaskStatus::Failed(_)) {
         add_item(CMD_CTX_VIEW_ERROR, s.menu_view_error);
     }
@@ -4265,6 +4290,11 @@ unsafe fn show_card_context_menu(hwnd: HWND, task_id: TaskId) {
         CMD_CTX_REVEAL => reveal_task_in_folder(&task),
         CMD_CTX_COPY_URL => write_clipboard_text(hwnd, &task.url),
         CMD_CTX_UPDATE_URL => open_update_url_overlay(hwnd, task_id),
+        CMD_CTX_OPEN_IN_BROWSER => {
+            if task.url.starts_with("http://") || task.url.starts_with("https://") {
+                open_url(&task.url);
+            }
+        }
         CMD_CTX_VIEW_ERROR => {
             if let TaskStatus::Failed(ref err) = task.status {
                 open_alert_overlay(
@@ -4569,25 +4599,72 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(1)
         }
         WM_APP_REFRESH => {
-            let new_tip = APP_STATE.with(|c| {
+            let (new_tip, need_anim, was_anim) = APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     st.snapshot = st.manager.snapshot();
+                    let need = st
+                        .snapshot
+                        .tasks
+                        .iter()
+                        .any(|t| t.is_indeterminate_progress());
+                    let was = st.anim_timer_on;
                     let tip = if st.snapshot.active_count > 0 {
                         format!("BoltDL · ↓ {}", format_speed(st.snapshot.total_speed_bps))
                     } else {
                         "BoltDL".to_string()
                     };
-                    if tip != st.last_tray_tip {
+                    let changed_tip = if tip != st.last_tray_tip {
                         st.last_tray_tip = tip.clone();
-                        return Some(tip);
-                    }
+                        Some(tip)
+                    } else {
+                        None
+                    };
+                    return (changed_tip, need, was);
                 }
-                None
+                (None, false, false)
             });
+            let visible = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+            let want_timer = need_anim && visible;
+            if want_timer && !was_anim {
+                let _ = SetTimer(Some(hwnd), TIMER_ANIM, 60, None);
+                APP_STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        st.anim_timer_on = true;
+                    }
+                });
+            } else if !want_timer && was_anim {
+                let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                APP_STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        st.anim_timer_on = false;
+                    }
+                });
+            }
             if let Some(tip) = new_tip {
                 update_tray_tooltip(hwnd, &tip);
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_ANIM {
+                let visible = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+                let need_anim = APP_STATE.with(|c| {
+                    c.borrow()
+                        .as_ref()
+                        .is_some_and(|st| st.snapshot.tasks.iter().any(|t| t.is_indeterminate_progress()))
+                });
+                if !visible || !need_anim {
+                    let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                    APP_STATE.with(|c| {
+                        if let Some(st) = c.borrow_mut().as_mut() {
+                            st.anim_timer_on = false;
+                        }
+                    });
+                } else {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
             LRESULT(0)
         }
         WM_APP_TRAY => {
@@ -4888,6 +4965,7 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), TIMER_ANIM);
             remove_tray_icon(hwnd);
             destroy_active_edits();
             APP_STATE.with(|c| {
@@ -5193,6 +5271,8 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
                 edit_light_brush,
                 edit_dark_brush,
                 last_tray_tip: "BoltDL".to_string(),
+                anim_started: std::time::Instant::now(),
+                anim_timer_on: false,
             });
         });
 

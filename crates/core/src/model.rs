@@ -17,6 +17,10 @@ pub enum CoreError {
         url: String,
         retry_after_secs: Option<u64>,
     },
+    HtmlResponse {
+        url: String,
+        content_type: String,
+    },
     DiskFull {
         available: u64,
         required: u64,
@@ -34,7 +38,8 @@ impl CoreError {
             Self::HttpStatus {
                 status: 400 | 401 | 403 | 404 | 405 | 407 | 410 | 451,
                 ..
-            } | Self::DiskFull { .. }
+            } | Self::HtmlResponse { .. }
+                | Self::DiskFull { .. }
                 | Self::InvalidUrl(_)
         )
     }
@@ -58,6 +63,51 @@ impl CoreError {
             _ => None,
         }
     }
+
+    pub fn display_localized(&self, lang: Language) -> String {
+        if matches!(lang, Language::EnUs) {
+            return self.to_string();
+        }
+        match self {
+            Self::InvalidUrl(msg) => format!("链接无效：{msg}"),
+            Self::Io(err) => format!("磁盘读写失败：{err}"),
+            Self::Http(err) => {
+                if err.is_timeout() {
+                    "网络连接超时，请检查网络或代理设置后重试".to_string()
+                } else if err.is_connect() {
+                    "无法连接到服务器，请检查网络或代理设置".to_string()
+                } else {
+                    format!("网络请求失败：{err}")
+                }
+            }
+            Self::HttpStatus { status, url, .. } => match *status {
+                401 | 403 => format!("服务器拒绝访问（HTTP {status}），可能需要登录态或链接已失效"),
+                404 => "文件不存在或链接已失效（HTTP 404）".to_string(),
+                429 => "请求过于频繁被限流（HTTP 429），请稍后重试".to_string(),
+                _ => format!("服务器返回错误 HTTP {status}（{url}）"),
+            },
+            Self::HtmlResponse { content_type, .. } => format!(
+                "服务器返回了网页（{content_type}）而非文件（可能是防盗链、需要登录或链接已过期）"
+            ),
+            Self::DiskFull {
+                available,
+                required,
+            } => format!(
+                "磁盘空间不足：需要 {}，当前仅剩 {}",
+                format_bytes_raw(*required),
+                format_bytes_raw(*available)
+            ),
+            Self::Protocol(msg) => {
+                if msg.chars().any(|c| !c.is_ascii()) {
+                    msg.clone()
+                } else {
+                    format!("协议错误：{msg}")
+                }
+            }
+            Self::NotFound(id) => format!("任务 #{id} 不存在"),
+            Self::State(msg) => format!("状态异常：{msg}"),
+        }
+    }
 }
 
 impl fmt::Display for CoreError {
@@ -68,6 +118,12 @@ impl fmt::Display for CoreError {
             Self::Http(err) => write!(f, "HTTP error: {err}"),
             Self::HttpStatus { status, url, .. } => {
                 write!(f, "HTTP {status} ({url})")
+            }
+            Self::HtmlResponse { content_type, .. } => {
+                write!(
+                    f,
+                    "Server returned a webpage ({content_type}) instead of a file (likely hotlink protection, login required, or expired link)"
+                )
             }
             Self::DiskFull {
                 available,
@@ -153,6 +209,62 @@ pub enum TaskKind {
     #[default]
     Http,
     Torrent,
+    Media,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaMode {
+    #[default]
+    Auto,
+    ForceHttp,
+    ForceMedia,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MediaPhase {
+    #[default]
+    None,
+    InstallingTools,
+    Probing,
+    Downloading,
+    Merging,
+}
+
+/// Ephemeral cookie item passed transiently from the browser extension for a single media task.
+/// Strictly in-memory: never serialized to `state.json` or persisted to disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EphemeralCookie {
+    pub domain: String,
+    #[serde(default)]
+    pub host_only: bool,
+    #[serde(default = "default_cookie_path")]
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub http_only: bool,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    pub expiration_date: Option<u64>,
+    pub name: String,
+    pub value: String,
+}
+
+fn deserialize_opt_u64_lenient<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f > 0.0).map(|f| f as u64)),
+        _ => None,
+    })
+}
+
+fn default_cookie_path() -> String {
+    "/".to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -170,6 +282,8 @@ pub struct DownloadTask {
     #[serde(default)]
     pub kind: TaskKind,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
     pub final_url: Option<String>,
     pub filename: String,
     #[serde(default)]
@@ -194,6 +308,16 @@ pub struct DownloadTask {
     pub peers_seen: usize,
     #[serde(skip)]
     pub bt_phase: BtPhase,
+    #[serde(skip)]
+    pub media_phase: MediaPhase,
+    #[serde(default)]
+    pub media_format: Option<String>,
+    #[serde(default)]
+    pub allow_html: bool,
+    #[serde(skip)]
+    pub media_progress_pct: Option<f64>,
+    #[serde(skip)]
+    pub status_detail: Option<String>,
     pub status: TaskStatus,
     pub segments: Vec<SegmentProgress>,
     #[serde(skip)]
@@ -210,24 +334,55 @@ impl DownloadTask {
         matches!(self.kind, TaskKind::Torrent)
     }
 
+    pub fn is_media(&self) -> bool {
+        matches!(self.kind, TaskKind::Media)
+    }
+
     pub fn progress_ratio(&self) -> f64 {
+        if matches!(self.status, TaskStatus::Completed) {
+            return 1.0;
+        }
+        if let Some(pct) = self.media_progress_pct {
+            return (pct / 100.0).clamp(0.0, 1.0);
+        }
         match self.total_size {
             Some(total) if total > 0 => {
                 (self.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0)
             }
-            _ => {
-                if matches!(self.status, TaskStatus::Completed) {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
+            _ => 0.0,
         }
+    }
+
+    /// Returns `true` when the task is actively working (probing, installing, extracting,
+    /// or downloading an unknown-size stream) and does not yet have a measurable non-zero ratio.
+    pub fn is_indeterminate_progress(&self) -> bool {
+        if matches!(self.status, TaskStatus::Probing) {
+            return self.progress_ratio() <= 0.0;
+        }
+        if matches!(self.status, TaskStatus::Downloading) {
+            if self.is_media() && matches!(self.media_phase, MediaPhase::Merging) {
+                return true;
+            }
+            let has_pct = self.media_progress_pct.is_some_and(|p| p > 0.0);
+            let has_size = self.total_size.is_some_and(|t| t > 0);
+            return !has_pct && !has_size;
+        }
+        false
     }
 
     pub fn extension_badge(&self) -> String {
         if self.is_torrent() {
             return "BT".to_string();
+        }
+        if self.is_media() {
+            let lower = self.url.to_ascii_lowercase();
+            if lower.contains(".m3u8") {
+                return "HLS".to_string();
+            }
+            if lower.contains(".mpd") {
+                return "DASH".to_string();
+            }
+            return "VIDEO".to_string();
         }
         self.filename
             .rsplit('.')
@@ -286,6 +441,24 @@ pub struct AppConfig {
     /// Whether the user has opened the browser extension install guide at least once.
     #[serde(default)]
     pub ext_guide_seen: bool,
+    /// Optional HuggingFace Access Token (`hf_...`) for higher rate limits & gated repos.
+    #[serde(default)]
+    pub hf_token: Option<String>,
+    /// Max parallel connections for anonymous HuggingFace downloads (0 = unlimited).
+    #[serde(default = "default_hf_anon_max_connections")]
+    pub hf_anon_max_connections: usize,
+    /// Prefer system PATH `yt-dlp` / `ffmpeg` / `deno` before downloading managed copies.
+    #[serde(default = "default_prefer_system_media_tools")]
+    pub prefer_system_media_tools: bool,
+    /// Ask for video quality before downloading video-site links (when false, downloads best).
+    #[serde(default = "default_ask_video_quality")]
+    pub ask_video_quality: bool,
+    /// Optional GitHub mirror prefix for on-demand media tools (e.g. `https://ghproxy.net/`).
+    #[serde(default)]
+    pub media_tools_mirror_url: Option<String>,
+    /// Last unix timestamp (secs) when yt-dlp auto-update was checked.
+    #[serde(default)]
+    pub media_tools_last_check: u64,
 }
 
 fn default_min_split_bytes() -> u64 {
@@ -300,6 +473,18 @@ pub const DEFAULT_BROWSER_BRIDGE_PORT: u16 = 16789;
 
 fn default_browser_bridge_port() -> u16 {
     DEFAULT_BROWSER_BRIDGE_PORT
+}
+
+fn default_hf_anon_max_connections() -> usize {
+    4
+}
+
+fn default_prefer_system_media_tools() -> bool {
+    true
+}
+
+fn default_ask_video_quality() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -318,27 +503,47 @@ impl Default for AppConfig {
             browser_bridge_port: default_browser_bridge_port(),
             browser_bridge_token: None,
             ext_guide_seen: false,
+            hf_token: None,
+            hf_anon_max_connections: default_hf_anon_max_connections(),
+            prefer_system_media_tools: default_prefer_system_media_tools(),
+            ask_video_quality: default_ask_video_quality(),
+            media_tools_mirror_url: None,
+            media_tools_last_check: 0,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DownloadRequest {
     pub url: String,
+    pub audio_url: Option<String>,
     pub save_dir: Option<PathBuf>,
     pub filename: Option<String>,
     pub connections: Option<usize>,
     pub headers: Vec<(String, String)>,
+    pub media_mode: MediaMode,
+    pub format_selector: Option<String>,
+    pub allow_html: bool,
+    pub ephemeral_cookies: Vec<EphemeralCookie>,
+    pub cookies_file: Option<PathBuf>,
+    pub info_json_path: Option<PathBuf>,
 }
 
 impl DownloadRequest {
     pub fn new(url: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            audio_url: None,
             save_dir: None,
             filename: None,
             connections: None,
             headers: Vec::new(),
+            media_mode: MediaMode::Auto,
+            format_selector: None,
+            allow_html: false,
+            ephemeral_cookies: Vec::new(),
+            cookies_file: None,
+            info_json_path: None,
         }
     }
 }

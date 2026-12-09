@@ -18,7 +18,14 @@ import {
   resolveDownloadFileSize,
   shouldInterceptDownload,
 } from '../lib/interceptor';
-import { detectSniffedMedia } from '../lib/media';
+import {
+  cleanPageTitle,
+  detectSniffedMedia,
+  findMatchingAudioTrack,
+  isStreamOrVideoUrl,
+  normalizeVideoPageUrl,
+  pickBestSniffedMedia,
+} from '../lib/media';
 import {
   clearTabMedia,
   getSettings,
@@ -30,6 +37,7 @@ import {
 } from '../lib/storage';
 import type {
   DownloadItemPayload,
+  EphemeralCookiePayload,
   PendingWakeupInfo,
   PopupStatusResponse,
   RuntimeMessage,
@@ -165,6 +173,38 @@ function lookupRequestMeta(url: string, fallbackUrl?: string): RequestMeta | und
   const now = Date.now();
   pruneRequestCache(now);
   return recentRequests.get(url) ?? (fallbackUrl ? recentRequests.get(fallbackUrl) : undefined);
+}
+
+async function collectEphemeralCookies(
+  url: string,
+  incognito = false,
+  explicitCookieStoreId?: string,
+): Promise<EphemeralCookiePayload[]> {
+  try {
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+      return [];
+    }
+    let storeId = explicitCookieStoreId;
+    if (!storeId && incognito && browser.cookies?.getAllCookieStores) {
+      const stores = await browser.cookies.getAllCookieStores();
+      storeId = pickIncognitoCookieStoreId(stores);
+      if (!storeId) return [];
+    }
+    const cookies = await browser.cookies.getAll(storeId ? { url, storeId } : { url });
+    if (!cookies || cookies.length === 0) return [];
+    return cookies.map((c) => ({
+      domain: c.domain,
+      host_only: Boolean(c.hostOnly),
+      path: c.path || '/',
+      secure: Boolean(c.secure),
+      http_only: Boolean(c.httpOnly),
+      expiration_date: typeof c.expirationDate === 'number' ? c.expirationDate : null,
+      name: c.name,
+      value: c.value,
+    }));
+  } catch {
+    return [];
+  }
 }
 
 async function resolveCookieHeader(
@@ -304,9 +344,22 @@ async function pushItemsToBolt(
             options.incognito ?? false,
             options.cookieStoreId,
           );
+    const needsMediaCookies =
+      item.media_mode === 'force_media' || isStreamOrVideoUrl(item.url);
+    const cookies =
+      item.cookies && item.cookies.length > 0
+        ? item.cookies
+        : needsMediaCookies
+          ? await collectEphemeralCookies(
+              item.referrer || item.url,
+              options.incognito ?? false,
+              options.cookieStoreId,
+            )
+          : undefined;
     enriched.push({
       ...item,
       headers,
+      ...(cookies && cookies.length > 0 ? { cookies } : {}),
     });
   }
 
@@ -474,24 +527,120 @@ async function tryInterceptDownloadItem(
   return true;
 }
 
-async function getActiveTabInfo(): Promise<{ tabId: number; host: string | null }> {
+interface ActiveDomVideoInfo {
+  hasVideo: boolean;
+  directUrl: string | null;
+  caption: string | null;
+}
+
+async function inspectActiveTabVideo(tabId: number): Promise<ActiveDomVideoInfo | null> {
+  if (tabId < 0 || !browser.scripting?.executeScript) return null;
+  try {
+    const injected = await browser.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 720;
+        const videos = Array.from(document.querySelectorAll('video'));
+        let bestVideo: HTMLVideoElement | null = null;
+        let bestScore = -1;
+
+        for (const v of videos) {
+          const rect = v.getBoundingClientRect();
+          const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+          const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+          const area = visW * visH;
+          if (area <= 0) continue;
+          const playingBonus = !v.paused && !v.ended && v.readyState >= 2 ? 10_000_000 : 0;
+          const hasSrcBonus = v.currentSrc || v.src ? 100_000 : 0;
+          const score = playingBonus + hasSrcBonus + area;
+          if (score > bestScore) {
+            bestScore = score;
+            bestVideo = v;
+          }
+        }
+
+        let directUrl: string | null = null;
+        let caption: string | null = null;
+
+        if (bestVideo) {
+          const candSrc =
+            bestVideo.currentSrc ||
+            bestVideo.src ||
+            bestVideo.querySelector('source[src]')?.getAttribute('src') ||
+            '';
+          if (candSrc.startsWith('http://') || candSrc.startsWith('https://')) {
+            directUrl = candSrc;
+          }
+
+          // Walk up a few ancestors around the active video to locate a nearby heading/caption.
+          let node: HTMLElement | null = bestVideo.parentElement;
+          for (let depth = 0; depth < 8 && node; depth += 1) {
+            if (!caption) {
+              const desc = node.querySelector<HTMLElement>(
+                '[data-e2e="video-desc"], [data-e2e="browse-video-desc"], [data-e2e="video-title"], h1, h2',
+              );
+              const txt = desc?.innerText?.trim();
+              if (txt && txt.length >= 2) {
+                caption = txt.replace(/\s+/g, ' ').slice(0, 100);
+              }
+            }
+            node = node.parentElement;
+          }
+          if (!caption) {
+            const label =
+              bestVideo.getAttribute('title')?.trim() ||
+              bestVideo.getAttribute('aria-label')?.trim() ||
+              document.querySelector('meta[property="og:title"]')?.getAttribute('content')?.trim() ||
+              '';
+            if (label.length >= 2) {
+              caption = label.replace(/\s+/g, ' ').slice(0, 100);
+            }
+          }
+        }
+
+        return { hasVideo: videos.length > 0, directUrl, caption };
+      },
+    });
+    return (injected?.[0]?.result as ActiveDomVideoInfo | undefined) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function getActiveTabInfo(): Promise<{
+  tabId: number;
+  host: string | null;
+  url: string | null;
+  title: string | null;
+  incognito: boolean;
+  cookieStoreId?: string;
+}> {
   try {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
     return {
       tabId: tab?.id ?? -1,
       host: extractHostname(tab?.url),
+      url: tab?.url ?? null,
+      title: tab?.title ?? null,
+      incognito: Boolean(tab?.incognito),
+      cookieStoreId: (tab as { cookieStoreId?: string } | undefined)?.cookieStoreId,
     };
   } catch {
-    return { tabId: -1, host: null };
+    return { tabId: -1, host: null, url: null, title: null, incognito: false };
   }
 }
 
 async function handleGetStatus(): Promise<PopupStatusResponse> {
   const [settings, tabInfo] = await Promise.all([getSettings(), getActiveTabInfo()]);
-  const [discovered, sniffedMedia] = await Promise.all([
+  const [discovered, sniffedMedia, domInfo] = await Promise.all([
     discoverBridge(settings.port, settings.token),
     getTabMedia(tabInfo.tabId),
+    tabInfo.url && isSupportedDownloadUrl(tabInfo.url)
+      ? inspectActiveTabVideo(tabInfo.tabId)
+      : Promise.resolve(null),
   ]);
+  const isCurrentVideoPage = Boolean(domInfo?.hasVideo || sniffedMedia.length > 0);
   if (!discovered) {
     return {
       online: false,
@@ -501,6 +650,9 @@ async function handleGetStatus(): Promise<PopupStatusResponse> {
       settings,
       activePort: null,
       currentHost: tabInfo.host,
+      currentTabUrl: tabInfo.url,
+      currentTabTitle: tabInfo.title,
+      isCurrentVideoPage,
       sniffedMedia,
     };
   }
@@ -514,6 +666,9 @@ async function handleGetStatus(): Promise<PopupStatusResponse> {
       settings,
       activePort: discovered.port,
       currentHost: tabInfo.host,
+      currentTabUrl: tabInfo.url,
+      currentTabTitle: tabInfo.title,
+      isCurrentVideoPage,
       sniffedMedia,
     };
   }
@@ -527,6 +682,9 @@ async function handleGetStatus(): Promise<PopupStatusResponse> {
     settings,
     activePort: discovered.port,
     currentHost: tabInfo.host,
+    currentTabUrl: tabInfo.url,
+    currentTabTitle: tabInfo.title,
+    isCurrentVideoPage,
     sniffedMedia,
   };
 }
@@ -690,6 +848,85 @@ export default defineBackground(() => {
               notifyOnOffline: true,
               incognito: Boolean(tab?.incognito),
               cookieStoreId,
+            });
+            sendResponse(res);
+            return;
+          }
+          case 'DOWNLOAD_CURRENT_VIDEO': {
+            const tabInfo = await getActiveTabInfo();
+            if (!tabInfo.url || !isSupportedDownloadUrl(tabInfo.url)) {
+              sendResponse({ online: true, ok: false, count: 0, errors: ['No valid page URL'] });
+              return;
+            }
+            const normalizedUrl = normalizeVideoPageUrl(tabInfo.url);
+            const [domInfo, sniffed] = await Promise.all([
+              inspectActiveTabVideo(tabInfo.tabId),
+              getTabMedia(tabInfo.tabId),
+            ]);
+            const bestSniffed = pickBestSniffedMedia(sniffed);
+            const titleCandidate = domInfo?.caption
+              ? cleanPageTitle(domInfo.caption)
+              : cleanPageTitle(tabInfo.title);
+
+            let targetItem: DownloadItemPayload | null = null;
+            if (domInfo?.directUrl && isSupportedDownloadUrl(domInfo.directUrl)) {
+              const lowerPath = domInfo.directUrl.split(/[?#]/)[0].toLowerCase();
+              const isPlaylist = lowerPath.endsWith('.m3u8') || lowerPath.endsWith('.mpd');
+              const ext = isPlaylist ? (lowerPath.endsWith('.mpd') ? 'mpd' : 'm3u8') : 'mp4';
+              const pairedAudio = !isPlaylist
+                ? findMatchingAudioTrack(
+                    {
+                      url: domInfo.directUrl,
+                      ext,
+                      contentType: 'video/mp4',
+                      capturedAt: Date.now(),
+                    },
+                    sniffed,
+                  )
+                : null;
+              targetItem = {
+                url: domInfo.directUrl,
+                ...(pairedAudio && isSupportedDownloadUrl(pairedAudio.url)
+                  ? { audio_url: pairedAudio.url }
+                  : {}),
+                filename: titleCandidate ? `${titleCandidate}.${ext}` : undefined,
+                referrer: tabInfo.url,
+                media_mode: isPlaylist ? 'force_media' : 'force_http',
+              };
+            } else if (bestSniffed && isSupportedDownloadUrl(bestSniffed.url)) {
+              const extLower = bestSniffed.ext.toLowerCase();
+              const isPlaylist = extLower === 'm3u8' || extLower === 'mpd';
+              const ext = isPlaylist ? extLower : extLower || 'mp4';
+              const pairedAudio = !isPlaylist
+                ? findMatchingAudioTrack(bestSniffed, sniffed)
+                : null;
+              targetItem = {
+                url: bestSniffed.url,
+                ...(pairedAudio && isSupportedDownloadUrl(pairedAudio.url)
+                  ? { audio_url: pairedAudio.url }
+                  : {}),
+                filename: titleCandidate
+                  ? `${titleCandidate}.${ext}`
+                  : bestSniffed.filename || undefined,
+                referrer: tabInfo.url,
+                media_mode: isPlaylist ? 'force_media' : 'force_http',
+              };
+            } else {
+              // MSE/segmented player without a standalone direct file URL -> delegate page URL
+              // with live ephemeral session cookies to the generic media engine (`yt-dlp`).
+              const cleanTitle = cleanPageTitle(tabInfo.title);
+              targetItem = {
+                url: normalizedUrl,
+                filename: cleanTitle ? `${cleanTitle}.mp4` : undefined,
+                referrer: tabInfo.url,
+                media_mode: 'force_media',
+              };
+            }
+
+            const res = await pushItemsToBolt([targetItem], {
+              notifyOnOffline: true,
+              incognito: tabInfo.incognito,
+              cookieStoreId: tabInfo.cookieStoreId,
             });
             sendResponse(res);
             return;

@@ -191,6 +191,18 @@ BoltDL/
 
 ---
 
+## Disclaimer
+
+BoltDL is a general-purpose, open-source download manager and transfer utility provided for legitimate personal, technical, and educational use. By downloading, installing, or using BoltDL (including the desktop app, CLI, and companion browser extension), you agree to the following:
+
+- **Neutral Tool & Lawful Use**: BoltDL does not host, index, proxy, cache, or distribute any third-party content, nor is it intended to bypass DRM, paywalls, or access controls. You must comply with applicable laws, copyright regulations, and the Terms of Service of any website or platform you access, and only download content you own, are authorized to use, or that is legally permissible.
+- **User Responsibility**: You are solely responsible for the URLs, torrents, media streams, and files you download or share, as well as any resulting legal liability, copyright claims, IP rate-limiting, or account restrictions.
+- **No Third-Party Affiliation**: BoltDL is an independent project and is not affiliated with, endorsed by, or sponsored by any third-party website, media platform, or protocol provider. Optional external tools (such as `yt-dlp`, `ffmpeg`, and `deno`) are independent third-party projects governed by their own licenses and terms.
+- **Local Processing & Free Distribution**: All download tasks, browser cookies, request headers, and tokens are processed locally on your device. BoltDL is **100% free and open source** via this official GitHub repository — please beware of unauthorized repackaged builds or paid resellers.
+- **Provided "As Is"**: In accordance with the [MIT License](./LICENSE), this software is provided **"AS IS"**, without warranty of any kind. The author and contributors shall not be liable for any direct or indirect damages, data loss, or service interruptions arising from the use or inability to use this software.
+
+---
+
 ## Author
 
 - **[@huhichao](https://github.com/huhichao)**

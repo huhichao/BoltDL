@@ -1184,17 +1184,34 @@ define_class!(
                 draw_rounded_rect(track_rect, 2.75, Some(&track_bg), None);
 
                 let ratio = task.progress_ratio();
-                let fill_w = (content_w * ratio).max(if ratio > 0.0 { 4.0 } else { 0.0 });
-                if fill_w > 0.0 {
-                    let fill_col = match task.status {
-                        TaskStatus::Completed => NSColor::systemGreenColor(),
-                        TaskStatus::Paused => NSColor::systemOrangeColor(),
-                        TaskStatus::Failed(_) => NSColor::systemRedColor(),
-                        _ => accent_blue(),
-                    };
-                    let fill_rect =
-                        CGRect::new(CGPoint::new(content_x, bar_y), CGSize::new(fill_w, bar_h));
-                    draw_rounded_rect(fill_rect, 2.75, Some(&fill_col), None);
+                if task.is_indeterminate_progress() {
+                    let anim_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let phase = ((anim_ms % 1400) as f64) / 1400.0;
+                    let seg_w = (content_w * 0.28).max(28.0);
+                    let travel = (content_w - seg_w).max(0.0);
+                    let t = if phase < 0.5 { phase * 2.0 } else { (1.0 - phase) * 2.0 };
+                    let eased = t * t * (3.0 - 2.0 * t);
+                    let fill_rect = CGRect::new(
+                        CGPoint::new(content_x + travel * eased, bar_y),
+                        CGSize::new(seg_w.min(content_w), bar_h),
+                    );
+                    draw_rounded_rect(fill_rect, 2.75, Some(&accent_blue()), None);
+                } else {
+                    let fill_w = (content_w * ratio).max(if ratio > 0.0 { 4.0 } else { 0.0 });
+                    if fill_w > 0.0 {
+                        let fill_col = match task.status {
+                            TaskStatus::Completed => NSColor::systemGreenColor(),
+                            TaskStatus::Paused => NSColor::systemOrangeColor(),
+                            TaskStatus::Failed(_) => NSColor::systemRedColor(),
+                            _ => accent_blue(),
+                        };
+                        let fill_rect =
+                            CGRect::new(CGPoint::new(content_x, bar_y), CGSize::new(fill_w, bar_h));
+                        draw_rounded_rect(fill_rect, 2.75, Some(&fill_col), None);
+                    }
                 }
 
                 if show_segments {
@@ -1438,6 +1455,19 @@ define_class!(
                         menu.addItem(&upd);
                     }
 
+                    if task.is_media()
+                        || (matches!(task.status, TaskStatus::Failed(_)) && !task.is_torrent())
+                    {
+                        let open_web = NSMenuItem::initWithTitle_action_keyEquivalent(
+                            mtm.alloc(),
+                            &ns_str(s.menu_open_in_browser),
+                            Some(sel!(onCtxOpenInBrowser:)),
+                            &ns_str(""),
+                        );
+                        open_web.setTarget(Some(target));
+                        menu.addItem(&open_web);
+                    }
+
                     if matches!(task.status, TaskStatus::Failed(_)) {
                         let err_item = NSMenuItem::initWithTitle_action_keyEquivalent(
                             mtm.alloc(),
@@ -1570,6 +1600,10 @@ struct SettingsModalHandles {
     concurrent_field: Retained<NSTextField>,
     speed_field: Retained<NSTextField>,
     proxy_field: Retained<NSTextField>,
+    hf_token_field: Retained<NSTextField>,
+    hf_cap_field: Retained<NSTextField>,
+    media_status_label: Retained<NSTextField>,
+    media_tools_btn: Retained<NSButton>,
     bridge_enable_btn: Retained<NSButton>,
     bridge_port_field: Retained<NSTextField>,
     theme_system_btn: Retained<NSButton>,
@@ -2006,6 +2040,43 @@ define_class!(
             }
         }
 
+        #[unsafe(method(onCtxOpenInBrowser:))]
+        fn on_ctx_open_in_browser(&self, _sender: Option<&AnyObject>) {
+            let Some(shared) = self.ivars().shared.get() else {
+                return;
+            };
+            let Some(id) = shared.context_task_id.get() else {
+                return;
+            };
+            if let Some(task) = shared.manager.get_task(id) {
+                if task.url.starts_with("http://") || task.url.starts_with("https://") {
+                    open_url(&task.url);
+                }
+            }
+        }
+
+        #[unsafe(method(onSettingsInstallMediaTools:))]
+        fn on_settings_install_media_tools(&self, _sender: Option<&AnyObject>) {
+            let Some(shared) = self.ivars().shared.get() else {
+                return;
+            };
+            if shared.manager.media_tools_install_state().installing {
+                return;
+            }
+            let cfg = shared.manager.config();
+            let s = tr(cfg.language);
+            let force_update = shared.manager.media_tools_status().is_ready();
+            if let Some(h) = self.ivars().settings_panel.borrow().as_ref() {
+                h.media_status_label
+                    .setStringValue(&ns_str(s.status_installing_tools));
+                h.media_tools_btn.setEnabled(false);
+            }
+            let mgr = shared.manager.clone();
+            mgr.runtime_handle().spawn(async move {
+                let _ = mgr.install_media_tools_async(force_update).await;
+            });
+        }
+
         #[unsafe(method(onCtxViewError:))]
         fn on_ctx_view_error(&self, _sender: Option<&AnyObject>) {
             let Some(shared) = self.ivars().shared.get() else {
@@ -2238,6 +2309,15 @@ define_class!(
                 } else {
                     Some(proxy.trim().to_string())
                 };
+                let hf_tok = h.hf_token_field.stringValue().to_string();
+                cfg.hf_token = if hf_tok.trim().is_empty() {
+                    None
+                } else {
+                    Some(hf_tok.trim().to_string())
+                };
+                if let Ok(cap) = h.hf_cap_field.stringValue().to_string().trim().parse::<usize>() {
+                    cfg.hf_anon_max_connections = cap.min(32);
+                }
                 cfg.browser_bridge_enabled = h.bridge_enable_btn.state() == NSControlStateValueOn;
                 if let Ok(p) = h.bridge_port_field.stringValue().to_string().trim().parse::<u16>() {
                     if p >= 1024 {
@@ -2721,12 +2801,61 @@ impl AppDelegate {
         }
     }
 
+    fn update_settings_media_status(&self) {
+        let Some(shared) = self.ivars().shared.get() else {
+            return;
+        };
+        let panel_ref = self.ivars().settings_panel.borrow();
+        let Some(h) = panel_ref.as_ref() else {
+            return;
+        };
+        let cfg = shared.manager.config();
+        let s = tr(cfg.language);
+        let ist = shared.manager.media_tools_install_state();
+        if ist.installing {
+            let text = if ist.speed_bps > 0 {
+                format!(
+                    "{} {}% · {}",
+                    s.status_installing_tools,
+                    ist.percent,
+                    format_speed(ist.speed_bps)
+                )
+            } else if ist.percent > 1 {
+                format!("{} {}%", s.status_installing_tools, ist.percent)
+            } else {
+                s.status_installing_tools.to_string()
+            };
+            h.media_status_label.setStringValue(&ns_str(&text));
+            h.media_tools_btn.setEnabled(false);
+        } else {
+            let tools_ready = shared.manager.media_tools_status().is_ready();
+            h.media_tools_btn.setEnabled(true);
+            h.media_tools_btn.setTitle(&ns_str(if tools_ready {
+                s.btn_update_media_tools
+            } else {
+                s.btn_install_media_tools
+            }));
+            if tools_ready {
+                h.media_status_label
+                    .setStringValue(&ns_str(s.media_tools_ready));
+            } else if let Some(ref err) = ist.last_error {
+                let short: String = err.chars().take(64).collect();
+                h.media_status_label
+                    .setStringValue(&ns_str(&format!("✗ {short}")));
+            } else {
+                h.media_status_label
+                    .setStringValue(&ns_str(s.media_tools_missing));
+            }
+        }
+    }
+
     fn redraw_all(&self) {
         if let Some(shared) = self.ivars().shared.get() {
             let mtm = MainThreadMarker::from(self);
             let snap = shared.cached_snapshot.borrow();
             self.update_status_bar(mtm, &snap);
         }
+        self.update_settings_media_status();
 
         // Skip view rasterization work while window is hidden in menu bar!
         if let Some(win) = self.ivars().window.get() {
@@ -2938,7 +3067,7 @@ impl AppDelegate {
         let s = tr(cfg.language);
 
         let panel_w = 460.0;
-        let panel_h = 558.0;
+        let panel_h = 678.0;
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
@@ -2963,10 +3092,10 @@ impl AppDelegate {
             content.addSubview(&lbl);
         };
 
-        add_label(s.label_save_dir, 20.0, 518.0, panel_w - 40.0);
+        add_label(s.label_save_dir, 20.0, 638.0, panel_w - 40.0);
         let dir_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 488.0), CGSize::new(panel_w - 130.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 608.0), CGSize::new(panel_w - 130.0, 24.0)),
         );
         dir_field.setStringValue(&ns_str(&cfg.default_dir.to_string_lossy()));
         content.addSubview(&dir_field);
@@ -2980,46 +3109,105 @@ impl AppDelegate {
             )
         };
         browse_btn.setFrame(CGRect::new(
-            CGPoint::new(panel_w - 102.0, 484.0),
+            CGPoint::new(panel_w - 102.0, 604.0),
             CGSize::new(82.0, 32.0),
         ));
         browse_btn.setBezelStyle(NSBezelStyle::Push);
         content.addSubview(&browse_btn);
 
-        add_label(s.label_threads, 20.0, 456.0, 200.0);
+        add_label(s.label_threads, 20.0, 576.0, 200.0);
         let threads_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 426.0), CGSize::new(195.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 546.0), CGSize::new(195.0, 24.0)),
         );
         threads_field.setStringValue(&ns_str(&cfg.default_connections.to_string()));
         content.addSubview(&threads_field);
 
-        add_label(s.label_max_concurrent, 235.0, 456.0, 205.0);
+        add_label(s.label_max_concurrent, 235.0, 576.0, 205.0);
         let concurrent_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(235.0, 426.0), CGSize::new(205.0, 24.0)),
+            CGRect::new(CGPoint::new(235.0, 546.0), CGSize::new(205.0, 24.0)),
         );
         concurrent_field.setStringValue(&ns_str(&cfg.max_concurrent_tasks.to_string()));
         content.addSubview(&concurrent_field);
 
-        add_label(s.label_speed_limit, 20.0, 394.0, panel_w - 40.0);
+        add_label(s.label_speed_limit, 20.0, 514.0, panel_w - 40.0);
         let speed_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 364.0), CGSize::new(panel_w - 40.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 484.0), CGSize::new(panel_w - 40.0, 24.0)),
         );
         speed_field.setStringValue(&ns_str(&(cfg.speed_limit_bps / 1024).to_string()));
         content.addSubview(&speed_field);
 
-        add_label(s.label_proxy, 20.0, 334.0, panel_w - 40.0);
+        add_label(s.label_proxy, 20.0, 454.0, panel_w - 40.0);
         let proxy_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 304.0), CGSize::new(panel_w - 40.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 424.0), CGSize::new(panel_w - 40.0, 24.0)),
         );
         proxy_field.setPlaceholderString(Some(&ns_str(s.placeholder_proxy)));
         if let Some(p) = &cfg.proxy_url {
             proxy_field.setStringValue(&ns_str(p));
         }
         content.addSubview(&proxy_field);
+
+        add_label(s.label_hf_token, 20.0, 394.0, 300.0);
+        let hf_token_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            CGRect::new(CGPoint::new(20.0, 364.0), CGSize::new(300.0, 24.0)),
+        );
+        hf_token_field.setPlaceholderString(Some(&ns_str(s.placeholder_hf_token)));
+        if let Some(tok) = &cfg.hf_token {
+            hf_token_field.setStringValue(&ns_str(tok));
+        }
+        content.addSubview(&hf_token_field);
+
+        add_label("HF Cap", 332.0, 394.0, 108.0);
+        let hf_cap_field = NSTextField::initWithFrame(
+            mtm.alloc(),
+            CGRect::new(CGPoint::new(332.0, 364.0), CGSize::new(108.0, 24.0)),
+        );
+        hf_cap_field.setStringValue(&ns_str(&cfg.hf_anon_max_connections.to_string()));
+        content.addSubview(&hf_cap_field);
+
+        add_label(s.label_media_tools, 20.0, 334.0, panel_w - 40.0);
+        let tools_ready = shared.manager.media_tools_status().is_ready();
+        let media_status_label = NSTextField::labelWithString(
+            &ns_str(if tools_ready {
+                s.media_tools_ready
+            } else {
+                s.media_tools_missing
+            }),
+            mtm,
+        );
+        media_status_label.setFrame(CGRect::new(
+            CGPoint::new(20.0, 306.0),
+            CGSize::new(280.0, 18.0),
+        ));
+        media_status_label.setFont(Some(&NSFont::systemFontOfSize_weight(
+            11.5,
+            unsafe { NSFontWeightRegular },
+        )));
+        media_status_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        content.addSubview(&media_status_label);
+
+        let media_tools_btn = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &ns_str(if tools_ready {
+                    s.btn_update_media_tools
+                } else {
+                    s.btn_install_media_tools
+                }),
+                Some(self),
+                Some(sel!(onSettingsInstallMediaTools:)),
+                mtm,
+            )
+        };
+        media_tools_btn.setFrame(CGRect::new(
+            CGPoint::new(308.0, 300.0),
+            CGSize::new(132.0, 32.0),
+        ));
+        media_tools_btn.setBezelStyle(NSBezelStyle::Push);
+        content.addSubview(&media_tools_btn);
 
         add_label(s.label_browser_ext, 20.0, 274.0, panel_w - 40.0);
         let bridge_enable_btn = unsafe {
@@ -3256,6 +3444,10 @@ impl AppDelegate {
             concurrent_field,
             speed_field,
             proxy_field,
+            hf_token_field,
+            hf_cap_field,
+            media_status_label,
+            media_tools_btn,
             bridge_enable_btn,
             bridge_port_field,
             theme_system_btn,
@@ -3266,6 +3458,7 @@ impl AppDelegate {
             lang_zh_btn,
             lang_en_btn,
         });
+        self.update_settings_media_status();
     }
 
     fn open_about_modal(&self, mtm: MainThreadMarker) {

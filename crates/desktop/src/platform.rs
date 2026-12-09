@@ -1,6 +1,6 @@
 use boltdl_core::{
     default_data_dir, extract_clipboard_download_text, format_bytes, format_eta, format_speed, tr,
-    BtPhase, DownloadTask, Language, TaskStatus,
+    BtPhase, DownloadTask, Language, MediaPhase, TaskStatus,
 };
 use std::path::{Path, PathBuf};
 
@@ -465,12 +465,35 @@ pub fn reveal_task_in_folder(task: &DownloadTask) {
 pub fn format_task_right_status(task: &DownloadTask, lang: Language) -> String {
     let s = tr(lang);
     match &task.status {
-        TaskStatus::Downloading => format_speed(task.speed_bps),
+        TaskStatus::Downloading => {
+            if task.is_media() && matches!(task.media_phase, MediaPhase::Merging) {
+                s.status_merging.to_string()
+            } else if task.is_media() && task.speed_bps == 0 && task.downloaded_bytes == 0 {
+                s.status_extracting.to_string()
+            } else {
+                format_speed(task.speed_bps)
+            }
+        }
         TaskStatus::Probing => {
             if task.is_torrent() {
                 match task.bt_phase {
                     BtPhase::ResolvingMetadata => s.status_resolving_meta.to_string(),
                     BtPhase::CheckingFiles => s.status_checking_files.to_string(),
+                    _ => s.status_probing.to_string(),
+                }
+            } else if task.is_media() {
+                match task.media_phase {
+                    MediaPhase::InstallingTools => {
+                        if task.speed_bps > 0 {
+                            format_speed(task.speed_bps)
+                        } else if let Some(pct) = task.media_progress_pct.filter(|&p| p > 0.0) {
+                            format!("{} · {:.0}%", s.status_installing_tools, pct)
+                        } else {
+                            s.status_installing_tools.to_string()
+                        }
+                    }
+                    MediaPhase::Merging => s.status_merging.to_string(),
+                    MediaPhase::Probing => s.status_extracting.to_string(),
                     _ => s.status_probing.to_string(),
                 }
             } else {
@@ -553,6 +576,72 @@ pub fn format_task_meta(task: &DownloadTask, lang: Language, max_err_chars: usiz
                 );
             }
 
+            if task.is_media() {
+                let badge = task.extension_badge();
+                if matches!(task.media_phase, MediaPhase::InstallingTools) {
+                    let detail = task
+                        .status_detail
+                        .as_deref()
+                        .unwrap_or(s.status_installing_tools);
+                    if task.total_size.is_some() || pct > 0.0 {
+                        return format!(
+                            "{badge} · {detail} · {} / {} · {:.1}%",
+                            format_bytes(task.downloaded_bytes),
+                            total_s,
+                            pct,
+                        );
+                    }
+                    return format!("{badge} · {detail}");
+                }
+                if matches!(task.media_phase, MediaPhase::Merging) {
+                    let detail = task.status_detail.as_deref().unwrap_or(s.msg_merging_media);
+                    return format!("{badge} · {detail}");
+                }
+                if matches!(task.media_phase, MediaPhase::Probing) {
+                    let detail = task
+                        .status_detail
+                        .as_deref()
+                        .unwrap_or(s.msg_extracting_media);
+                    return format!("{badge} · {detail}");
+                }
+                if task.status.is_active() {
+                    let stream_suffix = task
+                        .status_detail
+                        .as_deref()
+                        .map(|d| format!(" · {d}"))
+                        .unwrap_or_default();
+                    if task.total_size.is_none() && task.downloaded_bytes == 0 {
+                        let detail = task
+                            .status_detail
+                            .as_deref()
+                            .unwrap_or(s.msg_extracting_media);
+                        return format!("{badge} · {detail}");
+                    }
+                    if task.total_size.is_none() {
+                        return format!(
+                            "{badge} · {}{}",
+                            format_bytes(task.downloaded_bytes),
+                            stream_suffix,
+                        );
+                    }
+                    return format!(
+                        "{badge} · {} / {} · {:.1}% · {} {}{}",
+                        format_bytes(task.downloaded_bytes),
+                        total_s,
+                        pct,
+                        s.unit_eta_prefix,
+                        format_eta(task.eta_secs, lang),
+                        stream_suffix,
+                    );
+                }
+                return format!(
+                    "{badge} · {} / {} · {:.1}%",
+                    format_bytes(task.downloaded_bytes),
+                    total_s,
+                    pct
+                );
+            }
+
             let threads = task
                 .active_workers
                 .max(if task.status.is_active() { 1 } else { 0 });
@@ -611,6 +700,7 @@ mod tests {
             id: 1,
             kind: TaskKind::Http,
             url: "https://example.com/file.zip".to_string(),
+            audio_url: None,
             final_url: None,
             filename: filename.to_string(),
             custom_filename: false,
@@ -629,6 +719,11 @@ mod tests {
             peers_connected: 0,
             peers_seen: 0,
             bt_phase: BtPhase::None,
+            media_phase: MediaPhase::None,
+            media_format: None,
+            allow_html: false,
+            media_progress_pct: None,
+            status_detail: None,
             status: TaskStatus::Downloading,
             segments: Vec::new(),
             speed_bps: 0,

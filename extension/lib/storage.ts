@@ -5,7 +5,7 @@ const SETTINGS_KEY = 'boltdl_settings_v1';
 const ACTIVE_PORT_KEY = 'boltdl_active_port';
 const ALT_BYPASS_UNTIL_KEY = 'boltdl_alt_bypass_until';
 const MEDIA_PREFIX = 'boltdl_media_tab_';
-const MAX_MEDIA_PER_TAB = 30;
+const MAX_MEDIA_PER_TAB = 60;
 
 function sessionArea() {
   return browser.storage.session ?? browser.storage.local;
@@ -67,8 +67,27 @@ export async function recordTabMedia(item: SniffedMediaItem): Promise<void> {
   const key = `${MEDIA_PREFIX}${item.tabId}`;
   const res = await sessionArea().get(key);
   const list = Array.isArray(res?.[key]) ? (res[key] as SniffedMediaItem[]) : [];
+  const existing = list.find((x) => x.url === item.url);
+  const now = item.lastSeenAt ?? item.capturedAt ?? Date.now();
+  const merged: SniffedMediaItem = existing
+    ? {
+        ...existing,
+        ...item,
+        capturedAt: existing.capturedAt,
+        lastSeenAt: now,
+        hitCount: (existing.hitCount ?? 1) + 1,
+        sizeBytes:
+          Math.max(existing.sizeBytes ?? 0, item.sizeBytes ?? 0) > 0
+            ? Math.max(existing.sizeBytes ?? 0, item.sizeBytes ?? 0)
+            : null,
+      }
+    : {
+        ...item,
+        lastSeenAt: now,
+        hitCount: item.hitCount ?? 1,
+      };
   const filtered = list.filter((x) => x.url !== item.url);
-  filtered.unshift(item);
+  filtered.unshift(merged);
   if (filtered.length > MAX_MEDIA_PER_TAB) {
     filtered.length = MAX_MEDIA_PER_TAB;
   }

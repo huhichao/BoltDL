@@ -1,7 +1,7 @@
-use crate::model::{CoreError, CoreResult, DownloadRequest};
+use crate::model::{CoreError, CoreResult, DownloadRequest, MediaMode};
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH,
-    CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE, RETRY_AFTER,
+    CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, RANGE, RETRY_AFTER,
 };
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use std::path::{Path, PathBuf};
@@ -73,6 +73,19 @@ pub async fn open_initial_stream(
     raw_url: &str,
     headers: &[(String, String)],
 ) -> CoreResult<InitialStream> {
+    open_initial_stream_with_options(client_h1, client_auto, raw_url, headers, false).await
+}
+
+/// Opens an initial download stream starting at byte 0 (`Range: bytes=0-`) in a single RTT.
+/// Rejects unexpected `text/html` / `application/xhtml+xml` responses unless `allow_html` is true
+/// or the requested URL / filename explicitly targets an HTML document.
+pub async fn open_initial_stream_with_options(
+    client_h1: &Client,
+    client_auto: &Client,
+    raw_url: &str,
+    headers: &[(String, String)],
+    allow_html: bool,
+) -> CoreResult<InitialStream> {
     let parsed = validate_http_url(raw_url)?;
 
     let req = apply_custom_headers(client_h1.get(parsed.as_str()), headers)
@@ -84,6 +97,9 @@ pub async fn open_initial_stream(
         let final_url = resp.url().to_string();
         let hdrs = resp.headers();
         let filename = extract_filename(hdrs, resp.url());
+        if !allow_html {
+            check_unexpected_html(hdrs, &parsed, resp.url(), &filename)?;
+        }
         let etag = header_str(hdrs, ETAG);
         let last_modified = header_str(hdrs, LAST_MODIFIED);
         let total_size = hdrs
@@ -109,6 +125,9 @@ pub async fn open_initial_stream(
         let final_url = resp.url().to_string();
         let hdrs = resp.headers();
         let filename = extract_filename(hdrs, resp.url());
+        if !allow_html {
+            check_unexpected_html(hdrs, &parsed, resp.url(), &filename)?;
+        }
         let etag = header_str(hdrs, ETAG);
         let last_modified = header_str(hdrs, LAST_MODIFIED);
         let total_size = resp.content_length();
@@ -167,6 +186,9 @@ pub async fn open_initial_stream(
         let final_url = plain_resp.url().to_string();
         let hdrs = plain_resp.headers();
         let filename = extract_filename(hdrs, plain_resp.url());
+        if !allow_html {
+            check_unexpected_html(hdrs, &parsed, plain_resp.url(), &filename)?;
+        }
         let etag = header_str(hdrs, ETAG);
         let last_modified = header_str(hdrs, LAST_MODIFIED);
         let total_size = plain_resp.content_length();
@@ -184,6 +206,84 @@ pub async fn open_initial_stream(
     }
 
     Err(status_error(&resp))
+}
+
+/// Returns `true` when `host` belongs to HuggingFace or its LFS / XetHub CDN endpoints.
+pub fn is_huggingface_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "huggingface.co"
+        || h.ends_with(".huggingface.co")
+        || h == "hf.co"
+        || h.ends_with(".hf.co")
+        || h.contains("xethub")
+        || h.contains("cdn-lfs")
+}
+
+/// Returns `true` only for first-party HuggingFace hosts where sending `Authorization: Bearer`
+/// is appropriate (third-party signed CDN redirects must not receive the HF token).
+pub fn is_huggingface_auth_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "huggingface.co" || h == "hf.co"
+}
+
+/// Returns `true` when the URL points directly to an HLS (`.m3u8`) or DASH (`.mpd`) playlist.
+pub fn is_media_stream_url(url: &Url) -> bool {
+    let path = url.path().to_ascii_lowercase();
+    path.ends_with(".m3u8") || path.ends_with(".mpd")
+}
+
+/// Decides whether an HTTP(S) URL should be routed to the optional media (`yt-dlp`) engine.
+/// Uses purely generic protocol rules (explicit `ForceMedia` or `.m3u8`/`.mpd` playlists)
+/// without hardcoding any specific video platform domains.
+pub fn should_use_media_engine(url: &Url, mode: MediaMode) -> bool {
+    match mode {
+        MediaMode::ForceHttp => false,
+        MediaMode::ForceMedia => true,
+        MediaMode::Auto => is_media_stream_url(url),
+    }
+}
+
+/// Returns `true` when an HTTP response is an HTML webpage while the user expected a non-HTML file.
+pub fn is_unexpected_html_response(
+    content_type: Option<&str>,
+    original_url: &Url,
+    final_url: &Url,
+    filename: &str,
+) -> bool {
+    let Some(raw_ct) = content_type else {
+        return false;
+    };
+    let mime = raw_ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if mime != "text/html" && mime != "application/xhtml+xml" {
+        return false;
+    }
+    let looks_like_html_target = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml")
+    };
+    if looks_like_html_target(original_url.path())
+        || looks_like_html_target(final_url.path())
+        || looks_like_html_target(filename)
+    {
+        return false;
+    }
+    true
+}
+
+fn check_unexpected_html(
+    headers: &HeaderMap,
+    original_url: &Url,
+    final_url: &Url,
+    filename: &str,
+) -> CoreResult<()> {
+    let ct = header_str(headers, CONTENT_TYPE);
+    if is_unexpected_html_response(ct.as_deref(), original_url, final_url, filename) {
+        return Err(CoreError::HtmlResponse {
+            url: final_url.to_string(),
+            content_type: ct.unwrap_or_else(|| "text/html".to_string()),
+        });
+    }
+    Ok(())
 }
 
 pub fn status_error(resp: &Response) -> CoreError {
@@ -581,24 +681,98 @@ pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
     }
 }
 
+fn infer_media_extension(headers: &HeaderMap, url: &Url) -> Option<&'static str> {
+    if let Some(raw_ct) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        let mime = raw_ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let ext = match mime.as_str() {
+            "video/mp4" | "video/m4v" => Some("mp4"),
+            "video/webm" => Some("webm"),
+            "video/quicktime" => Some("mov"),
+            "video/x-matroska" => Some("mkv"),
+            "video/x-flv" => Some("flv"),
+            "audio/mpeg" => Some("mp3"),
+            "audio/mp4" | "audio/x-m4a" => Some("m4a"),
+            "audio/aac" => Some("aac"),
+            "audio/ogg" => Some("ogg"),
+            "audio/webm" => Some("webm"),
+            "audio/wav" | "audio/x-wav" => Some("wav"),
+            "audio/flac" => Some("flac"),
+            _ => None,
+        };
+        if ext.is_some() {
+            return ext;
+        }
+    }
+
+    for (k, v) in url.query_pairs() {
+        if k.eq_ignore_ascii_case("mime_type") {
+            let norm = v.trim().to_ascii_lowercase().replace('/', "_");
+            let ext = match norm.as_str() {
+                "video_mp4" | "video_h264" | "video_h265" => Some("mp4"),
+                "video_webm" => Some("webm"),
+                "video_quicktime" => Some("mov"),
+                "video_x-flv" | "video_flv" => Some("flv"),
+                "audio_mp4" | "audio_m4a" => Some("m4a"),
+                "audio_mpeg" | "audio_mp3" => Some("mp3"),
+                "audio_webm" => Some("webm"),
+                "audio_ogg" => Some("ogg"),
+                _ => None,
+            };
+            if ext.is_some() {
+                return ext;
+            }
+        }
+    }
+
+    None
+}
+
+fn has_file_extension(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !ext.is_empty() && ext.len() <= 6 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 pub fn extract_filename(headers: &HeaderMap, final_url: &Url) -> String {
+    let inferred_ext = infer_media_extension(headers, final_url);
+
     if let Some(cd) = headers.get(CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()) {
         if let Some(name) = parse_content_disposition_filename(cd) {
             let clean = sanitize_filename(&name);
             if !clean.is_empty() && clean != "download.bin" {
+                if !has_file_extension(&clean) {
+                    if let Some(ext) = inferred_ext {
+                        return format!("{clean}.{ext}");
+                    }
+                }
                 return clean;
             }
         }
     }
 
-    if let Some(mut segments) = final_url.path_segments() {
-        if let Some(last) = segments.next_back().filter(|s| !s.is_empty()) {
+    if let Some(segments) = final_url.path_segments() {
+        if let Some(last) = segments.rev().find(|s| !s.is_empty()) {
             let decoded = percent_decode(last);
             let clean = sanitize_filename(&decoded);
-            if !clean.is_empty() {
+            if !clean.is_empty() && clean != "download.bin" {
+                if !has_file_extension(&clean) {
+                    if let Some(ext) = inferred_ext {
+                        return format!("{clean}.{ext}");
+                    }
+                }
                 return clean;
             }
         }
+    }
+
+    if let Some(ext) = inferred_ext {
+        return format!("media.{ext}");
     }
 
     "download.bin".to_string()
@@ -821,6 +995,7 @@ pub fn parse_curl_command(raw: &str) -> Option<DownloadRequest> {
         filename,
         connections: None,
         headers,
+        ..Default::default()
     })
 }
 
@@ -879,6 +1054,7 @@ pub fn parse_download_inputs(
                     },
                     connections,
                     headers: extra_headers.to_vec(),
+                    ..Default::default()
                 }
             }
         })
@@ -1153,5 +1329,76 @@ mod tests {
         let clip = "hello\nmagnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862\nthunder://QUFodHRwczovL2V4YW1wbGUuY29tL2EuenlwWlo=\nnot a link";
         let extracted = extract_clipboard_download_text(clip).expect("should match");
         assert_eq!(extracted.lines().count(), 2);
+    }
+
+    #[test]
+    fn test_huggingface_and_media_url_classification() {
+        assert!(is_huggingface_host("huggingface.co"));
+        assert!(is_huggingface_host("cdn-lfs-us-1.huggingface.co"));
+        assert!(is_huggingface_host("cas-bridge.xethub.hf.co"));
+        assert!(is_huggingface_auth_host("huggingface.co"));
+        assert!(is_huggingface_auth_host("hf.co"));
+        assert!(!is_huggingface_auth_host("cdn-lfs.huggingface.co"));
+        assert!(!is_huggingface_host("example.com"));
+
+        let m3u8 = Url::parse("https://cdn.example.com/live/master.m3u8?token=abc").unwrap();
+        assert!(is_media_stream_url(&m3u8));
+        assert!(should_use_media_engine(&m3u8, MediaMode::Auto));
+        assert!(!should_use_media_engine(&m3u8, MediaMode::ForceHttp));
+
+        let mpd = Url::parse("https://cdn.example.com/dash/manifest.mpd").unwrap();
+        assert!(is_media_stream_url(&mpd));
+        assert!(should_use_media_engine(&mpd, MediaMode::Auto));
+
+        let zip = Url::parse("https://huggingface.co/org/repo/resolve/main/model.gguf").unwrap();
+        assert!(!should_use_media_engine(&zip, MediaMode::Auto));
+        assert!(should_use_media_engine(&zip, MediaMode::ForceMedia));
+
+        let direct_cdn = Url::parse(
+            "https://cdn.example.com/video/tos/stream/obj123/?mime_type=video_mp4"
+        ).unwrap();
+        assert!(!should_use_media_engine(&direct_cdn, MediaMode::Auto));
+    }
+
+    #[test]
+    fn test_extract_filename_trailing_slash_media_cdn() {
+        let headers = HeaderMap::new();
+        let cdn_stream = Url::parse(
+            "https://cdn.example.com/61132805925b82688780884553de1f3c/6b1928ce/video/tos/cn/tos-cn-ve-15/oM07cvwAT1wI8AvijAMainsPCNsKIYhrjBE8Q/?a=6383&mime_type=video_mp4&qs=0"
+        ).unwrap();
+        assert_eq!(
+            extract_filename(&headers, &cdn_stream),
+            "oM07cvwAT1wI8AvijAMainsPCNsKIYhrjBE8Q.mp4"
+        );
+
+        let mut ct_headers = HeaderMap::new();
+        ct_headers.insert(CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+        let bare = Url::parse("https://cdn.example.com/stream/abc123/").unwrap();
+        assert_eq!(extract_filename(&ct_headers, &bare), "abc123.mp4");
+    }
+
+    #[test]
+    fn test_unexpected_html_detection() {
+        let orig = Url::parse("https://example.com/files/archive.zip").unwrap();
+        let fin = Url::parse("https://example.com/login").unwrap();
+        assert!(is_unexpected_html_response(
+            Some("text/html; charset=utf-8"),
+            &orig,
+            &fin,
+            "archive.zip"
+        ));
+        assert!(!is_unexpected_html_response(
+            Some("application/octet-stream"),
+            &orig,
+            &fin,
+            "archive.zip"
+        ));
+        let html_url = Url::parse("https://example.com/docs/index.html").unwrap();
+        assert!(!is_unexpected_html_response(
+            Some("text/html"),
+            &html_url,
+            &html_url,
+            "index.html"
+        ));
     }
 }

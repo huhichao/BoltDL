@@ -8,7 +8,7 @@ use crate::platform::{
 use boltdl_core::{
     format_speed, parse_header_lines, theme_button_label, tr, BridgeHandle, BridgeHooks,
     CloseDecision, DownloadManager, DownloadRequest, DownloadTask, EngineEvent, EngineSnapshot,
-    Language, TaskId, TaskStatus, ThemeMode,
+    Language, MediaMode, TaskId, TaskStatus, ThemeMode,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
@@ -1591,6 +1591,7 @@ struct AddModalHandles {
     dir_field: Retained<NSTextField>,
     name_field: Retained<NSTextField>,
     threads_field: Retained<NSTextField>,
+    parse_video_btn: Retained<NSButton>,
 }
 
 struct SettingsModalHandles {
@@ -2168,10 +2169,15 @@ define_class!(
                     .trim()
                     .parse::<usize>()
                     .ok();
-                (url, headers_raw, dir, name, threads)
+                let media_mode = if h.parse_video_btn.state() == NSControlStateValueOn {
+                    MediaMode::ForceMedia
+                } else {
+                    MediaMode::Auto
+                };
+                (url, headers_raw, dir, name, threads, media_mode)
             });
 
-            if let (Some((url, headers_raw, dir, name, threads)), Some(shared)) =
+            if let (Some((url, headers_raw, dir, name, threads, media_mode)), Some(shared)) =
                 (maybe_data, self.ivars().shared.get())
             {
                 let save_dir = if dir.trim().is_empty() {
@@ -2185,9 +2191,14 @@ define_class!(
                     Some(name.trim().to_string())
                 };
                 let extra_headers = parse_header_lines(&headers_raw);
-                let results = shared
-                    .manager
-                    .add_batch_with_headers(&url, &extra_headers, save_dir, custom_name, threads);
+                let results = shared.manager.add_batch_with_options(
+                    &url,
+                    &extra_headers,
+                    save_dir,
+                    custom_name,
+                    threads,
+                    media_mode,
+                );
                 if results.iter().any(|r| r.is_ok()) {
                     if let Some(h) = self.ivars().add_panel.borrow_mut().take() {
                         h.panel.close();
@@ -2900,7 +2911,7 @@ impl AppDelegate {
             prefill_url.or_else(|| read_pasteboard_download(&NSPasteboard::generalPasteboard()));
 
         let panel_w = 500.0;
-        let panel_h = 374.0;
+        let panel_h = 402.0;
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
@@ -2929,10 +2940,10 @@ impl AppDelegate {
         };
 
         // Standard NSView uses bottom-up coordinates.
-        add_label(s.label_url, 336.0);
+        add_label(s.label_url, 364.0);
         let url_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 280.0), CGSize::new(panel_w - 40.0, 50.0)),
+            CGRect::new(CGPoint::new(20.0, 308.0), CGSize::new(panel_w - 40.0, 50.0)),
         );
         url_field.setPlaceholderString(Some(&ns_str(s.placeholder_url)));
         if let Some(u) = initial_url {
@@ -2940,18 +2951,18 @@ impl AppDelegate {
         }
         content.addSubview(&url_field);
 
-        add_label(s.label_headers, 252.0);
+        add_label(s.label_headers, 280.0);
         let headers_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 206.0), CGSize::new(panel_w - 40.0, 40.0)),
+            CGRect::new(CGPoint::new(20.0, 234.0), CGSize::new(panel_w - 40.0, 40.0)),
         );
         headers_field.setPlaceholderString(Some(&ns_str(s.placeholder_headers)));
         content.addSubview(&headers_field);
 
-        add_label(s.label_save_dir, 178.0);
+        add_label(s.label_save_dir, 206.0);
         let dir_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 148.0), CGSize::new(panel_w - 130.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 176.0), CGSize::new(panel_w - 130.0, 24.0)),
         );
         dir_field.setStringValue(&ns_str(&cfg.default_dir.to_string_lossy()));
         content.addSubview(&dir_field);
@@ -2965,23 +2976,23 @@ impl AppDelegate {
             )
         };
         browse_btn.setFrame(CGRect::new(
-            CGPoint::new(panel_w - 102.0, 144.0),
+            CGPoint::new(panel_w - 102.0, 172.0),
             CGSize::new(82.0, 32.0),
         ));
         browse_btn.setBezelStyle(NSBezelStyle::Push);
         content.addSubview(&browse_btn);
 
-        add_label(s.label_filename, 118.0);
+        add_label(s.label_filename, 146.0);
         let name_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 88.0), CGSize::new(306.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 116.0), CGSize::new(306.0, 24.0)),
         );
         name_field.setPlaceholderString(Some(&ns_str(s.placeholder_filename)));
         content.addSubview(&name_field);
 
         let th_lbl = NSTextField::labelWithString(&ns_str(s.label_threads), mtm);
         th_lbl.setFrame(CGRect::new(
-            CGPoint::new(340.0, 118.0),
+            CGPoint::new(340.0, 146.0),
             CGSize::new(140.0, 18.0),
         ));
         th_lbl.setFont(Some(&NSFont::systemFontOfSize_weight(
@@ -2993,10 +3004,25 @@ impl AppDelegate {
 
         let threads_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(340.0, 88.0), CGSize::new(140.0, 24.0)),
+            CGRect::new(CGPoint::new(340.0, 116.0), CGSize::new(140.0, 24.0)),
         );
         threads_field.setStringValue(&ns_str(&cfg.default_connections.to_string()));
         content.addSubview(&threads_field);
+
+        let parse_video_btn = unsafe {
+            NSButton::checkboxWithTitle_target_action(
+                &ns_str(s.add_parse_web_video),
+                None,
+                None,
+                mtm,
+            )
+        };
+        parse_video_btn.setFrame(CGRect::new(
+            CGPoint::new(20.0, 74.0),
+            CGSize::new(panel_w - 40.0, 22.0),
+        ));
+        parse_video_btn.setState(NSControlStateValueOff);
+        content.addSubview(&parse_video_btn);
 
         let torrent_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -3055,6 +3081,7 @@ impl AppDelegate {
             dir_field,
             name_field,
             threads_field,
+            parse_video_btn,
         });
     }
 

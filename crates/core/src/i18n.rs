@@ -186,6 +186,7 @@ pub struct Strings {
     pub menu_open_in_browser: &'static str,
     pub msg_extracting_media: &'static str,
     pub msg_merging_media: &'static str,
+    pub add_parse_web_video: &'static str,
 }
 
 pub const ZH_CN: Strings = Strings {
@@ -312,6 +313,7 @@ pub const ZH_CN: Strings = Strings {
     menu_open_in_browser: "在浏览器打开（用插件带登录态下载）",
     msg_extracting_media: "正在解析网页与视频地址…",
     msg_merging_media: "正在合并音视频轨道…",
+    add_parse_web_video: "解析网页视频",
 };
 
 pub const EN_US: Strings = Strings {
@@ -438,6 +440,7 @@ pub const EN_US: Strings = Strings {
     menu_open_in_browser: "Open in Browser (Download via Extension)",
     msg_extracting_media: "Extracting video info & stream URLs...",
     msg_merging_media: "Merging video & audio...",
+    add_parse_web_video: "Parse web video",
 };
 
 pub fn tr(lang: Language) -> &'static Strings {

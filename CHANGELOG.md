@@ -6,6 +6,42 @@ All notable changes to **BoltDL** are documented in this file.
 
 ---
 
+## [v0.3.0] - 2026-12-10
+
+### English
+
+#### Added
+- **Generic Web Media & Video Stream Engine**: Added built-in support for web video & media stream downloads (HLS / DASH / web pages) powered by optional on-demand managed tools (`yt-dlp`, `ffmpeg`, `deno`), featuring a **"Parse web video"** checkbox in the macOS & Windows Add Download dialog, live extraction/merging status, and CLI flags (`--media`, `-f/--format`, `--list-formats`, `--cookies`, `--install-tools`, `--update-tools`).
+- **HuggingFace Download Optimization**: Added dedicated HuggingFace download handling and Access Token (`hf_...`) support in both Desktop Settings and `boltdl-cli` (`--hf-token`).
+- **Ultra-Lightweight NSIS Windows Installer**: Replaced Inno Setup with an NSIS 3 solid-LZMA installer (`BoltDL-windows-x64-setup.exe`, ~75 KB stub, ~100 KB uninstaller, desktop-only), roughly halving the Windows installer download size to ~2 MB while keeping bilingual English / Simplified Chinese UI, custom install folder, Desktop & Start Menu shortcuts, optional auto-start, `boltdl://` protocol registration, and automatic cleanup of legacy Inno Setup uninstaller entries.
+- **Open Completed Downloads from Extension Popup**: Added one-click opening of finished downloads directly from the browser extension popup.
+- **Gitee Mirror & Automated Release Sync**: Added GitHub + Gitee dual repository/download links, `BOLTDL_MIRROR=gitee` support in one-line installers (`install.sh` / `install.ps1`), and automated Gitee Release publishing in GitHub Actions.
+
+#### Improved & Fixed
+- **Firefox Download Interception**: Switched extension calls to `wxt/browser` Promise APIs to fix download interception reliability on Firefox.
+- **Local Bridge DNS Rebinding Protection**: Added strict loopback `Host` header validation on the local HTTP bridge.
+- **Grouped Release Download Tables**: Automatically prepends platform-grouped Quick Download tables to GitHub & Gitee Release notes.
+
+---
+
+### 简体中文
+
+#### 新增
+- **通用网页媒体与视频流下载引擎**：新增通用网页视频与流媒体下载能力（支持 HLS / DASH / 网页视频解析），按需托管外部工具（`yt-dlp` / `ffmpeg` / `deno`），macOS 与 Windows 新建下载弹窗新增「**解析网页视频**」勾选开关并实时展示解析与音视频合并进度，命令行 `boltdl-cli` 同步新增 `--media`、`-f/--format`、`--list-formats`、`--cookies`、`--install-tools`、`--update-tools` 参数。
+- **HuggingFace 下载优化**：针对 HuggingFace 模型与大文件下载进行专项优化，桌面端设置与命令行（`--hf-token`）均支持配置 Access Token（`hf_...`）。
+- **超轻量 NSIS Windows 安装包**：将 Windows 安装程序（`BoltDL-windows-x64-setup.exe`）由 Inno Setup 升级为 NSIS 3 固实 LZMA 压缩打包（仅桌面端、~75 KB 引导头、~100 KB 卸载器），安装包体积较此前近乎减半（压缩至约 ~2 MB），同时完整保留中英双语界面、自选安装目录、桌面/开始菜单快捷方式、可选开机自启、`boltdl://` 协议注册以及旧版 Inno 卸载残留自动清理。
+- **扩展弹窗一键打开已完成文件**：支持在浏览器扩展弹窗中直接点击打开已下载完成的文件。
+- **Gitee 双仓镜像与自动发布 Release**：README 与一键安装脚本全面支持 GitHub + Gitee 双源（`BOLTDL_MIRROR=gitee` 国内镜像加速），并在 GitHub Actions 中新增 Gitee Release 自动同步发布能力。
+
+#### 优化与修复
+- **修复 Firefox 扩展下载拦截**：迁移至 `wxt/browser` Promise API，修复 Firefox 浏览器下下载接管异常问题。
+- **本地桥接安全加固**：新增本地回环 `Host` 请求头校验，防范 DNS Rebinding 攻击。
+- **Release 下载引导优化**：自动在 Release 说明顶部生成按平台分组的快速下载表格。
+
+**Full Changelog**: https://github.com/huhichao/BoltDL/compare/v0.2.2...v0.3.0
+
+---
+
 ## [v0.2.2] - 2026-12-08
 
 ### English

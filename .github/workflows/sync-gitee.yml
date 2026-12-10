@@ -1,0 +1,45 @@
+name: Sync Release to Gitee
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to sync (leave empty for latest GitHub release, e.g. v0.3.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download GitHub Release assets & notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$(gh release view --json tagName -q .tagName)"
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          mkdir -p release-assets
+          gh release download "$TAG" --dir release-assets --clobber
+          gh release view "$TAG" --json body -q .body > release-notes.md
+      - name: Sync to Gitee Release
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: chaocloud
+          GITEE_REPO: BoltDL
+          GITHUB_REPO: ${{ github.repository }}
+          TAG: ${{ env.TAG }}
+          ASSETS_DIR: release-assets
+          NOTES_FILE: release-notes.md
+          ALLOW_SKIP_IF_NO_TOKEN: "0"
+        run: python3 scripts/sync-gitee-release.py

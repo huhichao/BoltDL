@@ -1,6 +1,6 @@
 {
   "name": "boltdl-browser-extension",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Official browser extension for BoltDL — intercept downloads with cookies & referer, right-click links/magnets, and monitor live speeds.",

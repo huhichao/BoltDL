@@ -2,11 +2,14 @@
 set -euo pipefail
 
 REPO="huhichao/BoltDL"
+GITEE_REPO="chaocloud/BoltDL"
 APP_NAME="BoltDL.app"
+MIRROR="${BOLTDL_MIRROR:-github}"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "This installer is for macOS only. On Windows, use scripts/install.ps1 or download from:"
-  echo "https://github.com/${REPO}/releases/latest"
+  echo "  GitHub: https://github.com/${REPO}/releases/latest"
+  echo "  Gitee:  https://gitee.com/${GITEE_REPO}/releases"
   exit 1
 fi
 
@@ -21,6 +24,16 @@ case "$ARCH" in
 esac
 
 DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+if [[ "$MIRROR" == "gitee" ]]; then
+  echo "Resolving latest release from Gitee mirror (${GITEE_REPO})..."
+  GITEE_JSON="$(curl -fsSL --connect-timeout 10 "https://gitee.com/api/v5/repos/${GITEE_REPO}/releases/latest" 2>/dev/null || true)"
+  GITEE_URL="$(printf '%s' "$GITEE_JSON" | grep -oE "https://gitee\.com/${GITEE_REPO}/releases/download/[^\"]*/${ASSET}" | head -n 1 || true)"
+  if [[ -n "$GITEE_URL" ]]; then
+    DOWNLOAD_URL="$GITEE_URL"
+  else
+    echo "Gitee release asset not found yet; falling back to GitHub..."
+  fi
+fi
 TMP_DIR="$(mktemp -d)"
 MOUNT_DIR="$TMP_DIR/mnt"
 DMG_PATH="$TMP_DIR/$ASSET"

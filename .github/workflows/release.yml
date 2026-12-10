@@ -46,7 +46,7 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           ./scripts/package-macos-dmg.sh \
             --bin "target/${{ matrix.target }}/release/boltdl" \
-            --version "${VERSION:-0.2.0}" \
+            --version "${VERSION:-0.3.0}" \
             --out "dist/BoltDL-macos-${{ matrix.arch }}.dmg"
           tar -C "target/${{ matrix.target }}/release" -czf "dist/boltdl-cli-macos-${{ matrix.arch }}.tar.gz" boltdl-cli
       - uses: actions/upload-artifact@v4
@@ -97,7 +97,7 @@ jobs:
             choco install nsis -y --no-progress
           }
           if (Test-Path $makensis) {
-            $ver = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME.TrimStart('v') } else { "0.2.2" }
+            $ver = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME.TrimStart('v') } else { "0.3.0" }
             & $makensis "/INPUTCHARSET" "UTF8" "/DAppVersion=$ver" "/DBinDir=..\..\target\x86_64-pc-windows-msvc\release" "/DOutDir=..\..\dist" "scripts\installer\BoltDL.nsi"
             if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
           }
@@ -286,3 +286,41 @@ jobs:
               --title "BoltDL $TAG" \
               --notes-file release-notes.md
           fi
+      - name: Stage release metadata for Gitee sync
+        run: cp release-notes.md release-assets/release-notes.md
+      - name: Upload release metadata for Gitee sync
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-meta
+          path: |
+            release-assets/release-notes.md
+            release-assets/SHA256SUMS.txt
+
+  publish-gitee:
+    needs: [publish]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Prepare release notes
+        run: |
+          if [ -f release-assets/release-notes.md ]; then
+            mv release-assets/release-notes.md release-notes.md
+          fi
+      - name: Publish Gitee Release
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: chaocloud
+          GITEE_REPO: BoltDL
+          GITHUB_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          ASSETS_DIR: release-assets
+          NOTES_FILE: release-notes.md
+          ALLOW_SKIP_IF_NO_TOKEN: "1"
+        run: python3 scripts/sync-gitee-release.py

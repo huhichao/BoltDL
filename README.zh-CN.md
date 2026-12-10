@@ -8,21 +8,23 @@
 
 <p align="left">
   <a href="./README.md">English</a> · <strong>简体中文</strong>
+  &nbsp;|&nbsp;
+  <a href="https://github.com/huhichao/BoltDL">GitHub</a> · <a href="https://gitee.com/chaocloud/BoltDL/">Gitee（国内镜像）</a>
 </p>
 
 <p align="left">
   <a href="https://github.com/huhichao/BoltDL/releases/latest"><img src="https://img.shields.io/github/v/release/huhichao/BoltDL?label=Release&color=0F6FFF" alt="Latest Release"></a>
   <a href="https://github.com/huhichao/BoltDL/actions"><img src="https://img.shields.io/github/actions/workflow/status/huhichao/BoltDL/ci.yml?branch=main&label=CI" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-222222" alt="macOS and Windows">
-  <img src="https://img.shields.io/badge/Size-~1.5%20MB-0F6FFF" alt="1.5 MB">
+  <img src="https://img.shields.io/badge/安装包-~2%20MB-0F6FFF" alt="~2 MB 安装包">
   <img src="https://img.shields.io/badge/Startup-~5%20ms-2EA043" alt="5 ms Startup">
   <img src="https://img.shields.io/badge/RAM-4.1%20MB%20(Win)-0F6FFF" alt="4.1 MB RAM">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043.svg" alt="MIT License"></a>
 </p>
 
-**BoltDL** is a fast, ultra-lightweight, **100% pure-Rust native download manager & CLI** for **macOS and Windows** (~1.5 MB installer, ~5 ms startup, ~4.1 MB RAM on Windows, native AppKit & Win32 UI).
+**BoltDL** is a fast, ultra-lightweight, **100% pure-Rust native download manager & CLI** for **macOS and Windows** (~2 MB installer, ~5 ms startup, ~4.1 MB RAM on Windows, native AppKit & Win32 UI).
 
-**BoltDL** 是一款**纯 Rust 原生实现**的极速超轻量跨平台下载器与命令行工具（支持 **macOS & Windows**，不到 **2 MB** 安装包、**~5 ms** 极速启动、Windows 实测仅 **4.1 MB** 内存、纯正原生系统质感，免费开源）。
+**BoltDL** 是一款**纯 Rust 原生实现**的极速超轻量跨平台下载器与命令行工具（支持 **macOS & Windows**，约 **~2 MB** 超小安装包、**~5 ms** 极速启动、Windows 实测仅 **4.1 MB** 内存、纯正原生系统质感，免费开源）。
 
 <p align="center">
   <picture>
@@ -36,14 +38,14 @@
 
 ## 为什么选 BoltDL？
 
-- **不到 2 MB 的超小体积**：macOS 安装包仅 **1.45 MB**（`.dmg`），Windows 单文件仅 **1.63 MB**（`.exe`），轻巧干净、随下随用。
+- **约 ~2 MB 超轻量安装包**：Windows 安装程序全新升级为 **NSIS 固实 LZMA 打包**（仅 ~75 KB 引导头与 ~100 KB 卸载器，较旧版 Inno Setup 体积近乎减半，压缩至约 **~2 MB**）；macOS `.dmg` 仅 **~2.2 MB**，即使已完整内置原生 BitTorrent、离线浏览器扩展与流媒体引擎，依旧轻巧干净、随下随用。
 - **毫秒级启动（`~5 ms`）**：Windows 桌面端实测 **~5 ms** 启动、**4.1 MB** 内存占用；独立命令行版 `boltdl-cli` 同样毫秒级瞬启。
 - **纯正原生质感 & 零空闲 CPU**：macOS 配备原生毛玻璃侧边栏、`NSStatusItem` 顶部菜单栏实时网速与零轮询事件推送（0% 空闲 CPU）；Windows 原生深浅标题栏、清晰字体与系统托盘常驻。
-- **日常、鉴权与 P2P 下载一网打尽**：多线程 HTTP 跑满宽带、**原生支持 BitTorrent P2P**（`magnet:?` 磁力链、本地 `.torrent` 种子，以及**粘贴 `https://.../*.torrent` 链接后自动解析并开始 P2P 下载真实内容**；支持 DHT + PEX + uTP + UPnP + 公共 Tracker，**平时零启动/零内存开销，下载完成后自动停止做种**）、**自动解码 `thunder://` / `qqdl://` / `flashget://` 专链**、**直接粘贴浏览器 `curl` 命令自动带齐 Cookie / Referer 防盗链请求头**、右键支持刷新过期直链续传、**下载过程中随时打开所在目录**，内置 **简体中文 / English** 双语。
+- **HTTP、P2P、网页流媒体与 HuggingFace 一网打尽**：多线程 HTTP 跑满宽带并内置 **HuggingFace 专项加速与 Token 鉴权**、**原生支持 BitTorrent P2P**（`magnet:?` 磁力链、本地 `.torrent` 种子及 `https://.../*.torrent` 直链一步自动下载，支持 DHT + PEX + uTP + UPnP，**平时零启动/零内存开销，下完自动停止做种**）、**通用网页视频与媒体流引擎**（支持勾选「解析网页视频」按需调用 `yt-dlp`/`ffmpeg`/`deno` 解析与合并）、**自动解码 `thunder://` / `qqdl://` / `flashget://` 专链**、**直接粘贴浏览器 `curl` 命令自动带齐 Cookie / Referer 请求头**、右键支持刷新过期直链续传、**下载过程中随时打开所在目录**，内置 **简体中文 / English** 双语。
 
 | 实测指标 | **BoltDL（纯 Rust 原生）** | 常见套壳下载器 |
 | :--- | :--- | :--- |
-| **安装包 / 体积** | **1.45 MB**（macOS `.dmg`）· **1.63 MB**（Windows `.exe`） | 80 – 150+ MB |
+| **安装包体积** | **~2 MB**（Windows NSIS 安装包）· **~2.2 MB**（macOS `.dmg`） | 80 – 150+ MB |
 | **引擎 / Windows 启动** | **~5 ms**（Windows 桌面端实测）· **~5–8 ms**（`boltdl-cli`） | 1,000 – 3,000 ms |
 | **桌面窗口就绪** | **~5 ms**（Windows Win32）· **~0.3 – 0.6 s**（macOS `.app`） | 1.5 – 4+ s |
 | **空闲内存占用** | **4.1 MB**（Windows 实测）· **~32 MB**（macOS Retina 窗口） | 150 – 400+ MB |
@@ -62,29 +64,39 @@
 
 ## 快速安装
 
+官方双仓地址：**[GitHub（国际源）](https://github.com/huhichao/BoltDL)** · **[Gitee（国内高速镜像）](https://gitee.com/chaocloud/BoltDL/)**
+
 ### 桌面版（小白推荐）
 
-前往 **[GitHub Releases 最新版本页](https://github.com/huhichao/BoltDL/releases/latest)** 直接下载：
+前往 **[GitHub Releases 最新版本页](https://github.com/huhichao/BoltDL/releases/latest)** 或 **[Gitee Releases 国内镜像页](https://gitee.com/chaocloud/BoltDL/releases)** 直接下载：
 
 | 系统平台 | 下载文件 | 安装方式 |
 | :--- | :--- | :--- |
 | **macOS（Apple Silicon / M 系列芯片）** | `BoltDL-macos-arm64.dmg` | 双击打开 `.dmg`，按指引将 `BoltDL` 拖进 **Applications（应用程序）** |
 | **macOS（Intel 芯片）** | `BoltDL-macos-x64.dmg` | 双击打开 `.dmg`，按指引将 `BoltDL` 拖进 **Applications（应用程序）** |
-| **Windows 10 / 11 安装版（小白推荐）** | `BoltDL-windows-x64-setup.exe` | 双击运行安装向导，**可自选安装目录**，自动创建桌面快捷方式与卸载入口 |
+| **Windows 10 / 11 安装版（小白推荐）** | `BoltDL-windows-x64-setup.exe` | 全新超轻量 **NSIS 安装向导（~2 MB）**，免管理员权限、**可自选安装目录**，自动创建桌面快捷方式与卸载入口 |
 | **Windows 10 / 11 绿色便携版** | `BoltDL-windows-x64.exe` | 单文件免安装，双击即可使用 |
 
-也支持**一行命令自动安装**：
+也支持**一行命令自动安装**（支持 GitHub 与 Gitee 国内加速双源）：
 
 **macOS**（自动识别芯片、装入「应用程序」并自动清除首次安全拦截）：
 
 ```bash
+# GitHub 国际源
 curl -fsSL https://raw.githubusercontent.com/huhichao/BoltDL/main/scripts/install.sh | bash
+
+# Gitee 国内镜像加速
+curl -fsSL https://gitee.com/chaocloud/BoltDL/raw/main/scripts/install.sh | BOLTDL_MIRROR=gitee bash
 ```
 
 **Windows（PowerShell）**（自动下载 `BoltDL.exe` 并创建桌面与开始菜单快捷方式）：
 
 ```powershell
+# GitHub 国际源
 irm https://raw.githubusercontent.com/huhichao/BoltDL/main/scripts/install.ps1 | iex
+
+# Gitee 国内镜像加速
+$env:BOLTDL_MIRROR='gitee'; irm https://gitee.com/chaocloud/BoltDL/raw/main/scripts/install.ps1 | iex
 ```
 
 > **首次打开系统安全提示说明（免费开源未签名软件常见）**
@@ -95,7 +107,7 @@ irm https://raw.githubusercontent.com/huhichao/BoltDL/main/scripts/install.ps1 |
 
 ### 浏览器扩展（Chrome / Edge / Brave / Arc / Firefox）
 
-安装轻量级（仅 ~65 KB）官方浏览器扩展，点击下载即可自动携带 Cookie / Referer 交由 BoltDL 满速接管，并支持页面媒体流嗅探与批量抓取：
+安装轻量级（仅 ~37 KB，桌面端也已离线内置）官方浏览器扩展，点击下载即可自动携带 Cookie / Referer 交由 BoltDL 满速接管，支持弹窗直接打开已完成文件、页面媒体流嗅探与批量抓取：
 
 | 浏览器 | Release 扩展包 | 安装方式 |
 | :--- | :--- | :--- |
@@ -110,7 +122,7 @@ irm https://raw.githubusercontent.com/huhichao/BoltDL/main/scripts/install.ps1 |
 
 ### 命令行版（`boltdl-cli` · ~8 ms 瞬启）
 
-喜欢终端或脚本批量下载的用户，可以直接在 **[GitHub Releases](https://github.com/huhichao/BoltDL/releases/latest)** 下载独立的 `boltdl-cli`：
+喜欢终端或脚本批量下载的用户，可以直接在 **[GitHub Releases](https://github.com/huhichao/BoltDL/releases/latest)** 或 **[Gitee Releases](https://gitee.com/chaocloud/BoltDL/releases)** 下载独立的 `boltdl-cli`：
 
 | 系统平台 | 下载文件 |
 | :--- | :--- |
@@ -129,6 +141,9 @@ boltdl-cli https://example.com/private.tar.gz -e https://example.com -b "sid=xxx
 boltdl-cli "magnet:?xt=urn:btih:..." -d ~/Downloads
 boltdl-cli ./ubuntu.torrent -d ~/Downloads
 boltdl-cli "thunder://QUFodHRwczovL2V4YW1wbGUuY29tL2ZpbGUuemlwWlo="
+
+# 解析并下载网页视频 / 媒体流（按需自动托管 yt-dlp / ffmpeg）
+boltdl-cli "https://example.com/video" --media -f 1080p -d ~/Downloads
 ```
 
 ---
@@ -170,7 +185,10 @@ boltdl-cli "thunder://QUFodHRwczovL2V4YW1wbGUuY29tL2ZpbGUuemlwWlo="
 需要安装 [Rust](https://rustup.rs/)（Edition 2024，最新 stable）：
 
 ```bash
+# GitHub
 git clone https://github.com/huhichao/BoltDL.git
+# 或 Gitee（国内镜像）
+# git clone https://gitee.com/chaocloud/BoltDL.git
 cd BoltDL
 
 cargo test --workspace                 # 运行全部测试
@@ -198,7 +216,7 @@ BoltDL 是一款通用型开源文件下载与传输工具，仅供合法的个�
 - **技术中立与合法合规**：BoltDL 仅作为本地传输工具运行，**不存储、不索引、不代理、不分发任何第三方资源**，亦不用于绕过 DRM 版权保护、付费墙或访问控制。使用者须严格遵守所在国家/地区的法律法规、知识产权法规及目标网站的服务条款（ToS），仅下载您拥有合法权限、获得授权或依法可获取的内容。
 - **行为与责任自负**：使用者应对其自行输入的链接、种子/磁力、流媒体地址及下载/传输的一切内容承担全部法律责任。因违规使用、侵权下载或高频请求引发的版权纠纷、账号受限/封禁、IP 限流或其他后果，均与本项目及作者无关。
 - **无第三方关联与外部组件说明**：本项目为独立开源软件，与文档中提及的任何第三方网站、视频平台或协议方无隶属、合作或背书关系。按需调用的外部开源组件（如 `yt-dlp`、`ffmpeg`、`deno`）均为独立的第三方项目，受其各自开源协议与条款约束。
-- **纯本地处理与免费防骗提示**：所有下载任务、浏览器 Cookie、请求头及访问令牌均仅在您本机处理，不会上传至任何开发者服务器。BoltDL 通过本 GitHub 仓库**完全免费开源发布**，请警惕任何二次打包、植入广告或付费倒卖行为。
+- **纯本地处理与免费防骗提示**：所有下载任务、浏览器 Cookie、请求头及访问令牌均仅在您本机处理，不会上传至任何开发者服务器。BoltDL 通过官方 [GitHub](https://github.com/huhichao/BoltDL) 与 [Gitee](https://gitee.com/chaocloud/BoltDL/) 仓库**完全免费开源发布**，请警惕任何二次打包、植入广告或付费倒卖行为。
 - **按“原样”提供（AS IS）**：依据 [MIT License](./LICENSE)，本软件按“原样”提供，不附带任何明示或暗示的担保。在任何情况下，作者及贡献者均不对因使用或无法使用本软件导致的任何直接或间接损失、数据丢失或服务中断承担法律责任。
 
 ---

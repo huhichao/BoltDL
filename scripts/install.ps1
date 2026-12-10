@@ -1,8 +1,25 @@
 $ErrorActionPreference = "Stop"
 
 $Repo = "huhichao/BoltDL"
+$GiteeRepo = "chaocloud/BoltDL"
 $Asset = "BoltDL-windows-x64.exe"
+$Mirror = if ($env:BOLTDL_MIRROR) { $env:BOLTDL_MIRROR.ToLowerInvariant() } else { "github" }
 $DownloadUrl = "https://github.com/$Repo/releases/latest/download/$Asset"
+
+if ($Mirror -eq "gitee") {
+    Write-Host "Resolving latest release from Gitee mirror ($GiteeRepo)..." -ForegroundColor Cyan
+    try {
+        $GiteeRelease = Invoke-RestMethod -Uri "https://gitee.com/api/v5/repos/$GiteeRepo/releases/latest" -UseBasicParsing -TimeoutSec 15
+        $GiteeAsset = $GiteeRelease.assets | Where-Object { $_.name -eq $Asset } | Select-Object -First 1
+        if ($GiteeAsset -and $GiteeAsset.browser_download_url) {
+            $DownloadUrl = $GiteeAsset.browser_download_url
+        } else {
+            Write-Host "Gitee release asset not found yet; falling back to GitHub..." -ForegroundColor Yellow
+        }
+    } catch {
+        Write-Host "Gitee API unreachable; falling back to GitHub..." -ForegroundColor Yellow
+    }
+}
 
 $InstallDir = Join-Path $env:LOCALAPPDATA "BoltDL"
 $ExePath = Join-Path $InstallDir "BoltDL.exe"

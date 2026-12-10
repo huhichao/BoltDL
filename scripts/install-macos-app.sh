@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="BoltDL"
 BUNDLE_ID="com.boltdl.desktop"
-VERSION="${VERSION:-0.2.0}"
+VERSION="${VERSION:-0.3.0}"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 SKIP_BUILD=0
 

@@ -91,7 +91,7 @@ fn main() {
         res.set_manifest(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.3.0.0" processorArchitecture="*" name="com.boltdl.desktop" type="win32"/>
+  <assemblyIdentity version="0.3.1.0" processorArchitecture="*" name="com.boltdl.desktop" type="win32"/>
   <description>BoltDL - Fast Native Rust Downloader</description>
   <dependency>
     <dependentAssembly>

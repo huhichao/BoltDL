@@ -44,6 +44,13 @@ const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
 const STALL_CHECK_WINDOW: Duration = Duration::from_secs(8);
 const STALL_MIN_BPS: f64 = 4096.0; // < 4 KiB/s unthrottled for 8s triggers fresh reconnect
 
+/// Estimate remaining seconds without panicking when speed is zero.
+fn estimate_eta_secs(total_bytes: u64, downloaded_bytes: u64, speed_bps: u64) -> Option<u64> {
+    total_bytes
+        .saturating_sub(downloaded_bytes)
+        .checked_div(speed_bps)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseDecision {
     Minimize,
@@ -2093,8 +2100,7 @@ impl DownloadManager {
                                 if eta_secs.is_some() {
                                     t.eta_secs = eta_secs;
                                 } else if let (Some(tot), Some(spd)) = (t.total_size, speed_bps) {
-                                    let rem = tot.saturating_sub(t.downloaded_bytes);
-                                    t.eta_secs = (spd > 0).then_some(rem / spd);
+                                    t.eta_secs = estimate_eta_secs(tot, t.downloaded_bytes, spd);
                                 }
                                 t.status_detail = stream_detail;
                             }
@@ -2889,14 +2895,9 @@ impl DownloadManager {
                                 None => cur_bytes,
                             };
                             t.speed_bps = speed_bps;
-                            t.eta_secs = t.total_size.and_then(|total| {
-                                let rem = total.saturating_sub(t.downloaded_bytes);
-                                if speed_bps > 0 {
-                                    Some(rem / speed_bps)
-                                } else {
-                                    None
-                                }
-                            });
+                            t.eta_secs = t
+                                .total_size
+                                .and_then(|total| estimate_eta_secs(total, t.downloaded_bytes, speed_bps));
                             if let Some((segs, active_w)) = seg_snap {
                                 t.segments = segs;
                                 t.active_workers = active_w;
@@ -4361,5 +4362,13 @@ mod tests {
         mgr.shutdown_async().await;
         server.abort();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_estimate_eta_secs_handles_zero_speed() {
+        assert_eq!(estimate_eta_secs(1024, 256, 0), None);
+        assert_eq!(estimate_eta_secs(1024, 2048, 0), None);
+        assert_eq!(estimate_eta_secs(1024, 256, 128), Some(6));
+        assert_eq!(estimate_eta_secs(1024, 2048, 128), Some(0));
     }
 }

@@ -1927,23 +1927,28 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
         ID_SET_CANCEL => close_settings_view(hwnd),
         ID_SET_INSTALL_EXT => open_ext_guide_overlay(hwnd),
         ID_EXT_PRIMARY => {
-            APP_STATE.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    let s = tr(st.snapshot.config.language);
-                    if has_embedded_extension() {
-                        match export_embedded_extension() {
-                            Ok(dir) => {
-                                reveal_in_folder(&dir);
-                                st.ext_guide_status = Some((
-                                    format!("{} {}", s.ext_exported_msg, dir.display()),
-                                    false,
-                                ));
-                            }
-                            Err(e) => {
-                                st.ext_guide_status = Some((e, true));
-                            }
-                        }
-                    } else {
+            if has_embedded_extension() {
+                let res = export_embedded_extension();
+                if let Ok(ref dir) = res {
+                    // Release/avoid holding APP_STATE borrow across ShellExecuteW, which pumps messages.
+                    reveal_in_folder(dir);
+                }
+                APP_STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        let s = tr(st.snapshot.config.language);
+                        st.ext_guide_status = Some(match res {
+                            Ok(dir) => (
+                                format!("{} {}", s.ext_exported_msg, dir.display()),
+                                false,
+                            ),
+                            Err(e) => (e, true),
+                        });
+                    }
+                });
+            } else {
+                APP_STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        let s = tr(st.snapshot.config.language);
                         match st
                             .manager
                             .add_download(DownloadRequest::new(EXTENSION_RELEASE_ZIP_URL))
@@ -1959,8 +1964,8 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
                             }
                         }
                     }
-                }
-            });
+                });
+            }
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         ID_EXT_COPY_PATH => {
@@ -4843,6 +4848,28 @@ unsafe extern "system" fn main_wnd_proc(
                         });
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
+                    HitAction::Open(id) => {
+                        // Drop APP_STATE borrow before ShellExecuteW so reentrant WM_APP_REFRESH cannot panic.
+                        let path = APP_STATE.with(|c| {
+                            c.borrow()
+                                .as_ref()
+                                .and_then(|st| st.manager.get_task(id))
+                                .map(|t| t.final_path)
+                        });
+                        if let Some(path) = path {
+                            open_file(&path);
+                        }
+                    }
+                    HitAction::Reveal(id) => {
+                        let task = APP_STATE.with(|c| {
+                            c.borrow()
+                                .as_ref()
+                                .and_then(|st| st.manager.get_task(id))
+                        });
+                        if let Some(task) = task {
+                            reveal_task_in_folder(&task);
+                        }
+                    }
                     other => {
                         let theme_changed = APP_STATE.with(|c| {
                             let mut changed_dark = None;
@@ -4870,16 +4897,6 @@ unsafe extern "system" fn main_wnd_proc(
                                     }
                                     HitAction::Delete(id) => {
                                         let _ = st.manager.remove(id, false);
-                                    }
-                                    HitAction::Open(id) => {
-                                        if let Some(t) = st.manager.get_task(id) {
-                                            open_file(&t.final_path);
-                                        }
-                                    }
-                                    HitAction::Reveal(id) => {
-                                        if let Some(t) = st.manager.get_task(id) {
-                                            reveal_task_in_folder(&t);
-                                        }
                                     }
                                     _ => {}
                                 }

@@ -25,7 +25,7 @@ try {
         if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
             $Version = $Matches[1]
         } else {
-            $Version = "0.3.0"
+            $Version = "0.3.1"
         }
     }
 

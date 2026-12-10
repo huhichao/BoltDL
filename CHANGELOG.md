@@ -6,6 +6,26 @@ All notable changes to **BoltDL** are documented in this file.
 
 ---
 
+## [v0.3.1] - 2026-12-11
+
+### English
+
+#### Fixed
+- **Zero-Speed Media ETA Divide-by-Zero Crash**: Replaced eager `(spd > 0).then_some(rem / spd)` with safe checked division (`estimate_eta_secs`) in media & task progress updates so zero instantaneous speed no longer panics and aborts the app.
+- **Windows `ShellExecuteW` Reentrant `RefCell` Panic**: Released the `APP_STATE` `RefCell` borrow before invoking `open_file`, `reveal_task_in_folder`, and `reveal_in_folder` on card button clicks and extension export, preventing reentrant `WM_APP_REFRESH` message dispatch from panicking with `RefCell already borrowed`.
+
+---
+
+### 简体中文
+
+#### 修复
+- **修复媒体下载瞬时速度为 0 时的除零闪退**：将媒体与任务 ETA 计算中急切求值的 `(spd > 0).then_some(rem / spd)` 替换为安全整除（`estimate_eta_secs` / `checked_div`），避免下载速度归零时触发除零 Panic 导致程序退出。
+- **修复 Windows 下 `ShellExecuteW` 消息重入引起的 `RefCell` 崩溃**：在点击任务卡片“打开/在文件夹中显示”及导出浏览器扩展前先释放 `APP_STATE` 的 `RefCell` 借用，避免 `ShellExecuteW` 同步派发 `WM_APP_REFRESH` 时触发 `RefCell already borrowed` 闪退。
+
+**Full Changelog**: https://github.com/huhichao/BoltDL/compare/v0.3.0...v0.3.1
+
+---
+
 ## [v0.3.0] - 2026-12-10
 
 ### English

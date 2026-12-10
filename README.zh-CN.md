@@ -16,7 +16,7 @@
   <a href="https://github.com/huhichao/BoltDL/releases/latest"><img src="https://img.shields.io/github/v/release/huhichao/BoltDL?label=Release&color=0F6FFF" alt="Latest Release"></a>
   <a href="https://github.com/huhichao/BoltDL/actions"><img src="https://img.shields.io/github/actions/workflow/status/huhichao/BoltDL/ci.yml?branch=main&label=CI" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-222222" alt="macOS and Windows">
-  <img src="https://img.shields.io/badge/安装包-~2%20MB-0F6FFF" alt="~2 MB 安装包">
+  <img src="https://img.shields.io/badge/安装包-1.75%20MB%20(Win)-0F6FFF" alt="1.75 MB Windows 安装包">
   <img src="https://img.shields.io/badge/Startup-~5%20ms-2EA043" alt="5 ms Startup">
   <img src="https://img.shields.io/badge/RAM-4.1%20MB%20(Win)-0F6FFF" alt="4.1 MB RAM">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043.svg" alt="MIT License"></a>
@@ -38,14 +38,14 @@
 
 ## 为什么选 BoltDL？
 
-- **约 ~2 MB 超轻量安装包**：Windows 安装程序全新升级为 **NSIS 固实 LZMA 打包**（仅 ~75 KB 引导头与 ~100 KB 卸载器，较旧版 Inno Setup 体积近乎减半，压缩至约 **~2 MB**）；macOS `.dmg` 仅 **~2.2 MB**，即使已完整内置原生 BitTorrent、离线浏览器扩展与流媒体引擎，依旧轻巧干净、随下随用。
+- **仅 1.75 MB 超轻量 Windows 安装包**：Windows 安装程序全新升级为 **NSIS 固实 LZMA 打包**（仅 ~75 KB 引导头与 ~100 KB 卸载器，较旧版 3.78 MB Inno Setup 体积直降超 50%，实测仅 **1.75 MB**）；macOS `.dmg` 仅 **2.29 MB**，即使已完整内置原生 BitTorrent、离线浏览器扩展与流媒体引擎，依旧轻巧干净、随下随用。
 - **毫秒级启动（`~5 ms`）**：Windows 桌面端实测 **~5 ms** 启动、**4.1 MB** 内存占用；独立命令行版 `boltdl-cli` 同样毫秒级瞬启。
 - **纯正原生质感 & 零空闲 CPU**：macOS 配备原生毛玻璃侧边栏、`NSStatusItem` 顶部菜单栏实时网速与零轮询事件推送（0% 空闲 CPU）；Windows 原生深浅标题栏、清晰字体与系统托盘常驻。
-- **HTTP、P2P、网页流媒体与 HuggingFace 一网打尽**：多线程 HTTP 跑满宽带并内置 **HuggingFace 专项加速与 Token 鉴权**、**原生支持 BitTorrent P2P**（`magnet:?` 磁力链、本地 `.torrent` 种子及 `https://.../*.torrent` 直链一步自动下载，支持 DHT + PEX + uTP + UPnP，**平时零启动/零内存开销，下完自动停止做种**）、**通用网页视频与媒体流引擎**（支持勾选「解析网页视频」按需调用 `yt-dlp`/`ffmpeg`/`deno` 解析与合并）、**自动解码 `thunder://` / `qqdl://` / `flashget://` 专链**、**直接粘贴浏览器 `curl` 命令自动带齐 Cookie / Referer 请求头**、右键支持刷新过期直链续传、**下载过程中随时打开所在目录**，内置 **简体中文 / English** 双语。
+- **HTTP、P2P、网页流媒体与 HuggingFace 一网打尽**：多线程 HTTP 跑满宽带并内置 **HuggingFace 专项加速与 Token 鉴权**、**原生支持 BitTorrent P2P**（`magnet:?` 磁力链、本地 `.torrent` 种子及 `https://.../*.torrent` 直链一步自动下载，支持 DHT + PEX + uTP + UPnP，**平时零启动/零内存开销，下完自动停止做种**）、**配合浏览器扩展一键下载网页视频与媒体流**（自动携带登录态 Cookie，按需调用 `yt-dlp`/`ffmpeg`/`deno` 解析与合并）、**自动解码 `thunder://` / `qqdl://` / `flashget://` 专链**、**直接粘贴浏览器 `curl` 命令自动带齐 Cookie / Referer 请求头**、右键支持刷新过期直链续传、**下载过程中随时打开所在目录**，内置 **简体中文 / English** 双语。
 
 | 实测指标 | **BoltDL（纯 Rust 原生）** | 常见套壳下载器 |
 | :--- | :--- | :--- |
-| **安装包体积** | **~2 MB**（Windows NSIS 安装包）· **~2.2 MB**（macOS `.dmg`） | 80 – 150+ MB |
+| **安装包体积** | **1.75 MB**（Windows NSIS 安装包）· **2.29 MB**（macOS `.dmg`） | 80 – 150+ MB |
 | **引擎 / Windows 启动** | **~5 ms**（Windows 桌面端实测）· **~5–8 ms**（`boltdl-cli`） | 1,000 – 3,000 ms |
 | **桌面窗口就绪** | **~5 ms**（Windows Win32）· **~0.3 – 0.6 s**（macOS `.app`） | 1.5 – 4+ s |
 | **空闲内存占用** | **4.1 MB**（Windows 实测）· **~32 MB**（macOS Retina 窗口） | 150 – 400+ MB |
@@ -74,7 +74,7 @@
 | :--- | :--- | :--- |
 | **macOS（Apple Silicon / M 系列芯片）** | `BoltDL-macos-arm64.dmg` | 双击打开 `.dmg`，按指引将 `BoltDL` 拖进 **Applications（应用程序）** |
 | **macOS（Intel 芯片）** | `BoltDL-macos-x64.dmg` | 双击打开 `.dmg`，按指引将 `BoltDL` 拖进 **Applications（应用程序）** |
-| **Windows 10 / 11 安装版（小白推荐）** | `BoltDL-windows-x64-setup.exe` | 全新超轻量 **NSIS 安装向导（~2 MB）**，免管理员权限、**可自选安装目录**，自动创建桌面快捷方式与卸载入口 |
+| **Windows 10 / 11 安装版（小白推荐）** | `BoltDL-windows-x64-setup.exe` | 全新超轻量 **NSIS 安装向导（1.75 MB）**，免管理员权限、**可自选安装目录**，自动创建桌面快捷方式与卸载入口 |
 | **Windows 10 / 11 绿色便携版** | `BoltDL-windows-x64.exe` | 单文件免安装，双击即可使用 |
 
 也支持**一行命令自动安装**（支持 GitHub 与 Gitee 国内加速双源）：
@@ -107,7 +107,7 @@ $env:BOLTDL_MIRROR='gitee'; irm https://gitee.com/chaocloud/BoltDL/raw/main/scri
 
 ### 浏览器扩展（Chrome / Edge / Brave / Arc / Firefox）
 
-安装轻量级（仅 ~37 KB，桌面端也已离线内置）官方浏览器扩展，点击下载即可自动携带 Cookie / Referer 交由 BoltDL 满速接管，支持弹窗直接打开已完成文件、页面媒体流嗅探与批量抓取：
+安装轻量级（仅 ~40 KB，桌面端也已离线内置）官方浏览器扩展，点击下载即可自动携带 Cookie / Referer 交由 BoltDL 满速接管，支持弹窗直接打开已完成文件、页面媒体流嗅探与批量抓取：
 
 | 浏览器 | Release 扩展包 | 安装方式 |
 | :--- | :--- | :--- |

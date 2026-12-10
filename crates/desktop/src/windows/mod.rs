@@ -13,7 +13,7 @@ use crate::platform::{
 use boltdl_core::{
     format_speed, parse_header_lines, theme_button_label, tr, BridgeHandle, BridgeHooks,
     CloseDecision, DownloadManager, DownloadRequest, DownloadTask, EngineEvent, EngineSnapshot,
-    Language, MediaMode, TaskId, TaskStatus, ThemeMode,
+    Language, TaskId, TaskStatus, ThemeMode,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -106,7 +106,6 @@ const ID_ADD_OK: usize = 1006;
 const ID_ADD_CANCEL: usize = 1007;
 const ID_ADD_HEADERS: usize = 1008;
 const ID_ADD_TORRENT: usize = 1009;
-const ID_ADD_PARSE_VIDEO: usize = 1010;
 
 const ID_SET_DIR: usize = 2001;
 const ID_SET_BROWSE: usize = 2002;
@@ -438,7 +437,6 @@ struct WinAppState {
     startup_ms: f64,
     overlay: Option<OverlayKind>,
     overlay_card_rect: Option<RECT>,
-    add_parse_web_video: bool,
     ext_guide_status: Option<(String, bool)>,
     ext_path_copied: bool,
     alert: Option<AlertOverlay>,
@@ -805,7 +803,6 @@ struct AddCardLayout {
     name_box: RECT,
     thr_label: RECT,
     thr_box: RECT,
-    parse_video_checkbox: RECT,
     torrent_btn: RECT,
     cancel_btn: RECT,
     ok_btn: RECT,
@@ -814,7 +811,7 @@ struct AddCardLayout {
 fn compute_add_layout(width: i32, height: i32, dpi: u32) -> AddCardLayout {
     let pad = scale(22, dpi);
     let cw = scale(540, dpi).min((width - scale(48, dpi)).max(scale(360, dpi)));
-    let ch = scale(480, dpi);
+    let ch = scale(446, dpi);
     let cx = (width - cw) / 2;
     let cy = ((height - ch) / 2).max(scale(16, dpi));
     let card = rect_xywh(cx, cy, cw, ch);
@@ -868,8 +865,6 @@ fn compute_add_layout(width: i32, height: i32, dpi: u32) -> AddCardLayout {
     y += scale(22, dpi);
     let name_box = rect_xywh(inner_x, y, name_w, scale(34, dpi));
     let thr_box = rect_xywh(inner_x + name_w + col_gap, y, thr_w, scale(34, dpi));
-    y += scale(42, dpi);
-    let parse_video_checkbox = rect_xywh(inner_x, y, scale(210, dpi).min(inner_w), scale(28, dpi));
 
     let btn_h = scale(32, dpi);
     let btn_y = footer_div_y + (footer_h - btn_h) / 2;
@@ -896,7 +891,6 @@ fn compute_add_layout(width: i32, height: i32, dpi: u32) -> AddCardLayout {
         name_box,
         thr_label,
         thr_box,
-        parse_video_checkbox,
         torrent_btn,
         cancel_btn,
         ok_btn,
@@ -1577,7 +1571,6 @@ unsafe fn open_add_overlay(hwnd: HWND, prefill: Option<String>) {
         let st = b.as_mut().unwrap();
         st.view = ActiveView::Tasks;
         st.overlay = Some(OverlayKind::Add);
-        st.add_parse_web_video = false;
         st.hovered_hit = None;
         let cfg = st.manager.config();
         (cfg.clone(), cfg.language, st.dark_mode)
@@ -1851,14 +1844,6 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
                 }
             }
         }
-        ID_ADD_PARSE_VIDEO => {
-            APP_STATE.with(|c| {
-                if let Some(st) = c.borrow_mut().as_mut() {
-                    st.add_parse_web_video = !st.add_parse_web_video;
-                }
-            });
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
         ID_ADD_CANCEL => close_overlay(hwnd),
         ID_ADD_OK => {
             let url = get_control_text(hwnd, ID_ADD_URL);
@@ -1882,18 +1867,12 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
                     } else {
                         Some(name.trim().to_string())
                     };
-                    let media_mode = if st.add_parse_web_video {
-                        MediaMode::ForceMedia
-                    } else {
-                        MediaMode::Auto
-                    };
-                    let res = st.manager.add_batch_with_options(
+                    let res = st.manager.add_batch_with_headers(
                         &url,
                         &extra_headers,
                         save_dir,
                         fname,
                         threads,
-                        media_mode,
                     );
                     st.snapshot = st.manager.snapshot();
                     (res.iter().any(|r| r.is_ok()), st.snapshot.config.language)
@@ -3392,26 +3371,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                     );
                     draw_input_box(&mut canvas, lay.thr_box, st.focused_edit == Some(ID_ADD_THREADS), &pal, dpi, bw);
-
-                    let pv_hov = !alert_on_top && hovered_hit == Some(hits.len());
-                    draw_checkbox(
-                        &mut canvas,
-                        lay.parse_video_checkbox,
-                        s.add_parse_web_video,
-                        st.add_parse_web_video,
-                        pv_hov,
-                        &pal,
-                        dpi,
-                        f_meta,
-                        f_body,
-                    );
-                    if !alert_on_top {
-                        hits.push(HitZone {
-                            rect: lay.parse_video_checkbox,
-                            action: HitAction::FormBtn(ID_ADD_PARSE_VIDEO),
-                            pointer: true,
-                        });
-                    }
 
                     if !alert_on_top {
                         for (fid, r) in [
@@ -5301,7 +5260,6 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
                 startup_ms,
                 overlay: None,
                 overlay_card_rect: None,
-                add_parse_web_video: false,
                 ext_guide_status: None,
                 ext_path_copied: false,
                 alert: None,

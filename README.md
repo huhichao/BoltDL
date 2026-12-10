@@ -16,7 +16,7 @@
   <a href="https://github.com/huhichao/BoltDL/releases/latest"><img src="https://img.shields.io/github/v/release/huhichao/BoltDL?label=Release&color=0F6FFF" alt="Latest Release"></a>
   <a href="https://github.com/huhichao/BoltDL/actions"><img src="https://img.shields.io/github/actions/workflow/status/huhichao/BoltDL/ci.yml?branch=main&label=CI" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-222222" alt="macOS and Windows">
-  <img src="https://img.shields.io/badge/Installer-~2%20MB-0F6FFF" alt="~2 MB Installer">
+  <img src="https://img.shields.io/badge/Installer-1.75%20MB%20(Win)-0F6FFF" alt="1.75 MB Windows Installer">
   <img src="https://img.shields.io/badge/Startup-~5%20ms-2EA043" alt="5 ms Startup">
   <img src="https://img.shields.io/badge/RAM-4.1%20MB%20(Win)-0F6FFF" alt="4.1 MB RAM">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043.svg" alt="MIT License"></a>
@@ -38,14 +38,14 @@
 
 ## Why BoltDL?
 
-- **Tiny ~2 MB Installer**: Just **~2 MB** for the new **NSIS solid-LZMA Windows installer** (`BoltDL-windows-x64-setup.exe`, ~75 KB stub & ~100 KB uninstaller — cut nearly in half from the legacy Inno Setup build) and **~2.2 MB** for macOS (`.dmg`), even with native BitTorrent, offline browser extension, and media stream support built in.
+- **Tiny 1.75 MB Windows Installer**: Just **1.75 MB** for the new **NSIS solid-LZMA Windows installer** (`BoltDL-windows-x64-setup.exe`, ~75 KB stub & ~100 KB uninstaller — cut by over 50% from the legacy 3.78 MB Inno Setup build) and **2.29 MB** for macOS (`.dmg`), even with native BitTorrent, offline browser extension, and media stream support built in.
 - **Millisecond Startup (`~5 ms`)**: Measured **~5 ms** cold startup and **4.1 MB** RAM on Windows, with equally instant `boltdl-cli` initialization.
 - **True Native Feel & 0% Idle CPU**: Translucent vibrancy sidebar, `NSStatusItem` live menu bar speed, and event-driven wakeups (0% idle CPU) on macOS; crisp ClearType UI, dark/light titlebar, and system tray on Windows.
 - **HTTP, P2P, Media Streams & HuggingFace All-in-One**: Multi-connection HTTP acceleration with dedicated **HuggingFace optimization & token support**, **native BitTorrent P2P** (`magnet:?`, local `.torrent`, and one-step auto-start on `https://.../*.torrent` links with DHT + PEX + uTP + UPnP and zero idle overhead), **generic web video & media stream downloads** (HLS/DASH/web pages via on-demand `yt-dlp` / `ffmpeg` / `deno`), **automatic `thunder://` / `qqdl://` / `flashget://` decoding**, **paste browser "Copy as cURL" snippets directly**, right-click to refresh expired signed URLs without losing progress, and **English / 简体中文** UI.
 
 | Metric (Measured) | **BoltDL (Pure Rust Native)** | Typical Web-Wrapped Downloaders |
 | :--- | :--- | :--- |
-| **Installer Size** | **~2 MB** (Windows NSIS `.exe`) · **~2.2 MB** (macOS `.dmg`) | 80 – 150+ MB |
+| **Installer Size** | **1.75 MB** (Windows NSIS `.exe`) · **2.29 MB** (macOS `.dmg`) | 80 – 150+ MB |
 | **Engine / Windows Startup** | **~5 ms** (Windows Desktop) · **~5–8 ms** (`boltdl-cli`) | 1,000 – 3,000 ms |
 | **Desktop Window Ready** | **~5 ms** (Windows Win32) · **~0.3 – 0.6 s** (macOS `.app`) | 1.5 – 4+ s |
 | **Idle Memory Usage** | **4.1 MB** (Windows measured) · **~32 MB** (macOS Retina window) | 150 – 400+ MB |
@@ -74,7 +74,7 @@ Download directly from **[GitHub Releases](https://github.com/huhichao/BoltDL/re
 | :--- | :--- | :--- |
 | **macOS (Apple Silicon, M-series)** | `BoltDL-macos-arm64.dmg` | Double-click `.dmg`, follow the visual guide to drag `BoltDL` into **Applications** |
 | **macOS (Intel)** | `BoltDL-macos-x64.dmg` | Double-click `.dmg`, follow the visual guide to drag `BoltDL` into **Applications** |
-| **Windows 10 / 11 Installer (Recommended)** | `BoltDL-windows-x64-setup.exe` | Ultra-lightweight **NSIS (~2 MB)** setup wizard — custom install folder, no UAC required, Desktop & Start Menu shortcuts |
+| **Windows 10 / 11 Installer (Recommended)** | `BoltDL-windows-x64-setup.exe` | Ultra-lightweight **NSIS (1.75 MB)** setup wizard — custom install folder, no UAC required, Desktop & Start Menu shortcuts |
 | **Windows 10 / 11 Portable** | `BoltDL-windows-x64.exe` | Portable single file — **double-click to run** |
 
 Or install in **one command**:
@@ -107,7 +107,7 @@ $env:BOLTDL_MIRROR='gitee'; irm https://gitee.com/chaocloud/BoltDL/raw/main/scri
 
 ### Browser Extension (Chrome / Edge / Brave / Arc / Firefox)
 
-Install the lightweight (~37 KB) companion browser extension (also bundled offline inside the Desktop app) to seamlessly capture browser downloads with cookies & referer, sniff page media streams, open completed files from the popup, and batch-grab links:
+Install the lightweight (~40 KB) companion browser extension (also bundled offline inside the Desktop app) to seamlessly capture browser downloads with cookies & referer, sniff page media streams, open completed files from the popup, and batch-grab links:
 
 | Browser | Release Package | How to Install |
 | :--- | :--- | :--- |

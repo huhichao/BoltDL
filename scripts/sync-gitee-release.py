@@ -211,7 +211,7 @@ def main() -> int:
         up_status, up_data = api_request("PATCH", f"/repos/{owner}/{repo}/releases/{release_id}", token, payload=release_payload)
         if not (200 <= up_status < 300):
             raise RuntimeError(f"Failed to update Gitee release: HTTP {up_status} {redact(str(up_data), token)}")
-    elif status == 404:
+    elif status == 404 or (status == 200 and (data is None or data == {} or data == "")):
         print(f"Creating Gitee release for {tag}...")
         cr_status, cr_data = api_request("POST", f"/repos/{owner}/{repo}/releases", token, payload=release_payload)
         if not (200 <= cr_status < 300) or not isinstance(cr_data, dict) or "id" not in cr_data:

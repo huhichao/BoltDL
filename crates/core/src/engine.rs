@@ -4,8 +4,8 @@ use crate::media::{
 };
 use crate::model::{
     now_unix_secs, AppConfig, BtPhase, CoreError, CoreResult, DownloadRequest, DownloadTask,
-    EngineEvent, EngineSnapshot, EphemeralCookie, MediaMode, MediaPhase, SegmentProgress, TaskId,
-    TaskKind, TaskStatus, ThemeMode,
+    EngineEvent, EngineSnapshot, EphemeralCookie, MediaPhase, SegmentProgress, TaskId, TaskKind,
+    TaskStatus, ThemeMode,
 };
 use crate::probe::{
     apply_custom_headers, is_huggingface_auth_host, is_huggingface_host, is_local_torrent_file,
@@ -1214,25 +1214,6 @@ impl DownloadManager {
         filename_if_single: Option<String>,
         connections: Option<usize>,
     ) -> Vec<CoreResult<TaskId>> {
-        self.add_batch_with_options(
-            raw_text,
-            extra_headers,
-            save_dir,
-            filename_if_single,
-            connections,
-            MediaMode::Auto,
-        )
-    }
-
-    pub fn add_batch_with_options(
-        &self,
-        raw_text: &str,
-        extra_headers: &[(String, String)],
-        save_dir: Option<PathBuf>,
-        filename_if_single: Option<String>,
-        connections: Option<usize>,
-        media_mode: MediaMode,
-    ) -> Vec<CoreResult<TaskId>> {
         let requests = parse_download_inputs(
             raw_text,
             extra_headers,
@@ -1242,10 +1223,7 @@ impl DownloadManager {
         );
         requests
             .into_iter()
-            .map(|mut req| {
-                req.media_mode = media_mode;
-                self.add_download(req)
-            })
+            .map(|req| self.add_download(req))
             .collect()
     }
 
@@ -4383,35 +4361,5 @@ mod tests {
         mgr.shutdown_async().await;
         server.abort();
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn test_add_batch_with_options_respects_media_mode() {
-        let mgr = DownloadManager::with_ephemeral_runtime(tokio::runtime::Handle::current()).unwrap();
-        let res_auto = mgr.add_batch_with_options(
-            "https://video.example.com/watch?v=abc",
-            &[],
-            None,
-            None,
-            None,
-            MediaMode::Auto,
-        );
-        let id_auto = res_auto.into_iter().next().unwrap().unwrap();
-        let _ = mgr.pause(id_auto);
-        assert_eq!(mgr.get_task(id_auto).unwrap().kind, TaskKind::Http);
-
-        let res_media = mgr.add_batch_with_options(
-            "https://video.example.com/watch?v=abc",
-            &[],
-            None,
-            None,
-            None,
-            MediaMode::ForceMedia,
-        );
-        let id_media = res_media.into_iter().next().unwrap().unwrap();
-        let _ = mgr.pause(id_media);
-        assert_eq!(mgr.get_task(id_media).unwrap().kind, TaskKind::Media);
-
-        mgr.shutdown_async().await;
     }
 }

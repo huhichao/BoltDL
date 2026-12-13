@@ -14,6 +14,7 @@
 
 <p align="left">
   <a href="https://github.com/huhichao/BoltDL/releases/latest"><img src="https://img.shields.io/github/v/release/huhichao/BoltDL?label=Release&color=0F6FFF" alt="Latest Release"></a>
+  <a href="https://github.com/huhichao/BoltDL/stargazers"><img src="https://img.shields.io/github/stars/huhichao/BoltDL?label=Stars&color=F59E0B" alt="GitHub Stars"></a>
   <a href="https://github.com/huhichao/BoltDL/actions"><img src="https://img.shields.io/github/actions/workflow/status/huhichao/BoltDL/ci.yml?branch=main&label=CI" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-222222" alt="macOS and Windows">
   <img src="https://img.shields.io/badge/安装包-1.75%20MB%20(Win)-0F6FFF" alt="1.75 MB Windows 安装包">
@@ -22,9 +23,9 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043.svg" alt="MIT License"></a>
 </p>
 
-**BoltDL** is a fast, ultra-lightweight, **100% pure-Rust native download manager & CLI** for **macOS and Windows** (~2 MB installer, ~5 ms startup, ~4.1 MB RAM on Windows, native AppKit & Win32 UI).
+**BoltDL** is a fast, ultra-lightweight native download manager & CLI for **macOS and Windows** (1.75 MB Windows installer, ~5 ms startup, 4.1 MB RAM, free & open source).
 
-**BoltDL** 是一款**纯 Rust 原生实现**的极速超轻量跨平台下载器与命令行工具（支持 **macOS & Windows**，约 **~2 MB** 超小安装包、**~5 ms** 极速启动、Windows 实测仅 **4.1 MB** 内存、纯正原生系统质感，免费开源）。
+**BoltDL** 是一款**极速、超轻量、纯原生**的跨平台下载器（支持 **macOS & Windows**，Windows 安装包仅 **1.75 MB**，**~5 ms** 秒开，仅占 **4.1 MB** 内存，干净无广告，免费开源）。
 
 <p align="center">
   <picture>
@@ -38,19 +39,22 @@
 
 ## 为什么选 BoltDL？
 
-- **仅 1.75 MB 超轻量 Windows 安装包**：Windows 安装程序全新升级为 **NSIS 固实 LZMA 打包**（仅 ~75 KB 引导头与 ~100 KB 卸载器，较旧版 3.78 MB Inno Setup 体积直降超 50%，实测仅 **1.75 MB**）；macOS `.dmg` 仅 **2.29 MB**，即使已完整内置原生 BitTorrent、离线浏览器扩展与流媒体引擎，依旧轻巧干净、随下随用。
-- **毫秒级启动（`~5 ms`）**：Windows 桌面端实测 **~5 ms** 启动、**4.1 MB** 内存占用；独立命令行版 `boltdl-cli` 同样毫秒级瞬启。
-- **纯正原生质感 & 零空闲 CPU**：macOS 配备原生毛玻璃侧边栏、`NSStatusItem` 顶部菜单栏实时网速与零轮询事件推送（0% 空闲 CPU）；Windows 原生深浅标题栏、清晰字体与系统托盘常驻。
-- **HTTP、P2P、网页流媒体与 HuggingFace 一网打尽**：多线程 HTTP 跑满宽带并内置 **HuggingFace 专项加速与 Token 鉴权**、**原生支持 BitTorrent P2P**（`magnet:?` 磁力链、本地 `.torrent` 种子及 `https://.../*.torrent` 直链一步自动下载，支持 DHT + PEX + uTP + UPnP，**平时零启动/零内存开销，下完自动停止做种**）、**配合浏览器扩展一键下载网页视频与媒体流**（自动携带登录态 Cookie，按需调用 `yt-dlp`/`ffmpeg`/`deno` 解析与合并）、**自动解码 `thunder://` / `qqdl://` / `flashget://` 专链**、**直接粘贴浏览器 `curl` 命令自动带齐 Cookie / Referer 请求头**、右键支持刷新过期直链续传、**下载过程中随时打开所在目录**，内置 **简体中文 / English** 双语。
+- **超小体积，干净无广告**：Windows 安装包仅 **1.75 MB**、macOS 仅 **2.29 MB**，几秒下完即装即用，彻底告别动辄上百 MB 的臃肿客户端。
+- **一点就开，几乎不占内存**：Windows 桌面端约 **5 ms** 秒开、仅占 **4.1 MB** 内存；后台空闲 **0% CPU**，常驻菜单栏或系统托盘也不会拖慢电脑。
+- **原生颜值，顺手好用**：macOS 原生毛玻璃界面与顶部菜单栏实时网速，Windows 清晰字体与系统托盘常驻，支持深浅色主题自动跟随系统，内置简体中文 / English 双语。
+- **日常下载一网打尽**：
+  - **多线程跑满宽带**：支持断点续传、下载中随时打开文件夹、链接过期右键换链续传，并针对 **HuggingFace** 大模型下载做了专项优化。
+  - **网页视频与媒体流一键下载**：配合浏览器插件自动识别网页视频与音频流，带上当前登录状态一键满速下载并自动合并音视频。
+  - **磁力、种子与专链直接下**：原生支持磁力链（`magnet:?`）、`.torrent` 种子文件、种子直链及迅雷/旋风/快车专链，平时零后台占用、下完自动停止做种。
+  - **浏览器无缝接管**：装好插件后点击网页下载自动接管，还支持批量抓取页面资源、在弹窗里直接打开已完成的文件。
 
-| 实测指标 | **BoltDL（纯 Rust 原生）** | 常见套壳下载器 |
+| 实测对比 | **BoltDL** | 常见下载器 |
 | :--- | :--- | :--- |
-| **安装包体积** | **1.75 MB**（Windows NSIS 安装包）· **2.29 MB**（macOS `.dmg`） | 80 – 150+ MB |
-| **引擎 / Windows 启动** | **~5 ms**（Windows 桌面端实测）· **~5–8 ms**（`boltdl-cli`） | 1,000 – 3,000 ms |
-| **桌面窗口就绪** | **~5 ms**（Windows Win32）· **~0.3 – 0.6 s**（macOS `.app`） | 1.5 – 4+ s |
-| **空闲内存占用** | **4.1 MB**（Windows 实测）· **~32 MB**（macOS Retina 窗口） | 150 – 400+ MB |
+| **安装包体积** | **1.75 MB**（Windows）· **2.29 MB**（macOS） | 80 – 150+ MB |
+| **启动速度** | **~5 ms**（Windows）· **~0.3 – 0.6 s**（macOS） | 1.5 – 4+ s |
+| **空闲内存** | **4.1 MB**（Windows）· **~32 MB**（macOS） | 150 – 400+ MB |
 
-> 说明：macOS 上 ~32 MB 内存与 ~0.3–0.6 s 开窗耗时主要来自苹果 AppKit 与 Retina 显存自身开销，BoltDL 的 Rust 核心引擎本身只占约 **2–3 MB**。
+> 注：macOS 上约 32 MB 内存主要来自系统原生界面与 Retina 屏幕显存开销，下载引擎本身仅占 2–3 MB。
 
 ---
 
@@ -74,7 +78,7 @@
 | :--- | :--- | :--- |
 | **macOS（Apple Silicon / M 系列芯片）** | `BoltDL-macos-arm64.dmg` | 双击打开 `.dmg`，按指引将 `BoltDL` 拖进 **Applications（应用程序）** |
 | **macOS（Intel 芯片）** | `BoltDL-macos-x64.dmg` | 双击打开 `.dmg`，按指引将 `BoltDL` 拖进 **Applications（应用程序）** |
-| **Windows 10 / 11 安装版（小白推荐）** | `BoltDL-windows-x64-setup.exe` | 全新超轻量 **NSIS 安装向导（1.75 MB）**，免管理员权限、**可自选安装目录**，自动创建桌面快捷方式与卸载入口 |
+| **Windows 10 / 11 安装版（小白推荐）** | `BoltDL-windows-x64-setup.exe` | **1.75 MB** 轻量安装向导，免管理员权限、**可自选安装目录**，自动创建快捷方式与卸载入口 |
 | **Windows 10 / 11 绿色便携版** | `BoltDL-windows-x64.exe` | 单文件免安装，双击即可使用 |
 
 也支持**一行命令自动安装**（支持 GitHub 与 Gitee 国内加速双源）：
@@ -107,16 +111,16 @@ $env:BOLTDL_MIRROR='gitee'; irm https://gitee.com/chaocloud/BoltDL/raw/main/scri
 
 ### 浏览器扩展（Chrome / Edge / Brave / Arc / Firefox）
 
-安装轻量级（仅 ~40 KB，桌面端也已离线内置）官方浏览器扩展，点击下载即可自动携带 Cookie / Referer 交由 BoltDL 满速接管，支持弹窗直接打开已完成文件、页面媒体流嗅探与批量抓取：
+桌面端已**离线内置** Chrome / Edge 扩展，打开客户端「⚙ 设置 → 安装扩展」即可按两步引导装好；也可以从 Release 下载独立扩展包：
 
 | 浏览器 | Release 扩展包 | 安装方式 |
 | :--- | :--- | :--- |
-| **Chrome / Edge / Brave / Arc** | `BoltDL-extension-chrome.zip` | 解压后打开 `chrome://extensions/` → 开启「开发者模式」→ 点击「加载已解压的扩展程序」 |
-| **Firefox** | `BoltDL-extension-firefox.zip` | 打开 `about:debugging#/runtime/this-firefox` → 「临时载入附加组件」（或从 `extension/` 源码构建） |
+| **Chrome / Edge / Brave / Arc** | `BoltDL-extension-chrome.zip` | 推荐在桌面端「设置」内一键引导安装；或解压后在 `chrome://extensions/` 开启开发者模式加载 |
+| **Firefox** | `BoltDL-extension-firefox.zip` | 打开 `about:debugging#/runtime/this-firefox` → 「临时载入附加组件」 |
 
-- **免配置自动连接**：自动发现本机 `127.0.0.1:16789` 接口（可在桌面端「⚙ 设置」中开关或修改端口），无需手动抄写 Token。
-- **离线无感回退 & 一键唤醒**：BoltDL 未运行时自动放行给浏览器原生下载（绝不吞文件），也可在扩展弹窗内一键通过 `boltdl://open` 唤醒桌面端。
-- **媒体流嗅探 & `Alt` 临时绕过**：实时嗅探当前标签页加载的音视频流（`.mp4`/`.webm`/`.m3u8`/音频含体积识别）与 DOM 批量资源；按住 **`Alt`**（macOS 为 **`Option`**）点击链接可单次绕过接管。
+- **装完即连，零配置**：自动连接本机桌面端，不用手动填密钥或端口。
+- **离线不丢文件，一键打开**：客户端未启动时自动交给浏览器原生下载，也可在弹窗内一键唤醒客户端，已完成的文件还能在弹窗里直接点开。
+- **网页视频嗅探 & 临时放行**：自动识别当前网页的视频/音频流并一键下载，支持批量抓取页面链接；按住 **`Alt`**（macOS 为 **`Option`**）点击链接可单次改用浏览器自带下载。
 
 ---
 
@@ -150,9 +154,9 @@ boltdl-cli "https://example.com/video" --media -f 1080p -d ~/Downloads
 
 ## 日常使用与快捷键
 
-- **明暗主题切换**：点左下角按钮（`☀ 自动 / 浅色 / ☾ 深色`）或按 `⌘T` / `Ctrl+T` 即时反转；也可在「⚙ 设置」里选择 **跟随系统 / 浅色 / 深色**。
-- **粘贴 `curl`、磁力、专链或种子即下**：从浏览器 DevTools「复制为 cURL」、复制 `magnet:?` / `thunder://` / `https://.../*.torrent` 或多行链接后按 `⌘V` / `Ctrl+V`（也可直接拖入 `.torrent` 文件或点弹窗左下角「选择种子...」），自动提取全部请求头，下载到 `.torrent` 后自动开始 P2P 下载内容。
-- **右键菜单 & 下载中定位**：右键任意卡片可**刷新过期签名直链继续续传**、查看完整报错或连同本地文件彻底删除；双击已完成卡片直接打开文件。
+- **明暗主题切换**：点左下角主题按钮或按 `⌘T` / `Ctrl+T` 一键切换，也可在设置里选择「跟随系统」。
+- **复制即下**：复制普通链接、磁力/种子链接、多行批量链接，或浏览器「复制为 cURL」命令，在窗口按 `⌘V` / `Ctrl+V` 即可直接开始下载；本地 `.torrent` 种子直接拖进窗口就能下。
+- **右键实用操作**：右键任务可**换新链接续传**（解决网盘/签名链接过期）、查看报错详情或连同本地文件一起删除；双击已完成任务可直接打开文件。
 
 | 功能 | macOS | Windows |
 | :--- | :--- | :--- |
@@ -171,7 +175,7 @@ boltdl-cli "https://example.com/video" --media -f 1080p -d ~/Downloads
 
 - **100% 纯 Rust 原生栈，零重型框架**
   - **macOS**：基于 `objc2-app-kit` 直调原生 AppKit（`NSVisualEffectView` 毛玻璃、Retina 自绘分片进度条、`NSStatusItem` 菜单栏），无 Electron、无 WebView、无 Qt。
-  - **Windows**：基于 `windows-rs` 直调原生 Win32 + 双缓冲 ClearType 绘制 + DWM 原生深浅标题栏 + 系统托盘。
+  - **Windows**：基于 `windows-rs` 直调原生 Win32 + 双缓冲 ClearType 绘制 + DWM 原生深浅标题栏 + 系统托盘，配合 NSIS 3 固实 LZMA 打包将安装程序压至 1.75 MB。
   - **零 C 依赖**：状态持久化使用原子写入 JSON（不捆绑 SQLite C 库），TLS 直接复用系统原生 `Security.framework` / `SChannel`。
 - **单 RTT 首流复用 + IDM 式动态二分窃取调度（`boltdl-core`）**
   - 首包直接发起 `Range: bytes=0-` 探测并把存活响应流无缝移交首个分片线程，省去额外 `HEAD` 握手延迟，同时并发拉起多条 HTTP/1.1 连接跑满带宽。
@@ -227,4 +231,6 @@ BoltDL 是一款通用型开源文件下载与传输工具，仅供合法的个�
 
 ## 开源协议
 
-本项目基于 **[MIT License](./LICENSE)** 开源，欢迎 Star、提 Issue 与 PR！
+本项目基于 **[MIT License](./LICENSE)** 开源，欢迎提 Issue 与 PR！
+
+> ⭐ 如果觉得 **BoltDL** 好用，欢迎点右上角 **Star** 收藏支持，方便以后快速找回与跟进更新！

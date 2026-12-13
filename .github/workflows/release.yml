@@ -265,10 +265,15 @@ jobs:
               ).stdout.strip()
               notes = f"### Changes\n\n{log}" if log else f"Release {tag}"
 
+          star_footer = (
+              "> ⭐ 如果觉得 **BoltDL** 好用，欢迎点右上角 **Star** 支持一下，也方便后续第一时间获取更新！  \n"
+              "> ⭐ Find **BoltDL** useful? Consider giving it a **Star** at the top-right — it really helps and makes future updates easy to follow!"
+          )
+
           if download_sections:
-              full_notes = "\n\n".join(download_sections) + "\n\n---\n\n" + notes
+              full_notes = "\n\n".join(download_sections) + "\n\n---\n\n" + notes + "\n\n---\n\n" + star_footer
           else:
-              full_notes = notes
+              full_notes = notes + "\n\n---\n\n" + star_footer
 
           with open("release-notes.md", "w", encoding="utf-8") as f:
               f.write(full_notes + "\n")

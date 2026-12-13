@@ -14,6 +14,7 @@
 
 <p align="left">
   <a href="https://github.com/huhichao/BoltDL/releases/latest"><img src="https://img.shields.io/github/v/release/huhichao/BoltDL?label=Release&color=0F6FFF" alt="Latest Release"></a>
+  <a href="https://github.com/huhichao/BoltDL/stargazers"><img src="https://img.shields.io/github/stars/huhichao/BoltDL?label=Stars&color=F59E0B" alt="GitHub Stars"></a>
   <a href="https://github.com/huhichao/BoltDL/actions"><img src="https://img.shields.io/github/actions/workflow/status/huhichao/BoltDL/ci.yml?branch=main&label=CI" alt="CI Status"></a>
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-222222" alt="macOS and Windows">
   <img src="https://img.shields.io/badge/Installer-1.75%20MB%20(Win)-0F6FFF" alt="1.75 MB Windows Installer">
@@ -22,9 +23,9 @@
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2EA043.svg" alt="MIT License"></a>
 </p>
 
-**BoltDL** is a fast, ultra-lightweight, **100% pure-Rust native download manager & CLI** for **macOS and Windows** (~2 MB installer, ~5 ms startup, ~4.1 MB RAM on Windows, native AppKit & Win32 UI).
+**BoltDL** is a fast, ultra-lightweight native download manager & CLI for **macOS and Windows** (1.75 MB Windows installer, ~5 ms startup, 4.1 MB RAM, ad-free & open source).
 
-**BoltDL** 是一款**纯 Rust 原生实现**的极速轻量跨平台下载器与命令行工具（macOS & Windows，~2 MB 超小安装包、~5 ms 启动、Windows 实测仅 4.1 MB 内存、原生系统质感）。
+**BoltDL** 是一款**极速、超轻量、纯原生**的跨平台下载器（macOS & Windows，Windows 安装包仅 **1.75 MB**、**~5 ms** 秒开、仅占 **4.1 MB** 内存，免费开源）。
 
 <p align="center">
   <picture>
@@ -38,19 +39,22 @@
 
 ## Why BoltDL?
 
-- **Tiny 1.75 MB Windows Installer**: Just **1.75 MB** for the new **NSIS solid-LZMA Windows installer** (`BoltDL-windows-x64-setup.exe`, ~75 KB stub & ~100 KB uninstaller — cut by over 50% from the legacy 3.78 MB Inno Setup build) and **2.29 MB** for macOS (`.dmg`), even with native BitTorrent, offline browser extension, and media stream support built in.
-- **Millisecond Startup (`~5 ms`)**: Measured **~5 ms** cold startup and **4.1 MB** RAM on Windows, with equally instant `boltdl-cli` initialization.
-- **True Native Feel & 0% Idle CPU**: Translucent vibrancy sidebar, `NSStatusItem` live menu bar speed, and event-driven wakeups (0% idle CPU) on macOS; crisp ClearType UI, dark/light titlebar, and system tray on Windows.
-- **HTTP, P2P, Media Streams & HuggingFace All-in-One**: Multi-connection HTTP acceleration with dedicated **HuggingFace optimization & token support**, **native BitTorrent P2P** (`magnet:?`, local `.torrent`, and one-step auto-start on `https://.../*.torrent` links with DHT + PEX + uTP + UPnP and zero idle overhead), **generic web video & media stream downloads** (HLS/DASH/web pages via on-demand `yt-dlp` / `ffmpeg` / `deno`), **automatic `thunder://` / `qqdl://` / `flashget://` decoding**, **paste browser "Copy as cURL" snippets directly**, right-click to refresh expired signed URLs without losing progress, and **English / 简体中文** UI.
+- **Tiny & Ad-Free**: Just **1.75 MB** on Windows and **2.29 MB** on macOS — downloads in seconds and stays clean without bloatware.
+- **Instant Launch, Featherweight Memory**: Opens in **~5 ms** using just **4.1 MB** RAM on Windows, with **0% idle CPU** while sitting quietly in your menu bar or system tray.
+- **True Native Feel**: Translucent vibrancy sidebar and live menu bar speed on macOS, crisp native UI and tray on Windows, automatic light/dark theme, and built-in **English / 简体中文**.
+- **Handles Everyday Downloads Effortlessly**:
+  - **Full-Speed Multi-Connection HTTP**: Reliable pause/resume, open folder mid-download, right-click to refresh expired links without losing progress, plus optimized **HuggingFace** large-model downloads.
+  - **One-Click Web Video & Media Streams**: Pair with the browser extension to detect videos and audio streams on the current page, download with your active login session, and merge tracks automatically.
+  - **Built-in BitTorrent & Special Links**: Download `magnet:?` links, `.torrent` files/URLs, and `thunder://` / `qqdl://` / `flashget://` links directly — zero background overhead when idle, and auto-stops seeding on completion.
+  - **Seamless Browser Integration**: Automatically catches browser downloads with your session intact, batch-collects page links, and lets you open completed files right from the popup.
 
-| Metric (Measured) | **BoltDL (Pure Rust Native)** | Typical Web-Wrapped Downloaders |
+| Measured | **BoltDL** | Typical Downloaders |
 | :--- | :--- | :--- |
-| **Installer Size** | **1.75 MB** (Windows NSIS `.exe`) · **2.29 MB** (macOS `.dmg`) | 80 – 150+ MB |
-| **Engine / Windows Startup** | **~5 ms** (Windows Desktop) · **~5–8 ms** (`boltdl-cli`) | 1,000 – 3,000 ms |
-| **Desktop Window Ready** | **~5 ms** (Windows Win32) · **~0.3 – 0.6 s** (macOS `.app`) | 1.5 – 4+ s |
-| **Idle Memory Usage** | **4.1 MB** (Windows measured) · **~32 MB** (macOS Retina window) | 150 – 400+ MB |
+| **Installer Size** | **1.75 MB** (Windows) · **2.29 MB** (macOS) | 80 – 150+ MB |
+| **Startup Time** | **~5 ms** (Windows) · **~0.3 – 0.6 s** (macOS) | 1.5 – 4+ s |
+| **Idle Memory** | **4.1 MB** (Windows) · **~32 MB** (macOS) | 150 – 400+ MB |
 
-> On macOS, the ~32 MB idle RSS and ~0.3–0.6 s window launch come primarily from macOS's own AppKit & Retina GPU backing store — BoltDL's Rust engine itself uses only **~2–3 MB** of RAM.
+> On macOS, ~32 MB idle memory comes mostly from macOS native window & Retina graphics buffers; the download engine itself uses only ~2–3 MB.
 
 ---
 
@@ -74,7 +78,7 @@ Download directly from **[GitHub Releases](https://github.com/huhichao/BoltDL/re
 | :--- | :--- | :--- |
 | **macOS (Apple Silicon, M-series)** | `BoltDL-macos-arm64.dmg` | Double-click `.dmg`, follow the visual guide to drag `BoltDL` into **Applications** |
 | **macOS (Intel)** | `BoltDL-macos-x64.dmg` | Double-click `.dmg`, follow the visual guide to drag `BoltDL` into **Applications** |
-| **Windows 10 / 11 Installer (Recommended)** | `BoltDL-windows-x64-setup.exe` | Ultra-lightweight **NSIS (1.75 MB)** setup wizard — custom install folder, no UAC required, Desktop & Start Menu shortcuts |
+| **Windows 10 / 11 Installer (Recommended)** | `BoltDL-windows-x64-setup.exe` | Lightweight **1.75 MB** setup wizard — custom install folder, no admin required, Desktop & Start Menu shortcuts |
 | **Windows 10 / 11 Portable** | `BoltDL-windows-x64.exe` | Portable single file — **double-click to run** |
 
 Or install in **one command**:
@@ -107,16 +111,16 @@ $env:BOLTDL_MIRROR='gitee'; irm https://gitee.com/chaocloud/BoltDL/raw/main/scri
 
 ### Browser Extension (Chrome / Edge / Brave / Arc / Firefox)
 
-Install the lightweight (~40 KB) companion browser extension (also bundled offline inside the Desktop app) to seamlessly capture browser downloads with cookies & referer, sniff page media streams, open completed files from the popup, and batch-grab links:
+The Chrome / Edge extension is **bundled offline inside the Desktop app** — open **Settings → Install Extension** for a two-step guided setup, or download the standalone package from Releases:
 
 | Browser | Release Package | How to Install |
 | :--- | :--- | :--- |
-| **Chrome / Edge / Brave / Arc** | `BoltDL-extension-chrome.zip` | Unzip, open `chrome://extensions/`, enable **Developer mode**, click **Load unpacked** |
-| **Firefox** | `BoltDL-extension-firefox.zip` | Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** (or build from `extension/`) |
+| **Chrome / Edge / Brave / Arc** | `BoltDL-extension-chrome.zip` | Recommended: use the built-in guide in Desktop **Settings**; or unzip and load via `chrome://extensions/` (Developer mode) |
+| **Firefox** | `BoltDL-extension-firefox.zip` | Open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** |
 
-- **Zero-config local bridge**: Connects automatically to `127.0.0.1:16789` (configurable in Desktop **Settings**), no manual token setup required.
-- **Zero-loss offline fallback**: If BoltDL isn't running, downloads proceed in your browser normally — or click **Launch BoltDL App** (`boltdl://open`) in the popup.
-- **Smart bypass & sniffer**: Automatically skips `POST` exports, `blob:`/`data:`, and small files; hold **`Alt`** (`Option` on macOS) while clicking a link to bypass once; detects active-tab media streams (`.mp4`/`.webm`/`.m3u8`/audio) and lets you batch-grab page links.
+- **Zero-config connection**: Automatically pairs with your local BoltDL desktop app — no tokens or manual setup.
+- **Safe offline fallback & quick open**: If BoltDL isn't running, downloads fall back smoothly to your browser; you can also launch BoltDL or open completed files right from the popup.
+- **Media sniffer & one-click bypass**: Detects videos and audio streams on the current page for one-click download and batch-grabs page links; hold **`Alt`** (`Option` on macOS) while clicking a link to download in the browser instead.
 
 ---
 
@@ -150,9 +154,9 @@ boltdl-cli "https://example.com/video" --media -f 1080p -d ~/Downloads
 
 ## Shortcuts & Everyday Controls
 
-- **Light / Dark Theme**: Click the theme pill (`☀ Auto / Light / ☾ Dark`) at the bottom-left, press `⌘T` / `Ctrl+T`, or choose **System / Light / Dark** in Settings.
-- **Paste `curl`, Batch Links, Magnet, or `.torrent`**: Copy "Copy as cURL" from browser DevTools, `magnet:?`, `thunder://` / `qqdl://` / `flashget://`, or `https://.../*.torrent` links and press `⌘V` / `Ctrl+V` (or drag & drop `.torrent` files onto the window / click **Open .torrent...**) — cookies/headers are extracted automatically and downloaded `.torrent` files immediately start P2P content download.
-- **Right-Click Context Menu & Live Reveal**: Right-click any card to **refresh expired signed URLs while keeping progress**, inspect full error details, or delete task & local file; double-click completed cards to open directly.
+- **Light / Dark Theme**: Click the theme button at the bottom-left or press `⌘T` / `Ctrl+T` to switch, or set **System** in Settings.
+- **Paste to Download**: Copy any direct URL, magnet/torrent link, multi-line batch links, or browser "Copy as cURL" command and press `⌘V` / `Ctrl+V` — or drag `.torrent` files straight onto the window.
+- **Handy Right-Click Actions**: Right-click any task to **refresh an expired link without losing progress**, view error details, or delete the task with its local file; double-click completed tasks to open directly.
 
 | Action | macOS | Windows |
 | :--- | :--- | :--- |
@@ -171,7 +175,7 @@ For developers interested in how BoltDL stays ~2 MB and fast:
 
 - **100% Pure Rust, Zero Heavy Frameworks**:
   - **macOS**: Direct `objc2-app-kit` calls (`NSVisualEffectView`, custom Retina CoreGraphics/AppKit views, `NSStatusItem`) — no Electron, no Tauri/WebView, no Qt.
-  - **Windows**: Direct `windows-rs` Win32 API with double-buffered ClearType GDI rendering, DWM dark/light titlebar, and native tray icon.
+  - **Windows**: Direct `windows-rs` Win32 API with double-buffered ClearType GDI rendering, DWM dark/light titlebar, native tray icon, and an NSIS 3 solid-LZMA installer (1.75 MB).
   - **Zero C Dependencies**: Atomic JSON state persistence (no bundled SQLite) and native OS TLS (`Security.framework` / `SChannel`).
 - **Single-RTT Stream Handoff + Dynamic Work-Stealing (`boltdl-core`)**:
   - Opens `Range: bytes=0-` on the very first request and hands the live byte-0 stream straight to Worker 0 while launching parallel HTTP/1.1 Range workers — zero wasted `HEAD` RTTs.
@@ -228,3 +232,5 @@ BoltDL is a general-purpose, open-source download manager and transfer utility p
 ## License
 
 Released under the **[MIT License](./LICENSE)**. Issues, feedback, and pull requests are welcome!
+
+> ⭐ If **BoltDL** saves you time, consider giving it a **Star** at the top-right — it helps others discover the project and makes future updates easy to follow.

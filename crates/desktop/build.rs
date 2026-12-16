@@ -85,13 +85,16 @@ fn main() {
             icon_path.to_str().expect("icon path must be valid UTF-8"),
             "1",
         );
+        let tray_path = icon_path.with_file_name("boltdl-tray.ico");
+        println!("cargo:rerun-if-changed={}", tray_path.display());
+        res.set_icon_with_id(tray_path.to_str().expect("invalid tray icon path"), "2");
         res.set("ProductName", "BoltDL");
         res.set("FileDescription", "BoltDL - Fast Native Rust Downloader");
         res.set("OriginalFilename", "BoltDL.exe");
         res.set_manifest(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="0.3.1.0" processorArchitecture="*" name="com.boltdl.desktop" type="win32"/>
+  <assemblyIdentity version="0.3.2.0" processorArchitecture="*" name="com.boltdl.desktop" type="win32"/>
   <description>BoltDL - Fast Native Rust Downloader</description>
   <dependency>
     <dependentAssembly>

@@ -1,12 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod platform;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod picker;
 
 #[cfg(target_os = "macos")]
 mod macos;
 
 #[cfg(target_os = "windows")]
 mod windows;
+
+// Exercise the platform-independent Windows rasterizer on all CI hosts.
+#[cfg(all(test, not(target_os = "windows")))]
+#[path = "windows/glyph.rs"]
+mod windows_glyph;
 
 use boltdl_core::DownloadManager;
 use std::time::Instant;
@@ -56,8 +63,8 @@ fn install_crash_panic_hook() {
             .unwrap_or(0);
         let report = format!("[{ts}] PANIC at {loc}: {msg}\n{bt}\n---\n");
 
-        if let Ok(appdata) = std::env::var("APPDATA") {
-            let dir = std::path::PathBuf::from(appdata).join("BoltDL");
+        {
+            let dir = boltdl_core::default_data_dir();
             let _ = std::fs::create_dir_all(&dir);
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
@@ -99,6 +106,9 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    manager.enable_torrent_picker();
 
     if !initial_urls.is_empty() {
         let _ = manager.add_batch_urls(&initial_urls.join("\n"), None, None, None);

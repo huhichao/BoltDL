@@ -277,6 +277,13 @@ pub enum BtPhase {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TorrentSelection {
+    pub indices: Vec<usize>,
+    /// Relative paths absent before the download. Never remove a shared directory recursively.
+    pub owned: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadTask {
     pub id: TaskId,
     #[serde(default)]
@@ -298,6 +305,8 @@ pub struct DownloadTask {
     pub total_size: Option<u64>,
     pub downloaded_bytes: u64,
     pub supports_range: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent_files: Option<TorrentSelection>,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub connections: usize,

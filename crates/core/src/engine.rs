@@ -97,6 +97,13 @@ impl TaskControl {
         self.stop_flag.load(Ordering::Acquire)
     }
 
+    async fn stopped(&self) {
+        let notified = self.notify.notified();
+        if !self.is_stopped() {
+            notified.await;
+        }
+    }
+
     fn reason(&self) -> Option<StopReason> {
         *self.stop_reason.lock().unwrap()
     }
@@ -165,7 +172,7 @@ impl RateLimiter {
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
                     _ = self.changed.notified() => {}
-                    _ = ctrl.notify.notified() => return,
+                    _ = ctrl.stopped() => return,
                 }
             }
         }
@@ -322,7 +329,8 @@ struct ManagerInner {
     state: Mutex<PersistedState>,
     controls: Mutex<HashMap<TaskId, Arc<TaskControl>>>,
     ephemeral_media: Mutex<HashMap<TaskId, EphemeralMediaCtx>>,
-    clients: Mutex<Arc<HttpClients>>,
+    clients: Mutex<Option<Arc<HttpClients>>>,
+    picker: Mutex<Option<std::collections::VecDeque<TorrentPicker>>>,
     limiter: Arc<RateLimiter>,
     bt: Arc<BtRuntime>,
     events: broadcast::Sender<EngineEvent>,
@@ -340,7 +348,34 @@ pub struct DownloadManager {
     inner: Arc<ManagerInner>,
 }
 
+pub struct TorrentPicker {
+    pub name: String,
+    pub files: Vec<(PathBuf, u64)>,
+    pub initial: Option<Vec<usize>>,
+    pub reply: tokio::sync::oneshot::Sender<Vec<usize>>,
+}
+
 impl DownloadManager {
+    /// Desktop opts in before accepting tasks. Headless clients can still run unattended.
+    pub fn enable_torrent_picker(&self) {
+        self.inner
+            .picker
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Default::default);
+    }
+
+    pub fn next_torrent_picker(&self) -> Option<TorrentPicker> {
+        let mut guard = self.inner.picker.lock().unwrap();
+        let queue = guard.as_mut()?;
+        while let Some(request) = queue.pop_front() {
+            if !request.reply.is_closed() {
+                return Some(request);
+            }
+        }
+        None
+    }
+
     /// Creates a persistent manager for the desktop app backed by an adaptive Tokio runtime.
     pub fn new() -> CoreResult<Self> {
         Self::with_data_dir(default_data_dir())
@@ -387,11 +422,7 @@ impl DownloadManager {
         owned_rt: Option<tokio::runtime::Runtime>,
     ) -> CoreResult<Self> {
         let persisted = store.load();
-        cleanup_stale_temp_cookies();
-        let clients = Arc::new(
-            HttpClients::build(persisted.config.proxy_url.as_deref())
-                .or_else(|_| HttpClients::build(None))?,
-        );
+        rt_handle.spawn_blocking(cleanup_stale_temp_cookies);
         let limiter = Arc::new(RateLimiter::new(persisted.config.speed_limit_bps));
         let bt = BtRuntime::new(store.data_dir(), rt_handle.clone());
         let (events, _) = broadcast::channel(256);
@@ -401,7 +432,8 @@ impl DownloadManager {
             state: Mutex::new(persisted),
             controls: Mutex::new(HashMap::new()),
             ephemeral_media: Mutex::new(HashMap::new()),
-            clients: Mutex::new(clients),
+            clients: Mutex::new(None),
+            picker: Mutex::new(None),
             limiter,
             bt,
             events,
@@ -476,7 +508,7 @@ impl DownloadManager {
 
         if proxy_changed {
             let new_clients = Arc::new(HttpClients::build(new_cfg.proxy_url.as_deref())?);
-            *self.inner.clients.lock().unwrap() = new_clients;
+            *self.inner.clients.lock().unwrap() = Some(new_clients);
         }
 
         self.inner.limiter.set_limit(new_cfg.speed_limit_bps);
@@ -839,6 +871,7 @@ impl DownloadManager {
                         total_size: None,
                         downloaded_bytes: 0,
                         supports_range: true,
+                        torrent_files: None,
                         etag: None,
                         last_modified: None,
                         connections,
@@ -978,6 +1011,7 @@ impl DownloadManager {
                             total_size: meta.total_size,
                             downloaded_bytes: downloaded,
                             supports_range: meta.supports_range,
+                            torrent_files: None,
                             etag: meta.etag,
                             last_modified: meta.last_modified,
                             connections,
@@ -1022,6 +1056,7 @@ impl DownloadManager {
                             total_size: None,
                             downloaded_bytes: 0,
                             supports_range: false,
+                            torrent_files: None,
                             etag: None,
                             last_modified: None,
                             connections,
@@ -1095,6 +1130,7 @@ impl DownloadManager {
                     total_size: None,
                     downloaded_bytes: 0,
                     supports_range: true,
+                    torrent_files: None,
                     etag: Some(info_hash),
                     last_modified: None,
                     connections: 1,
@@ -1172,6 +1208,7 @@ impl DownloadManager {
                     total_size: Some(summary.total_size),
                     downloaded_bytes: 0,
                     supports_range: true,
+                    torrent_files: None,
                     etag: Some(summary.info_hash),
                     last_modified: None,
                     connections: 1,
@@ -1363,7 +1400,11 @@ impl DownloadManager {
                 && task.final_path != task.save_dir
                 && task.final_path.starts_with(&task.save_dir)
             {
-                Some(task.final_path.clone())
+                Some((
+                    task.final_path.clone(),
+                    task.torrent_files.clone(),
+                    task.is_directory,
+                ))
             } else {
                 None
             };
@@ -1375,8 +1416,12 @@ impl DownloadManager {
         PartResumeMeta::remove(&part_to_remove);
         if !was_running {
             let _ = fs::remove_file(&part_to_remove);
-            if let Some(bt_path) = bt_partial_to_remove {
-                remove_file_or_dir(&bt_path);
+            if let Some((path, files, is_directory)) = bt_partial_to_remove {
+                if let Some(files) = files {
+                    remove_selected_files(&path, &files);
+                } else if !is_directory {
+                    let _ = fs::remove_file(path);
+                }
             }
         }
         let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
@@ -1385,13 +1430,18 @@ impl DownloadManager {
     }
 
     pub fn remove(&self, id: TaskId, delete_file: bool) -> CoreResult<()> {
-        let was_running =
-            if let Some(ctrl) = self.inner.controls.lock().unwrap().get(&id).cloned() {
-                ctrl.request_stop(StopReason::Cancel);
-                true
+        let keep_torrent = !delete_file && self.get_task(id).is_some_and(|t| t.is_torrent());
+        let was_running = if let Some(ctrl) = self.inner.controls.lock().unwrap().get(&id).cloned()
+        {
+            ctrl.request_stop(if keep_torrent {
+                StopReason::Pause
             } else {
-                false
-            };
+                StopReason::Cancel
+            });
+            true
+        } else {
+            false
+        };
 
         let removed = {
             let mut st = self.inner.state.lock().unwrap();
@@ -1414,11 +1464,19 @@ impl DownloadManager {
                     && removed.final_path != removed.save_dir
                     && removed.final_path.starts_with(&removed.save_dir)
                 {
-                    remove_file_or_dir(&removed.final_path);
+                    if let Some(files) = &removed.torrent_files {
+                        remove_selected_files(&removed.final_path, files);
+                    } else if !removed.is_directory {
+                        let _ = fs::remove_file(&removed.final_path);
+                    }
                 }
             }
         } else if delete_file && removed.final_path != removed.save_dir {
-            remove_file_or_dir(&removed.final_path);
+            if let Some(files) = &removed.torrent_files {
+                remove_selected_files(&removed.final_path, files);
+            } else {
+                remove_file_or_dir(&removed.final_path);
+            }
         }
         let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
         self.pump_queue();
@@ -1518,8 +1576,9 @@ impl DownloadManager {
 
         let wait_all = async {
             for c in &ctrls {
-                while !c.finished.load(Ordering::Acquire) {
-                    c.done_notify.notified().await;
+                let done = c.done_notify.notified();
+                if !c.finished.load(Ordering::Acquire) {
+                    done.await;
                 }
             }
         };
@@ -1716,21 +1775,31 @@ impl DownloadManager {
 
         let lease = tokio::select! {
             res = self.inner.bt.acquire_session(task.save_dir.clone(), proxy_url.as_deref(), speed_limit_bps) => res?,
-            _ = ctrl.notify.notified() => return Ok(()),
+            _ = ctrl.stopped() => return Ok(()),
         };
         if ctrl.is_stopped() {
             return Ok(());
         }
 
-        let (torrent_bytes, initial_peers) = if is_magnet {
+        let (torrent_bytes, initial_peers, initial_files) = if is_magnet {
             let list = tokio::select! {
-                res = resolve_magnet_metadata(&lease.session, &task.url) => res?,
-                _ = ctrl.notify.notified() => return Ok(()),
+                res = tokio::time::timeout(Duration::from_secs(120),
+                    resolve_magnet_metadata(&lease.session, &task.url)) => res.map_err(|_| {
+                        CoreError::Protocol(match self.config().language {
+                            crate::Language::ZhCn => "磁力链接获取元数据超时（120 秒），请重试或打开 .torrent 文件",
+                            crate::Language::EnUs => "Magnet metadata timed out after 120s. Retry or open a .torrent file.",
+                        }.into())
+                    })??,
+                _ = ctrl.stopped() => return Ok(()),
             };
             if ctrl.is_stopped() {
                 return Ok(());
             }
-            (list.torrent_bytes.to_vec(), Some(list.seen_peers))
+            (
+                list.torrent_bytes.to_vec(),
+                Some(list.seen_peers),
+                list.only_files,
+            )
         } else {
             let bytes = tokio::fs::read(&task.url).await.map_err(|e| {
                 CoreError::Io(std::io::Error::new(
@@ -1738,10 +1807,59 @@ impl DownloadManager {
                     format!("Failed to read .torrent file '{}': {e}", task.url),
                 ))
             })?;
-            (bytes, None)
+            (bytes, None, None)
         };
 
-        let summary = inspect_torrent_bytes(&torrent_bytes)?;
+        let mut summary = inspect_torrent_bytes(&torrent_bytes)?;
+        let previous = task
+            .torrent_files
+            .filter(|_| task.etag.as_ref() == Some(&summary.info_hash));
+        let mut only_files = previous.as_ref().map(|files| files.indices.clone());
+        if only_files.is_none() && summary.is_directory {
+            let pending = {
+                let mut picker = self.inner.picker.lock().unwrap();
+                picker.as_mut().map(|queue| {
+                    let (reply, rx) = tokio::sync::oneshot::channel();
+                    queue.push_back(TorrentPicker {
+                        name: summary.display_name.clone(),
+                        files: summary.files.clone(),
+                        initial: initial_files.clone(),
+                        reply,
+                    });
+                    rx
+                })
+            };
+            if let Some(rx) = pending {
+                let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
+                let selection = tokio::select! {
+                    result = rx => result.unwrap_or_default(),
+                    _ = ctrl.stopped() => return Ok(()),
+                };
+                if ctrl.is_stopped() {
+                    return Ok(());
+                }
+                if selection.is_empty() {
+                    self.pause(id)?;
+                    return Ok(());
+                }
+                only_files = Some(selection);
+            } else {
+                only_files = initial_files;
+            }
+        }
+        if let Some(indices) = &mut only_files {
+            indices.sort_unstable();
+            indices.dedup();
+            if indices.is_empty() || indices.last().is_some_and(|&i| i >= summary.files.len()) {
+                return Err(CoreError::State("Invalid torrent file selection".into()));
+            }
+            summary.total_size = indices
+                .iter()
+                .fold(0u64, |n, &i| n.saturating_add(summary.files[i].1));
+        }
+        if ctrl.is_stopped() {
+            return Ok(());
+        }
         let required_bytes = summary.total_size.saturating_sub(task.downloaded_bytes);
         check_disk_space(&task.save_dir, required_bytes)?;
 
@@ -1757,6 +1875,20 @@ impl DownloadManager {
             summary.single_file_rel.as_deref(),
         );
         fs::create_dir_all(&output_folder)?;
+        let selection = previous.or_else(|| {
+            only_files.as_ref().map(|indices| {
+                let owned = indices
+                    .iter()
+                    .map(|&i| &summary.files[i].0)
+                    .filter(|path| matches!(output_folder.join(path).try_exists(), Ok(false)))
+                    .cloned()
+                    .collect();
+                crate::model::TorrentSelection {
+                    indices: indices.clone(),
+                    owned,
+                }
+            })
+        });
 
         {
             let mut st = self.inner.state.lock().unwrap();
@@ -1773,25 +1905,52 @@ impl DownloadManager {
         let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
 
         let (torrent_id, handle) = tokio::select! {
-            res = start_torrent_from_bytes(&lease.session, torrent_bytes, &output_folder, initial_peers) => res?,
-            _ = ctrl.notify.notified() => return Ok(()),
+            res = start_torrent_from_bytes(&lease.session, torrent_bytes, &output_folder, initial_peers, only_files) => res?,
+            _ = ctrl.stopped() => return Ok(()),
         };
 
+        if let Some(t) = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == id)
+        {
+            t.torrent_files = selection.clone();
+        }
+        self.schedule_persist();
+        let detach = || async {
+            let delete = ctrl.reason() == Some(StopReason::Cancel);
+            // librqbit's delete(true) removes even unselected files.
+            detach_torrent(&lease.session, torrent_id, delete && selection.is_none()).await;
+            if delete {
+                if let Some(files) = &selection {
+                    remove_selected_files(&final_path, files);
+                }
+            }
+        };
         if ctrl.is_stopped() {
-            let delete_files = ctrl.reason() == Some(StopReason::Cancel);
-            detach_torrent(&lease.session, torrent_id, delete_files).await;
+            detach().await;
             return Ok(());
         }
 
         let mut last_persist = Instant::now();
         loop {
             let stats = handle.stats();
-            let total = if stats.total_bytes > 0 {
-                stats.total_bytes
-            } else {
-                summary.total_size
-            };
-            let progress = stats.progress_bytes.min(total);
+            // The library counts pieces overlapping unselected files in the torrent total.
+            let total = summary.total_size;
+            let progress = match &selection {
+                Some(files) if !stats.file_progress.is_empty() => files
+                    .indices
+                    .iter()
+                    .filter_map(|&i| stats.file_progress.get(i))
+                    .copied()
+                    .fold(0u64, u64::saturating_add),
+                _ => stats.progress_bytes,
+            }
+            .min(total);
 
             match stats.state {
                 librqbit::TorrentStatsState::Error => {
@@ -1906,12 +2065,8 @@ impl DownloadManager {
             let _ = self.inner.events.send(EngineEvent::SnapshotUpdated);
 
             tokio::select! {
-                _ = ctrl.notify.notified() => {
-                    let delete_files = ctrl.reason() == Some(StopReason::Cancel);
-                    detach_torrent(&lease.session, torrent_id, delete_files).await;
-                    if delete_files && summary.is_directory && final_path != task.save_dir {
-                        remove_file_or_dir(&final_path);
-                    }
+                _ = ctrl.stopped() => {
+                    detach().await;
                     {
                         let mut st = self.inner.state.lock().unwrap();
                         if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
@@ -1967,7 +2122,7 @@ impl DownloadManager {
 
             tools = tokio::select! {
                 res = self.ensure_media_tools_serialized::<fn(&ToolInstallProgress)>(false, Some(id), None) => res?,
-                _ = ctrl.notify.notified() => return Ok(()),
+                _ = ctrl.stopped() => return Ok(()),
             };
         } else {
             // Best-effort 24h background update check for managed yt-dlp (zero idle cost).
@@ -2049,6 +2204,9 @@ impl DownloadManager {
                 {
                     let mut st = mgr.inner.state.lock().unwrap();
                     if let Some(t) = st.tasks.iter_mut().find(|t| t.id == id) {
+                        if ctrl_ref.is_stopped() {
+                            return;
+                        }
                         match ev {
                             MediaEvent::Stage { is_merging, detail } => {
                                 if is_merging {
@@ -2094,14 +2252,10 @@ impl DownloadManager {
                                     t.downloaded_bytes =
                                         ((tot as f64) * (pct / 100.0)).round() as u64;
                                 }
-                                if let Some(spd) = speed_bps {
-                                    t.speed_bps = spd;
-                                }
-                                if eta_secs.is_some() {
-                                    t.eta_secs = eta_secs;
-                                } else if let (Some(tot), Some(spd)) = (t.total_size, speed_bps) {
-                                    t.eta_secs = estimate_eta_secs(tot, t.downloaded_bytes, spd);
-                                }
+                                t.speed_bps = speed_bps.unwrap_or_default();
+                                t.eta_secs = eta_secs.or_else(|| {
+                                    estimate_eta_secs(t.total_size?, t.downloaded_bytes, speed_bps?)
+                                });
                                 t.status_detail = stream_detail;
                             }
                             MediaEvent::Destination(path) => {
@@ -2203,7 +2357,20 @@ impl DownloadManager {
             return self.run_media_task(id, task, ctrl).await;
         }
 
-        let clients = self.inner.clients.lock().unwrap().clone();
+        // Defer TLS and system proxy initialization until the first HTTP job.
+        let clients = {
+            let proxy = self.config().proxy_url;
+            let mut cached = self.inner.clients.lock().unwrap();
+            if let Some(clients) = cached.as_ref() {
+                clients.clone()
+            } else {
+                let clients = Arc::new(
+                    HttpClients::build(proxy.as_deref()).or_else(|_| HttpClients::build(None))?,
+                );
+                *cached = Some(clients.clone());
+                clients
+            }
+        };
 
         // Check if we can seamlessly resume existing multi-segment state without an extra probe RTT.
         let can_resume_segments = task.supports_range
@@ -2247,7 +2414,7 @@ impl DownloadManager {
                     &task.headers,
                     task.allow_html,
                 ) => res?,
-                _ = ctrl.notify.notified() => return Ok(()),
+                _ = ctrl.stopped() => return Ok(()),
             };
 
             if ctrl.is_stopped() {
@@ -2719,7 +2886,7 @@ impl DownloadManager {
             None => {
                 let r = tokio::select! {
                     res = apply_custom_headers(client.get(url), headers).send() => res?,
-                    _ = ctrl.notify.notified() => return Ok(()),
+                    _ = ctrl.stopped() => return Ok(()),
                 };
                 if !r.status().is_success() {
                     return Err(status_error(&r));
@@ -2763,7 +2930,7 @@ impl DownloadManager {
                         Err(_) => Err(CoreError::Protocol("Single-stream read timed out".into())),
                     }
                 }
-                _ = ctrl.notify.notified() => break,
+                _ = ctrl.stopped() => break,
             };
             let chunk_opt = match chunk_res {
                 Ok(opt) => opt,
@@ -2929,6 +3096,31 @@ impl DownloadManager {
     }
 }
 
+fn remove_selected_files(root: &std::path::Path, files: &crate::model::TorrentSelection) {
+    if root.is_symlink() {
+        return;
+    }
+    for relative in &files.owned {
+        let mut path = root.to_path_buf();
+        if !relative.components().all(|component| {
+            let std::path::Component::Normal(part) = component else {
+                return false;
+            };
+            path.push(part);
+            !path.is_symlink()
+        }) {
+            continue;
+        }
+        let _ = fs::remove_file(&path);
+        while path.pop() && path != root && path.starts_with(root) {
+            if fs::remove_dir(&path).is_err() {
+                break;
+            }
+        }
+    }
+    let _ = fs::remove_dir(root);
+}
+
 fn remove_file_or_dir(path: &std::path::Path) {
     if path.is_dir() {
         let _ = fs::remove_dir_all(path);
@@ -2989,7 +3181,7 @@ async fn run_segment_worker(
                 }
                 tokio::select! {
                     _ = scheduler.notify.notified() => continue,
-                    _ = ctrl.notify.notified() => break,
+                    _ = ctrl.stopped() => break,
                 }
             };
 
@@ -3090,7 +3282,7 @@ async fn run_segment_worker(
 
                     tokio::select! {
                         _ = tokio::time::sleep(backoff) => {}
-                        _ = ctrl.notify.notified() => return Ok(()),
+                        _ = ctrl.stopped() => return Ok(()),
                     }
                 }
             }
@@ -3148,7 +3340,7 @@ async fn download_one_segment(
 
             let r = tokio::select! {
                 res = req.send() => res?,
-                _ = ctrl.notify.notified() => return Ok(()),
+                _ = ctrl.stopped() => return Ok(()),
             };
 
             let status = r.status();
@@ -3183,7 +3375,7 @@ async fn download_one_segment(
                     Err(_) => Err(CoreError::Protocol("Segment socket idle timeout".into())),
                 }
             }
-            _ = ctrl.notify.notified() => break None,
+            _ = ctrl.stopped() => break None,
         };
 
         let chunk_opt = match chunk_res {
@@ -4370,5 +4562,170 @@ mod tests {
         assert_eq!(estimate_eta_secs(1024, 2048, 0), None);
         assert_eq!(estimate_eta_secs(1024, 256, 128), Some(6));
         assert_eq!(estimate_eta_secs(1024, 2048, 128), Some(0));
+    }
+    #[tokio::test]
+    async fn test_magnet_picker_before_download() {
+        let root = std::env::temp_dir().join(format!("boltdl-picker-{}", std::process::id()));
+        let seed = root.join("seed");
+        let dest = root.join("dest");
+        fs::create_dir_all(&seed).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(seed.join("one.bin"), vec![1u8; 32768]).unwrap();
+        fs::write(seed.join("two.bin"), vec![2u8; 65536]).unwrap();
+        let seeder = librqbit::Session::new_with_opts(
+            seed.clone(),
+            librqbit::SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                listen: Some(librqbit::ListenerOptions {
+                    mode: librqbit::ListenerMode::TcpOnly,
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    enable_upnp_port_forwarding: false,
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                ipv4_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (created, _handle) = seeder
+            .create_and_serve_torrent(
+                &seed,
+                librqbit::CreateTorrentOptions {
+                    name: Some("bundle"),
+                    trackers: vec![],
+                    piece_length: Some(16384),
+                },
+            )
+            .await
+            .unwrap();
+        let hash = created.meta.info_hash.as_string();
+        let addr = seeder.listen_addr().unwrap();
+        let mgr =
+            DownloadManager::with_ephemeral_runtime(tokio::runtime::Handle::current()).unwrap();
+        mgr.enable_torrent_picker();
+        let mut events = mgr.subscribe();
+        let id = mgr
+            .add_download(DownloadRequest {
+                url: format!("magnet:?xt=urn:btih:{hash}&x.pe={addr}"),
+                save_dir: Some(dest.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let mut prompts = 0;
+            loop {
+                if let Some(request) = mgr.next_torrent_picker() {
+                    assert_eq!(request.files.len(), 2);
+                    assert!(!dest.join("bundle").exists());
+                    prompts += 1;
+                    if prompts == 1 {
+                        request.reply.send(vec![]).unwrap();
+                    } else {
+                        let idx = request
+                            .files
+                            .iter()
+                            .position(|f| f.0.ends_with("one.bin"))
+                            .unwrap();
+                        request.reply.send(vec![idx]).unwrap();
+                    }
+                }
+                let task = mgr.get_task(id).unwrap();
+                match task.status {
+                    TaskStatus::Paused => mgr.resume(id).unwrap(),
+                    TaskStatus::Completed => {
+                        assert_eq!(prompts, 2);
+                        assert_eq!(task.torrent_files.unwrap().indices.len(), 1);
+                        assert_eq!(task.total_size, Some(32768));
+                        assert_eq!(
+                            fs::read(task.final_path.join("one.bin")).unwrap(),
+                            vec![1u8; 32768]
+                        );
+                        assert!(
+                            fs::metadata(task.final_path.join("two.bin"))
+                                .map_or(true, |m| m.len() == 0)
+                        );
+                        fs::write(task.final_path.join("two.bin"), b"unrelated").unwrap();
+                        mgr.remove(id, true).unwrap();
+                        assert!(!task.final_path.join("one.bin").exists());
+                        assert_eq!(
+                            fs::read(task.final_path.join("two.bin")).unwrap(),
+                            b"unrelated"
+                        );
+                        break;
+                    }
+                    TaskStatus::Failed(e) => panic!("{e}"),
+                    _ => {}
+                }
+                events.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        seeder.stop().await;
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_video_zero_speed_then_pause() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "boltdl-video-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let tools = root.join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        let script = r#"#!/bin/sh
+echo 'BOLTDL_PROG:{"status":"downloading","total_bytes":1024,"downloaded_bytes":128,"speed":0.1}'
+exec sleep 10
+"#;
+        for name in ["yt-dlp", "ffmpeg"] {
+            let path = tools.join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mgr =
+            DownloadManager::with_runtime(root.clone(), tokio::runtime::Handle::current()).unwrap();
+        let mut config = mgr.config();
+        config.prefer_system_media_tools = false;
+        config.media_tools_last_check = now_unix_secs();
+        mgr.update_config(config).unwrap();
+        let mut events = mgr.subscribe();
+        let id = mgr
+            .add_download(DownloadRequest {
+                url: "https://example.org/watch".into(),
+                save_dir: Some(root.clone()),
+                media_mode: crate::MediaMode::ForceMedia,
+                ..Default::default()
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let task = mgr.get_task(id).unwrap();
+                if task.downloaded_bytes == 128 {
+                    assert_eq!(task.speed_bps, 0);
+                    assert_eq!(task.eta_secs, None);
+                    mgr.pause(id).unwrap();
+                    break;
+                }
+                events.recv().await.unwrap();
+            }
+            while mgr.inner.controls.lock().unwrap().contains_key(&id) {
+                events.recv().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            mgr.get_task(id).unwrap().status,
+            TaskStatus::Paused
+        ));
+        mgr.shutdown_async().await;
+        let _ = fs::remove_dir_all(root);
     }
 }

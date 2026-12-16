@@ -6,6 +6,26 @@ All notable changes to **BoltDL** are documented in this file.
 
 ---
 
+## [v0.3.2] - 2026-12-16
+
+### 简体中文
+
+- **视频下载**。修复暂停请求可能在两次进度更新之间丢失的问题。下载工具没有提供速度或剩余时间时，清除过期的估算值。macOS 现在会把程序异常写入应用数据目录下的 `crash.log`。
+- **磁力链接与种子**。桌面端在获取多文件种子的元数据后显示文件选择窗口，暂停后可恢复已确认的选择。支持磁力链接中的 `x.pe` 节点提示。等待元数据超过 120 秒时会提示重试或使用种子文件。下载仍取决于可用节点。
+- **Windows**。将临时文件清理和网络初始化移出启动流程。新增独立托盘图标，改进跨屏缩放、窗口最小尺寸和列表滚动时的工具栏显示。
+- **macOS 与 Windows**。更新应用图标、主题按钮和设置按钮，改善深色模式下的对比度。长文件名按实际宽度缩略，保留扩展名与速度显示空间。macOS 使用 SF Symbols，保留原生菜单栏图标。
+
+### English
+
+- **Video downloads**. Pause requests now survive gaps between progress updates. Missing speed and ETA updates clear stale estimates. macOS now writes panic reports to `crash.log` in the app data directory.
+- **Magnets and torrents**. Desktop users can choose files after metadata arrives and resume with the same selection. BoltDL uses explicit `x.pe` peer hints and offers a retry after a 120-second metadata timeout. Availability still depends on peers.
+- **Windows**. Moved temporary file cleanup and network initialization off the startup path. Added a separate tray icon and improved per-monitor scaling, minimum window dimensions and toolbar visibility while scrolling.
+- **Both desktops**. Refreshed app icons, theme and settings controls, dark mode contrast and progress animations. Long filenames now use measured text widths to keep extensions and speed visible. macOS uses SF Symbols and retains its native menu bar icon.
+
+[Full changelog / 完整变更](https://github.com/huhichao/BoltDL/compare/v0.3.1...v0.3.2)
+
+---
+
 ## [v0.3.1] - 2026-12-11
 
 ### English

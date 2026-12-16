@@ -1,17 +1,21 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 mod canvas;
+mod glyph;
+mod picker;
+
+use glyph::Glyph;
 
 use canvas::{rgb, Canvas};
 use crate::platform::{
     export_embedded_extension, extension_install_dir, extract_http_urls, format_startup_secs,
     format_task_meta, format_task_right_status, has_embedded_extension,
     open_browser_extensions_page_with_url, open_file, open_url, reveal_in_folder,
-    reveal_task_in_folder, truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE,
+    reveal_task_in_folder, fit_middle, progress_sweep, FilterTab, APP_AUTHOR, APP_LICENSE,
     CHROME_EXTENSIONS_URL, EXTENSION_RELEASE_ZIP_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
-    format_speed, parse_header_lines, theme_button_label, tr, BridgeHandle, BridgeHooks,
+    format_speed, parse_header_lines, tr, BridgeHandle, BridgeHooks,
     CloseDecision, DownloadManager, DownloadRequest, DownloadTask, EngineEvent, EngineSnapshot,
     Language, TaskId, TaskStatus, ThemeMode,
 };
@@ -56,7 +60,7 @@ use windows::Win32::UI::Controls::{
     INITCOMMONCONTROLSEX, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -75,7 +79,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, KillTimer,
     LoadCursorW, LoadIconW, LoadImageW, MoveWindow, PostMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowTextW,
-    ShowWindow, TrackPopupMenu, TranslateMessage,
+    ShowWindow, TrackPopupMenu, TranslateMessage, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+    WM_DPICHANGED, WM_GETMINMAXINFO, MINMAXINFO, WM_SETICON, ICON_BIG, ICON_SMALL,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EN_KILLFOCUS, EN_SETFOCUS,
     ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, HICON, HMENU, HTCLIENT, IDC_ARROW,
     IDC_HAND, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MF_SEPARATOR, MF_STRING, MSG,
@@ -93,7 +98,8 @@ const WM_APP_SHOW: u32 = WM_APP + 3;
 const TIMER_ANIM: usize = 1;
 
 const TRAY_ICON_ID: u32 = 1;
-/// Embedded `.ico` resource ID matching `set_icon_with_id(..., "1")` in `crates/desktop/build.rs`.
+// Group icon resource IDs match crates/desktop/build.rs.
+const TRAY_ICON_RES_ID: PCWSTR = PCWSTR(2usize as *const u16);
 const APP_ICON_RES_ID: PCWSTR = PCWSTR(1usize as *const u16);
 const COPYDATA_ADD_URLS: usize = 0x424F_4C54;
 
@@ -310,6 +316,7 @@ struct Palette {
     text_secondary: COLORREF,
     text_muted: COLORREF,
     accent: COLORREF,
+    primary: COLORREF,
     accent_hover: COLORREF,
     accent_soft: COLORREF,
     chip_sel_bg: COLORREF,
@@ -337,24 +344,25 @@ impl Palette {
     fn for_theme(dark: bool) -> Self {
         if dark {
             Self {
-                bg: rgb(24, 24, 27),
-                sidebar_bg: rgb(30, 30, 35),
+                bg: rgb(20, 23, 30),
+                sidebar_bg: rgb(26, 30, 39),
                 sidebar_hover: rgb(40, 41, 49),
-                card_bg: rgb(34, 34, 40),
+                card_bg: rgb(32, 37, 47),
                 overlay_bg: rgb(38, 40, 47),
                 overlay_footer_bg: rgb(33, 35, 42),
                 input_bg: rgb(46, 49, 58),
-                border: rgb(60, 63, 74),
+                border: rgb(54, 62, 76),
                 border_strong: rgb(84, 88, 104),
                 text: rgb(244, 245, 248),
                 text_secondary: rgb(206, 211, 222),
-                text_muted: rgb(156, 162, 174),
-                accent: rgb(52, 138, 244),
-                accent_hover: rgb(74, 154, 250),
+                text_muted: rgb(163, 174, 193),
+                accent: rgb(116, 184, 255),
+                primary: rgb(27, 103, 212),
+                accent_hover: rgb(28, 113, 224),
                 accent_soft: rgb(36, 58, 86),
                 chip_sel_bg: rgb(44, 58, 78),
                 chip_sel_border: rgb(88, 144, 222),
-                pill_bg: rgb(44, 46, 54),
+                pill_bg: rgb(36, 42, 54),
                 pill_hover: rgb(56, 59, 70),
                 btn_sec_bg: rgb(50, 53, 63),
                 btn_sec_hover: rgb(62, 66, 78),
@@ -368,7 +376,7 @@ impl Palette {
                 track_bg: rgb(52, 52, 62),
                 green: rgb(52, 211, 128),
                 orange: rgb(245, 166, 35),
-                red: rgb(242, 92, 92),
+                red: rgb(255, 123, 126),
                 seg_active: rgb(56, 189, 248),
                 seg_done: rgb(38, 122, 232),
             }
@@ -385,8 +393,9 @@ impl Palette {
                 border_strong: rgb(196, 203, 216),
                 text: rgb(24, 26, 32),
                 text_secondary: rgb(74, 82, 96),
-                text_muted: rgb(110, 118, 132),
-                accent: rgb(28, 118, 242),
+                text_muted: rgb(94, 105, 123),
+                accent: rgb(15, 96, 200),
+                primary: rgb(19, 102, 217),
                 accent_hover: rgb(18, 102, 224),
                 accent_soft: rgb(228, 240, 255),
                 chip_sel_bg: rgb(240, 246, 255),
@@ -403,8 +412,8 @@ impl Palette {
                 scrim_alpha: 0.36,
                 shadow_alpha: 0.22,
                 track_bg: rgb(232, 235, 240),
-                green: rgb(22, 163, 74),
-                orange: rgb(217, 119, 6),
+                green: rgb(14, 125, 77),
+                orange: rgb(163, 88, 8),
                 red: rgb(220, 38, 38),
                 seg_active: rgb(14, 165, 233),
                 seg_done: rgb(37, 99, 235),
@@ -421,7 +430,6 @@ struct EditEntry {
 
 struct WinAppState {
     manager: DownloadManager,
-    app_icon: HICON,
     view: ActiveView,
     filter: FilterTab,
     scroll_y: i32,
@@ -752,7 +760,7 @@ unsafe fn create_ui_font_f(pt: f32, weight: i32, dpi: u32) -> HFONT {
         CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY,
         (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-        w!("Microsoft YaHei UI"),
+        w!("Segoe UI"),
     )
 }
 
@@ -1408,6 +1416,32 @@ unsafe fn spawn_child_edit(
     })
 }
 
+// Font replacement can dispatch nested window messages. Finish borrowing APP_STATE first.
+unsafe fn rescale_edit_font(dpi: u32) {
+    let update = APP_STATE.with(|c| {
+        let mut state = c.try_borrow_mut().ok()?;
+        let st = state.as_mut()?;
+        if st.active_edits.is_empty() {
+            return None;
+        }
+        let font = create_ui_font_f(9.5, FW_NORMAL.0 as i32, dpi);
+        if font.is_invalid() {
+            return None;
+        }
+        let old = st.edit_font.replace(font);
+        let edits: Vec<_> = st.active_edits.iter().map(|e| e.hwnd).collect();
+        Some((edits, old, font))
+    });
+    if let Some((edits, old, font)) = update {
+        for edit in edits {
+            SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        }
+        if let Some(old) = old {
+            let _ = DeleteObject(HGDIOBJ(old.0));
+        }
+    }
+}
+
 unsafe fn sync_active_edits_layout(hwnd: HWND) {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
@@ -1417,7 +1451,9 @@ unsafe fn sync_active_edits_layout(hwnd: HWND) {
     let th = scale(TOOLBAR_H, dpi);
 
     let plan: Vec<(HWND, RECT, bool, bool)> = APP_STATE.with(|c| {
-        let b = c.borrow();
+        let Ok(b) = c.try_borrow() else {
+            return Vec::new();
+        };
         let Some(st) = b.as_ref() else {
             return Vec::new();
         };
@@ -2102,7 +2138,7 @@ unsafe fn draw_button(
             canvas.fill_round_rect(
                 rect,
                 rad,
-                if hovered { pal.accent_hover } else { pal.accent },
+                if hovered { pal.accent_hover } else { pal.primary },
                 None,
             );
             canvas.draw_text(
@@ -2248,7 +2284,7 @@ unsafe fn draw_checkbox(
     let rad = scale_f(4.5, dpi);
 
     if checked {
-        let fill = if hovered { pal.accent_hover } else { pal.accent };
+        let fill = if hovered { pal.accent_hover } else { pal.primary };
         canvas.fill_round_rect(box_r, rad, fill, None);
         canvas.draw_checkmark(
             (box_r.left + box_r.right) as f32 * 0.5,
@@ -2301,6 +2337,22 @@ unsafe fn draw_close_button(
 // Main Window Paint (Sidebar + Tasks/Settings + Floating Overlays + Alerts)
 // ---------------------------------------------------------------------------
 
+// Centre the icon and the localized label as a group, including at fractional DPI.
+unsafe fn draw_icon_label(
+    canvas: &mut Canvas, rect: RECT, glyph: Glyph, label: &str,
+    font: HFONT, color: COLORREF, dpi: u32,
+) {
+    let size = scale(16, dpi);
+    let gap = scale(6, dpi);
+    let width = canvas.text_width(label, font);
+    let x = rect.left + ((rect.right - rect.left - size - gap - width) / 2).max(0);
+    canvas.glyph(glyph, x, (rect.top + rect.bottom - size) / 2, size, color);
+    canvas.draw_text(
+        label, RECT { left: x + size + gap, ..rect }, font, color,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+}
+
 unsafe fn paint_main_window(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -2318,6 +2370,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
         return;
     };
 
+    let f_filename = create_ui_font_f(10.5, FW_SEMIBOLD.0 as i32, dpi);
     let f_brand = create_ui_font(14, FW_SEMIBOLD.0 as i32, dpi);
     let f_heading = create_ui_font_f(11.5, FW_SEMIBOLD.0 as i32, dpi);
     let f_title = create_ui_font(10, FW_SEMIBOLD.0 as i32, dpi);
@@ -2331,7 +2384,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
             return;
         };
         let pal = Palette::for_theme(st.dark_mode);
-        let anim_ms = st.anim_started.elapsed().as_millis() as u64;
+        let anim_ms = st.anim_started.elapsed().as_millis();
         let snap = &st.snapshot;
         let lang = snap.config.language;
         let s = tr(lang);
@@ -2452,10 +2505,11 @@ unsafe fn paint_main_window(hwnd: HWND) {
         } else {
             pal.text_muted
         };
+        canvas.glyph(Glyph::Download, scale(16, dpi), footer_y + scale(4, dpi), scale(16, dpi), speed_col);
         canvas.draw_text(
-            &format!("↓ {}", format_speed(snap.total_speed_bps)),
+            &format_speed(snap.total_speed_bps),
             RECT {
-                left: scale(18, dpi),
+                left: scale(38, dpi),
                 top: footer_y,
                 right: sw - scale(16, dpi),
                 bottom: footer_y + scale(24, dpi),
@@ -2466,8 +2520,8 @@ unsafe fn paint_main_window(hwnd: HWND) {
         );
 
         let pill_y = footer_y + scale(36, dpi);
-        let pill_h = scale(30, dpi);
-        let half_w = (sw - scale(32, dpi)) / 2 - scale(4, dpi);
+        let pill_h = scale(34, dpi);
+        let half_w = (sw - 2 * scale(14, dpi) - scale(8, dpi)) / 2;
 
         let theme_r = rect_xywh(scale(14, dpi), pill_y, half_w, pill_h);
         let theme_hov = !has_modal && hovered_hit == Some(hits.len());
@@ -2477,14 +2531,13 @@ unsafe fn paint_main_window(hwnd: HWND) {
             if theme_hov { pal.pill_hover } else { pal.pill_bg },
             Some((if theme_hov { pal.border_strong } else { pal.border }, bw)),
         );
-        let theme_label = theme_button_label(snap.config.theme, st.dark_mode, lang);
-        canvas.draw_text(
-            &theme_label,
-            theme_r,
-            f_meta,
-            pal.text,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
+        let (icon, theme_label) = match snap.config.theme {
+            ThemeMode::System => (Glyph::Monitor, s.theme_auto_short),
+            ThemeMode::Light => (Glyph::Sun, s.theme_light),
+            ThemeMode::Dark => (Glyph::Moon, s.theme_dark),
+        };
+        draw_icon_label(&mut canvas, theme_r, icon, theme_label, f_meta,
+            if theme_hov { pal.accent } else { pal.text }, dpi);
         if !has_modal {
             hits.push(HitZone {
                 rect: theme_r,
@@ -2522,13 +2575,8 @@ unsafe fn paint_main_window(hwnd: HWND) {
                 bw,
             )),
         );
-        canvas.draw_text(
-            &format!("⚙ {}", s.btn_settings),
-            set_r,
-            f_meta,
-            if in_settings { pal.accent } else { pal.text },
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
+        draw_icon_label(&mut canvas, set_r, Glyph::Settings, s.btn_settings, f_meta,
+            if in_settings || set_hov { pal.accent } else { pal.text }, dpi);
         if !snap.config.ext_guide_seen {
             let dot_cx = (set_r.right - scale(2, dpi)) as f32;
             let dot_cy = (set_r.top + scale(2, dpi)) as f32;
@@ -2887,65 +2935,6 @@ unsafe fn paint_main_window(hwnd: HWND) {
                 });
             }
         } else {
-            // Tasks Top Toolbar
-            let btn_y = scale(13, dpi);
-            let btn_h = scale(30, dpi);
-            let mut bx = sw + scale(18, dpi);
-
-            let new_r = rect_xywh(bx, btn_y, scale(104, dpi), btn_h);
-            let new_hov = !has_modal && hovered_hit == Some(hits.len());
-            canvas.fill_round_rect(
-                new_r,
-                scale_f(8.0, dpi),
-                if new_hov { pal.accent_hover } else { pal.accent },
-                None,
-            );
-            canvas.draw_text(
-                &format!("+ {}", s.btn_new_download),
-                new_r,
-                f_body,
-                rgb(255, 255, 255),
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-            if !has_modal {
-                hits.push(HitZone {
-                    rect: new_r,
-                    action: HitAction::NewDownload,
-                    pointer: true,
-                });
-            }
-            bx = new_r.right + scale(10, dpi);
-
-            for (label, bw_btn, action) in [
-                (s.btn_pause_all, 84, HitAction::PauseAll),
-                (s.btn_resume_all, 84, HitAction::ResumeAll),
-                (s.btn_clear_done, 92, HitAction::ClearDone),
-            ] {
-                let r = rect_xywh(bx, btn_y, scale(bw_btn, dpi), btn_h);
-                let is_hov = !has_modal && hovered_hit == Some(hits.len());
-                canvas.fill_round_rect(
-                    r,
-                    scale_f(8.0, dpi),
-                    if is_hov { pal.pill_hover } else { pal.pill_bg },
-                    Some((if is_hov { pal.border_strong } else { pal.border }, bw)),
-                );
-                canvas.draw_text(
-                    label,
-                    r,
-                    f_meta,
-                    pal.text,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-                if !has_modal {
-                    hits.push(HitZone {
-                        rect: r,
-                        action,
-                        pointer: true,
-                    });
-                }
-                bx = r.right + scale(8, dpi);
-            }
-
             let tasks: Vec<&DownloadTask> = snap
                 .tasks
                 .iter()
@@ -3023,7 +3012,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         );
                         if !has_modal {
                             cards.push(CardZone {
-                                rect: card_r,
+                                rect: RECT { top: card_r.top.max(th), ..card_r },
                                 id: task.id,
                             });
                         }
@@ -3056,30 +3045,22 @@ unsafe fn paint_main_window(hwnd: HWND) {
                             TaskStatus::Completed => pal.green,
                             TaskStatus::Failed(_) => pal.red,
                         };
-                        canvas.draw_text(
-                            &truncate_middle(&task.filename, 46),
-                            RECT {
-                                left: cx,
-                                top: y + scale(12, dpi),
-                                right: cright - scale(110, dpi),
-                                bottom: y + scale(32, dpi),
-                            },
-                            f_title,
-                            pal.text,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                        );
-                        canvas.draw_text(
-                            &right_s,
-                            RECT {
-                                left: cright - scale(120, dpi),
-                                top: y + scale(12, dpi),
-                                right: cright,
-                                bottom: y + scale(32, dpi),
-                            },
-                            f_title,
-                            right_col,
-                            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-                        );
+                        let status_width = (canvas.text_width(&right_s, f_title) + scale(4, dpi))
+                            .min(cw / 2);
+                        let status_left = cright - status_width;
+                        let name_right = status_left - scale(14, dpi);
+                        let name = fit_middle(&task.filename, (name_right - cx) as f64, |text| {
+                            canvas.text_width(text, f_filename) as f64
+                        });
+                        let name_rect = RECT {
+                            left: cx, top: y + scale(11, dpi),
+                            right: name_right, bottom: y + scale(33, dpi),
+                        };
+                        canvas.draw_text(&name, name_rect, f_filename, pal.text,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        canvas.draw_text(&right_s,
+                            RECT { left: status_left, right: cright, ..name_rect },
+                            f_title, right_col, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
                         let bar_y = y + scale(39, dpi);
                         let bar_h = scale(6, dpi);
@@ -3093,12 +3074,9 @@ unsafe fn paint_main_window(hwnd: HWND) {
 
                         let ratio = task.progress_ratio();
                         if task.is_indeterminate_progress() {
-                            let phase = ((anim_ms % 1400) as f64) / 1400.0;
-                            let seg_w = ((cw as f64) * 0.28).round().max(scale(28, dpi) as f64) as i32;
-                            let travel = (cw - seg_w).max(0);
-                            let t = if phase < 0.5 { phase * 2.0 } else { (1.0 - phase) * 2.0 };
-                            let eased = t * t * (3.0 - 2.0 * t);
-                            let sx = cx + ((travel as f64) * eased).round() as i32;
+                            let (offset, length) = progress_sweep(anim_ms, cw as f64);
+                            let sx = cx + offset.round() as i32;
+                            let seg_w = length.round() as i32;
                             let fr = RECT {
                                 left: sx,
                                 top: bar_y,
@@ -3203,11 +3181,16 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         };
                         let mut rx_cur = cright;
                         for (label, act) in actions {
-                            let pw = scale(54, dpi);
+                            let pw = scale(54, dpi).max(canvas.text_width(label, f_meta) + scale(12, dpi));
                             let ph = scale(22, dpi);
                             rx_cur -= pw;
                             let pr = rect_xywh(rx_cur, meta_y, pw, ph);
                             let is_hov = !has_modal && hovered_hit == Some(hits.len());
+                            let action_color = match act {
+                                HitAction::Pause(_) | HitAction::Resume(_) | HitAction::Open(_) => pal.accent,
+                                HitAction::Cancel(_) | HitAction::Delete(_) if is_hov => pal.red,
+                                _ => pal.text_secondary,
+                            };
                             canvas.fill_round_rect(
                                 pr,
                                 scale_f(6.0, dpi),
@@ -3218,12 +3201,12 @@ unsafe fn paint_main_window(hwnd: HWND) {
                                 label,
                                 pr,
                                 f_meta,
-                                pal.text,
+                                action_color,
                                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                             );
                             if !has_modal {
                                 hits.push(HitZone {
-                                    rect: pr,
+                                    rect: RECT { top: pr.top.max(th), ..pr },
                                     action: act,
                                     pointer: true,
                                 });
@@ -3247,6 +3230,63 @@ unsafe fn paint_main_window(hwnd: HWND) {
 
                     y += card_h + gap_y;
                 }
+            }
+
+            // Paint the fixed toolbar last so partially scrolled rows stay behind it.
+            canvas.fill_rect(rect_xywh(sw, 0, width - sw, th), pal.bg);
+            canvas.fill_rect(rect_xywh(sw, th - div_px, width - sw, div_px), pal.border);
+            // Tasks Top Toolbar
+            let btn_y = scale(13, dpi);
+            let btn_h = scale(30, dpi);
+            let mut bx = sw + scale(18, dpi);
+
+            let new_r = rect_xywh(bx, btn_y, scale(if lang == Language::EnUs { 136 } else { 108 }, dpi), btn_h);
+            let new_hov = !has_modal && hovered_hit == Some(hits.len());
+            canvas.fill_round_rect(
+                new_r,
+                scale_f(8.0, dpi),
+                if new_hov { pal.accent_hover } else { pal.primary },
+                None,
+            );
+            draw_icon_label(&mut canvas, new_r, Glyph::Plus, s.btn_new_download, f_body,
+                rgb(255, 255, 255), dpi);
+            if !has_modal {
+                hits.push(HitZone {
+                    rect: new_r,
+                    action: HitAction::NewDownload,
+                    pointer: true,
+                });
+            }
+            bx = new_r.right + scale(10, dpi);
+
+            for (label, bw_btn, action) in [
+                (s.btn_pause_all, 84, HitAction::PauseAll),
+                (s.btn_resume_all, 84, HitAction::ResumeAll),
+                (s.btn_clear_done, 92, HitAction::ClearDone),
+            ] {
+                let r = rect_xywh(bx, btn_y, scale(bw_btn, dpi), btn_h);
+                let is_hov = !has_modal && hovered_hit == Some(hits.len());
+                canvas.fill_round_rect(
+                    r,
+                    scale_f(8.0, dpi),
+                    if is_hov { pal.pill_hover } else { pal.pill_bg },
+                    Some((if is_hov { pal.border_strong } else { pal.border }, bw)),
+                );
+                canvas.draw_text(
+                    label,
+                    r,
+                    f_meta,
+                    pal.text,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                if !has_modal {
+                    hits.push(HitZone {
+                        rect: r,
+                        action,
+                        pointer: true,
+                    });
+                }
+                bx = r.right + scale(8, dpi);
             }
         }
 
@@ -4153,6 +4193,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
     });
 
     canvas.blit_to(hdc);
+    let _ = DeleteObject(HGDIOBJ(f_filename.0));
     let _ = DeleteObject(HGDIOBJ(f_brand.0));
     let _ = DeleteObject(HGDIOBJ(f_heading.0));
     let _ = DeleteObject(HGDIOBJ(f_title.0));
@@ -4442,6 +4483,25 @@ unsafe extern "system" fn main_wnd_proc(
             paint_main_window(hwnd);
             LRESULT(0)
         }
+        WM_GETMINMAXINFO if lparam.0 != 0 => {
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let limits = &mut *(lparam.0 as *mut MINMAXINFO);
+            // Leave room for the fixed sidebar, toolbar and 446-DIP add dialog.
+            limits.ptMinTrackSize.x = scale(744, dpi);
+            limits.ptMinTrackSize.y = scale(522, dpi);
+            LRESULT(0)
+        }
+        WM_DPICHANGED if lparam.0 != 0 => {
+            let dpi = (wparam.0 as u32 & 0xffff).max(96);
+            let rect = *(lparam.0 as *const RECT);
+            let _ = SetWindowPos(hwnd, None, rect.left, rect.top,
+                rect.right - rect.left, rect.bottom - rect.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            rescale_edit_font(dpi);
+            sync_active_edits_layout(hwnd);
+            refresh_window_icons(hwnd, dpi);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
         WM_SIZE => {
             sync_active_edits_layout(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -4604,6 +4664,10 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(1)
         }
         WM_APP_REFRESH => {
+            let manager = APP_STATE.with(|c| c.borrow().as_ref().map(|st| st.manager.clone()));
+            if let Some(manager) = manager {
+                crate::picker::drain(&manager, |request, zh| picker::show(hwnd, request, zh));
+            }
             let (new_tip, need_anim, was_anim) = APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
                     st.snapshot = st.manager.snapshot();
@@ -4987,7 +5051,6 @@ unsafe extern "system" fn main_wnd_proc(
             destroy_active_edits();
             APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().take() {
-                    let _ = st.app_icon;
                     st.manager.shutdown();
                 }
             });
@@ -5116,6 +5179,14 @@ unsafe fn handle_form_key_event(main_hwnd: HWND, msg: &MSG) -> bool {
     false
 }
 
+unsafe fn refresh_window_icons(hwnd: HWND, dpi: u32) {
+    let hinstance = GetModuleHandleW(None).unwrap_or_default().into();
+    for (kind, x, y) in [(ICON_SMALL, SM_CXSMICON, SM_CYSMICON), (ICON_BIG, SM_CXICON, SM_CYICON)] {
+        let icon = load_app_icon(hinstance, GetSystemMetricsForDpi(x, dpi), GetSystemMetricsForDpi(y, dpi));
+        SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+    }
+}
+
 unsafe fn load_app_icon(hinst: HINSTANCE, cx: i32, cy: i32) -> HICON {
     if let Ok(handle) = LoadImageW(
         Some(hinst),
@@ -5186,7 +5257,6 @@ unsafe fn register_boltdl_url_scheme() {
 
 pub fn run(manager: DownloadManager, start_instant: Instant) {
     unsafe {
-        register_boltdl_url_scheme();
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let icc = INITCOMMONCONTROLSEX {
@@ -5241,11 +5311,16 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         )
         .expect("Failed to create Win32 main window");
 
+        refresh_window_icons(hwnd, GetDpiForWindow(hwnd).max(96));
         let snap = manager.snapshot();
         let dark_mode = resolve_dark_mode(snap.config.theme);
         apply_window_theme(hwnd, dark_mode);
         DragAcceptFiles(hwnd, true);
-        setup_tray_icon(hwnd, icon_small, "BoltDL");
+        let tray = LoadImageW(
+            Some(hinstance), TRAY_ICON_RES_ID, IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED,
+        ).map(|h| HICON(h.0)).unwrap_or(icon_small);
+        setup_tray_icon(hwnd, tray, "BoltDL");
 
         let light_pal = Palette::for_theme(false);
         let dark_pal = Palette::for_theme(true);
@@ -5261,7 +5336,6 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         APP_STATE.with(|c| {
             *c.borrow_mut() = Some(WinAppState {
                 manager: manager.clone(),
-                app_icon: icon_small,
                 view: ActiveView::Tasks,
                 filter: FilterTab::All,
                 scroll_y: 0,
@@ -5294,6 +5368,9 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
         });
 
         let _ = ShowWindow(hwnd, SW_SHOW);
+        manager
+            .runtime_handle()
+            .spawn_blocking(|| register_boltdl_url_scheme());
 
         let hwnd_raw = hwnd.0 as usize;
         let bridge = BridgeHandle::start(
@@ -5328,6 +5405,7 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
             }
         });
 
+        let _ = PostMessageW(Some(hwnd), WM_APP_REFRESH, WPARAM(0), LPARAM(0));
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).into() {
             if handle_form_key_event(hwnd, &msg) {

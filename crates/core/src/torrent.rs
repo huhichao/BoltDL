@@ -42,6 +42,7 @@ pub struct LocalTorrentSummary {
     pub is_directory: bool,
     pub single_file_rel: Option<PathBuf>,
     pub info_hash: String,
+    pub files: Vec<(PathBuf, u64)>,
 }
 
 /// Synchronously inspects a local `.torrent` file so the UI can show its real name, size,
@@ -60,18 +61,18 @@ pub fn inspect_torrent_bytes(bytes: &[u8]) -> CoreResult<LocalTorrentSummary> {
         .validate()
         .map_err(|e| CoreError::InvalidUrl(format!("Invalid .torrent metadata: {e}")))?;
 
-    let mut file_count = 0usize;
+    let mut files = Vec::new();
     let mut total_size = 0u64;
     let mut first_rel: Option<PathBuf> = None;
     for fd in info.iter_file_details() {
-        file_count += 1;
+        files.push((fd.filename.to_pathbuf(), fd.len));
         total_size = total_size.saturating_add(fd.len);
         if first_rel.is_none() {
             first_rel = Some(fd.filename.to_pathbuf());
         }
     }
 
-    let is_directory = file_count > 1;
+    let is_directory = files.len() > 1;
     let raw_name = info
         .name()
         .map(|n| n.into_owned())
@@ -89,6 +90,7 @@ pub fn inspect_torrent_bytes(bytes: &[u8]) -> CoreResult<LocalTorrentSummary> {
         is_directory,
         single_file_rel: if is_directory { None } else { first_rel },
         info_hash: parsed.info_hash.as_string(),
+        files,
     })
 }
 
@@ -158,15 +160,18 @@ pub struct BtRuntime {
 }
 
 pub struct BtSessionLease {
-    runtime: Arc<BtRuntime>,
+    _activity: BtActivity,
     pub session: Arc<Session>,
 }
 
-impl Drop for BtSessionLease {
+// Account for canceled futures as well as successful session leases.
+struct BtActivity(Arc<BtRuntime>);
+
+impl Drop for BtActivity {
     fn drop(&mut self) {
-        let prev = self.runtime.active_tasks.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.0.active_tasks.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
-            self.runtime.schedule_idle_reaper();
+            self.0.schedule_idle_reaper();
         }
     }
 }
@@ -194,22 +199,14 @@ impl BtRuntime {
         self.idle_seq.fetch_add(1, Ordering::AcqRel);
         self.active_tasks.fetch_add(1, Ordering::AcqRel);
 
-        let result = self
+        let activity = BtActivity(self.clone());
+        let session = self
             .get_or_create_inner(default_output_dir, desired_socks, speed_limit_bps)
-            .await;
-
-        match result {
-            Ok(session) => Ok(BtSessionLease {
-                runtime: self.clone(),
-                session,
-            }),
-            Err(err) => {
-                if self.active_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    self.schedule_idle_reaper();
-                }
-                Err(err)
-            }
-        }
+            .await?;
+        Ok(BtSessionLease {
+            _activity: activity,
+            session,
+        })
     }
 
     async fn get_or_create_inner(
@@ -378,18 +375,20 @@ pub async fn detach_torrent(session: &Session, torrent_id: usize, delete_files: 
 }
 
 /// Starts a torrent from either resolved bytes or a local `.torrent` file, returning
-/// `(torrent_id, handle)`. If already managed (e.g. rapid re-add), unpauses and reuses it.
+/// `(torrent_id, handle)`. Each task must own its handle and file selection.
 pub async fn start_torrent_from_bytes(
     session: &Arc<Session>,
     torrent_bytes: Vec<u8>,
     output_folder: &Path,
     initial_peers: Option<Vec<std::net::SocketAddr>>,
+    only_files: Option<Vec<usize>>,
 ) -> CoreResult<(usize, Arc<ManagedTorrent>)> {
     let opts = AddTorrentOptions {
         paused: false,
         overwrite: true,
         output_folder: Some(output_folder.to_string_lossy().into_owned()),
         initial_peers,
+        only_files,
         ..Default::default()
     };
 
@@ -400,9 +399,8 @@ pub async fn start_torrent_from_bytes(
 
     match resp {
         AddTorrentResponse::Added(id, handle) => Ok((id, handle)),
-        AddTorrentResponse::AlreadyManaged(id, handle) => {
-            let _ = session.unpause(&handle).await;
-            Ok((id, handle))
+        AddTorrentResponse::AlreadyManaged(..) => {
+            Err(CoreError::State("This torrent is already running".into()))
         }
         AddTorrentResponse::ListOnly(_) => Err(CoreError::State(
             "Unexpected ListOnly response while starting torrent".to_string(),
@@ -419,6 +417,7 @@ pub async fn resolve_magnet_metadata(
 ) -> CoreResult<librqbit::ListOnlyResponse> {
     let opts = AddTorrentOptions {
         list_only: true,
+        initial_peers: Some(magnet_peers(magnet_uri)),
         ..Default::default()
     };
     let resp = session
@@ -432,4 +431,36 @@ pub async fn resolve_magnet_metadata(
             "Unexpected response while resolving magnet metadata".to_string(),
         )),
     }
+}
+
+// BEP 9 explicit peer hints can supply metadata before a tracker or DHT responds.
+fn magnet_peers(uri: &str) -> Vec<std::net::SocketAddr> {
+    let Some((_, query)) = uri.split_once('?') else {
+        return Vec::new();
+    };
+    url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(key, _)| key == "x.pe")
+        .filter_map(|(_, value)| value.parse().ok())
+        .take(64)
+        .collect()
+}
+
+#[test]
+fn explicit_magnet_peers() {
+    let peers = magnet_peers("magnet:?xt=x&x.pe=127.0.0.1%3A1234&x.pe=bad&x.pe=%5B%3A%3A1%5D%3A55");
+    assert_eq!(peers.len(), 2);
+    assert_eq!(peers[1].port(), 55);
+}
+
+#[tokio::test]
+async fn canceled_session_acquisition_releases_activity() {
+    let bt = BtRuntime::new(None, tokio::runtime::Handle::current());
+    let _lock = bt.slot.lock().await;
+    let pending = bt.acquire_session(PathBuf::new(), None, 0);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), pending)
+            .await
+            .is_err()
+    );
+    assert_eq!(bt.active_tasks.load(Ordering::Acquire), 0);
 }

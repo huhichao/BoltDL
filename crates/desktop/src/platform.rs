@@ -668,6 +668,42 @@ pub fn format_task_meta(task: &DownloadTask, lang: Language, max_err_chars: usiz
     }
 }
 
+/// Preserve the extension when a filename doesn't fit, measuring the actual UI font.
+pub fn fit_middle(text: &str, width: f64, measure: impl Fn(&str) -> f64) -> std::borrow::Cow<'_, str> {
+    if measure(text) <= width {
+        return text.into();
+    }
+    if measure("…") > width {
+        return "".into();
+    }
+    let chars: Vec<_> = text.chars().collect();
+    let mut best = "…".to_owned();
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        let tail = (mid / 3).max(mid.min(5));
+        let mut candidate: String = chars[..mid - tail].iter().collect();
+        candidate.push('…');
+        candidate.extend(&chars[chars.len() - tail..]);
+        if measure(&candidate) <= width {
+            best = candidate;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    best.into()
+}
+
+/// Both desktop views share the same indeterminate progress motion.
+pub fn progress_sweep(elapsed_ms: u128, width: f64) -> (f64, f64) {
+    let phase = (elapsed_ms % 1800) as f64 / 1800.0;
+    let eased = 0.5 - 0.5 * (phase * std::f64::consts::TAU).cos();
+    let fraction = 0.18 + 0.48 * eased * (1.0 - eased);
+    let length = (width * fraction).max(28.0).min(width);
+    ((width - length) * eased, length)
+}
+
 pub fn truncate_middle(text: &str, max_chars: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max_chars || max_chars < 8 {
@@ -712,6 +748,7 @@ mod tests {
             total_size: Some(1024),
             downloaded_bytes: 512,
             supports_range: true,
+            torrent_files: None,
             etag: None,
             last_modified: None,
             connections: 4,
@@ -799,5 +836,26 @@ mod tests {
         assert!(exported.join("background.js").is_file());
         assert!(exported.join("popup.html").is_file());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn measured_names_fit_mixed_scripts_and_keep_extensions() {
+        let measure = |s: &str| s.chars().map(|ch| if ch.is_ascii() { 1.0 } else { 2.0 }).sum();
+        let text = "超长文件名_视频示例-2026.mp4";
+        let short = fit_middle(text, 15., measure);
+        assert!(measure(&short) <= 15.);
+        assert!(short.contains('…') && short.ends_with(".mp4"));
+        assert_eq!(fit_middle(text, 200., measure), text);
+        assert_eq!(fit_middle(text, 1., measure), "");
+    }
+
+    #[test]
+    fn sweep_stays_inside_even_a_narrow_track() {
+        for width in [14., 180., 423.5] {
+            for ms in 0..1800 {
+                let (x, len) = progress_sweep(ms, width);
+                assert!(x >= 0. && len > 0. && x + len <= width);
+            }
+        }
     }
 }

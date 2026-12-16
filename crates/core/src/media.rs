@@ -74,16 +74,49 @@ pub fn cleanup_stale_temp_cookies() {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file() {
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(TEMP_COOKIE_PREFIX))
-            {
-                let _ = fs::remove_file(&path);
-            }
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(TEMP_COOKIE_PREFIX))
+            .and_then(|n| n.strip_suffix(".txt"))
+            .and_then(|n| n.split_once('-'))
+            .and_then(|(pid, seq)| {
+                seq.parse::<u64>()
+                    .ok()
+                    .and_then(|_| pid.parse::<u32>().ok())
+            })
+        else {
+            continue;
+        };
+        // A second CLI/desktop process may still be using its cookie file.
+        if pid != std::process::id() && owner_exited(pid) {
+            let _ = fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(unix)]
+fn owner_exited(pid: u32) -> bool {
+    pid > 0
+        && pid <= i32::MAX as u32
+        && unsafe { libc::kill(pid as i32, 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(windows)]
+fn owner_exited(pid: u32) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        let handle = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if handle.is_null() {
+            return std::io::Error::last_os_error().raw_os_error() == Some(87); // ERROR_INVALID_PARAMETER
+        }
+        CloseHandle(handle);
+        false
     }
 }
 
@@ -1460,10 +1493,19 @@ where
 
         let mut stderr_buf = String::new();
         let mut attempt_downloaded: u64 = 0;
+        // Register once before checking the flag. A stop between output lines or
+        // between EOF and child.wait() must not be lost.
+        let stopped = async {
+            let notified = stop_notify.notified();
+            if !is_stopped() {
+                notified.await;
+            }
+        };
+        tokio::pin!(stopped);
 
         loop {
             tokio::select! {
-                _ = stop_notify.notified() => {
+                _ = &mut stopped => {
                     kill_child_tree(&mut child).await;
                     if let Some(h) = out_handle { h.abort(); }
                     if let Some(h) = err_handle { h.abort(); }
@@ -1545,7 +1587,7 @@ where
 
         let status = tokio::select! {
             st = child.wait() => st?,
-            _ = stop_notify.notified() => {
+            _ = &mut stopped => {
                 kill_child_tree(&mut child).await;
                 return Ok(last_dest);
             }

@@ -1,12 +1,14 @@
+mod picker;
+
 use crate::platform::{
     export_embedded_extension, extension_install_dir, extract_http_urls, format_startup_secs,
     format_task_meta, format_task_right_status, has_embedded_extension,
     open_browser_extensions_page, open_file, open_url, reveal_in_folder, reveal_task_in_folder,
-    truncate_middle, FilterTab, APP_AUTHOR, APP_LICENSE, CHROME_EXTENSIONS_URL,
+    fit_middle, progress_sweep, FilterTab, APP_AUTHOR, APP_LICENSE, CHROME_EXTENSIONS_URL,
     EXTENSION_RELEASE_ZIP_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
-    format_speed, parse_header_lines, theme_button_label, tr, BridgeHandle, BridgeHooks,
+    format_speed, parse_header_lines, tr, BridgeHandle, BridgeHooks,
     CloseDecision, DownloadManager, DownloadRequest, DownloadTask, EngineEvent, EngineSnapshot,
     Language, TaskId, TaskStatus, ThemeMode,
 };
@@ -21,7 +23,7 @@ use objc2_app_kit::{
     NSControlStateValueOn, NSCursor,
     NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
     NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName,
-    NSImage, NSMenu, NSMenuItem, NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeFileURL,
+    NSCompositingOperation, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeFileURL,
     NSPasteboardTypeString, NSPasteboardTypeURL, NSRunningApplication, NSScrollView, NSStatusBar,
     NSStatusItem,
     NSStringDrawing, NSTextAlignment, NSTextField, NSView, NSVisualEffectBlendingMode,
@@ -241,6 +243,47 @@ fn measure_text(text: &str, font: &NSFont) -> CGSize {
         let attrs: Retained<NSDictionary<NSString, AnyObject>> =
             NSDictionary::from_slices(&keys, &vals);
         s.sizeWithAttributes(Some(&attrs))
+    }
+}
+
+/// The sidebar and toolbar are flipped NSViews. Let AppKit choose the correct
+/// symbol representation at the current screen scale and preserve its aspect ratio.
+fn draw_symbol_label(
+    rect: CGRect, symbol: &str, label: &str, font: &NSFont, color: &NSColor,
+) {
+    let text = measure_text(label, font);
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &ns_str(symbol), Some(&ns_str(label)),
+    );
+    let mut x = rect.origin.x + (rect.size.width - text.width) / 2.;
+    let cy = rect.origin.y + rect.size.height / 2.;
+    if let Some(image) = image {
+        let style = NSImageSymbolConfiguration::configurationWithPointSize_weight(
+            14., unsafe { NSFontWeightMedium },
+        ).configurationByApplyingConfiguration(
+            &NSImageSymbolConfiguration::configurationWithHierarchicalColor(color),
+        );
+        let image = image.imageWithSymbolConfiguration(&style).unwrap_or(image);
+        let size = image.size();
+        let scale = 16. / size.width.max(size.height).max(1.);
+        let (w, h) = (size.width * scale, size.height * scale);
+        x -= 11.;
+        let dest = CGRect::new(CGPoint::new(x + (16. - w) / 2., cy - h / 2.), CGSize::new(w, h));
+        unsafe {
+            image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                dest, CGRect::default(), NSCompositingOperation::SourceOver, 1., true, None,
+            );
+        }
+        x += 22.;
+    }
+    draw_text(label, CGPoint::new(x, cy - text.height / 2.), font, color);
+}
+
+fn accent_text(dark: bool) -> Retained<NSColor> {
+    if dark {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.46, 0.73, 1., 1.)
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.37, 0.77, 1.)
     }
 }
 
@@ -489,7 +532,7 @@ define_class!(
                 &ver_text,
                 CGPoint::new(20.0, 66.0),
                 &ver_font,
-                &NSColor::tertiaryLabelColor(),
+                &NSColor::secondaryLabelColor(),
             );
 
             let tabs = [
@@ -543,44 +586,34 @@ define_class!(
 
             let speed_font =
                 NSFont::monospacedDigitSystemFontOfSize_weight(13.0, unsafe { NSFontWeightSemibold });
-            let speed_str = format!("↓ {}", format_speed(snap.total_speed_bps));
+            let dark = is_effective_dark(MainThreadMarker::from(self));
+            let speed_str = format_speed(snap.total_speed_bps);
             let speed_col = if snap.total_speed_bps > 0 {
-                accent_blue()
+                accent_text(dark)
             } else {
                 NSColor::secondaryLabelColor()
             };
-            draw_text(
-                &speed_str,
-                CGPoint::new(18.0, footer_top + 14.0),
-                &speed_font,
-                &speed_col,
+            let speed_rect = CGRect::new(
+                CGPoint::new(16., footer_top + 11.),
+                CGSize::new(measure_text(&speed_str, &speed_font).width + 22., 24.),
             );
+            draw_symbol_label(speed_rect, "arrow.down.to.line", &speed_str, &speed_font, &speed_col);
 
-            let mtm = MainThreadMarker::from(self);
             let pill_y = footer_top + 46.0;
-            let pill_h = 28.0;
-            let half_w = (bounds.size.width - 32.0) / 2.0 - 4.0;
+            let pill_h = 32.0;
+            let half_w = (bounds.size.width - 36.0) / 2.0;
             let pill_bg = NSColor::labelColor().colorWithAlphaComponent(0.06);
             let pill_border = NSColor::separatorColor();
             let btn_font = NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium });
 
             let theme_rect = CGRect::new(CGPoint::new(14.0, pill_y), CGSize::new(half_w, pill_h));
             draw_rounded_rect(theme_rect, 7.0, Some(&pill_bg), Some(&pill_border));
-            let theme_label = theme_button_label(
-                snap.config.theme,
-                is_effective_dark(mtm),
-                snap.config.language,
-            );
-            let tsz = measure_text(&theme_label, &btn_font);
-            draw_text(
-                &theme_label,
-                CGPoint::new(
-                    theme_rect.origin.x + (theme_rect.size.width - tsz.width) / 2.0,
-                    pill_y + 6.0,
-                ),
-                &btn_font,
-                &NSColor::labelColor(),
-            );
+            let (icon, label) = match snap.config.theme {
+                ThemeMode::System => ("display", s.theme_auto_short),
+                ThemeMode::Light => ("sun.max", s.theme_light),
+                ThemeMode::Dark => ("moon", s.theme_dark),
+            };
+            draw_symbol_label(theme_rect, icon, label, &btn_font, &NSColor::labelColor());
             hits.push(SidebarHit {
                 rect: theme_rect,
                 action: SidebarAction::ToggleTheme,
@@ -591,17 +624,7 @@ define_class!(
                 CGSize::new(half_w, pill_h),
             );
             draw_rounded_rect(set_rect, 7.0, Some(&pill_bg), Some(&pill_border));
-            let set_label = format!("⚙ {}", s.btn_settings);
-            let ssz = measure_text(&set_label, &btn_font);
-            draw_text(
-                &set_label,
-                CGPoint::new(
-                    set_rect.origin.x + (set_rect.size.width - ssz.width) / 2.0,
-                    pill_y + 6.0,
-                ),
-                &btn_font,
-                &NSColor::labelColor(),
-            );
+            draw_symbol_label(set_rect, "gearshape", s.btn_settings, &btn_font, &NSColor::labelColor());
             hits.push(SidebarHit {
                 rect: set_rect,
                 action: SidebarAction::OpenSettings,
@@ -869,17 +892,12 @@ define_class!(
             let btn_h = 30.0;
             let btn_y = (bounds.size.height - btn_h) / 2.0 + 2.0;
 
-            let new_label = format!("+ {}", s.btn_new_download);
-            let nsz = measure_text(&new_label, &btn_font);
+            let nsz = measure_text(s.btn_new_download, &btn_font);
             let new_rect =
-                CGRect::new(CGPoint::new(18.0, btn_y), CGSize::new(nsz.width + 26.0, btn_h));
-            draw_rounded_rect(new_rect, 8.0, Some(&accent_blue()), None);
-            draw_text(
-                &new_label,
-                CGPoint::new(new_rect.origin.x + 13.0, btn_y + 6.5),
-                &btn_font,
-                &NSColor::whiteColor(),
-            );
+                CGRect::new(CGPoint::new(18.0, btn_y), CGSize::new(nsz.width + 46.0, btn_h));
+            let primary = NSColor::colorWithSRGBRed_green_blue_alpha(0.075, 0.40, 0.85, 1.);
+            draw_rounded_rect(new_rect, 8.0, Some(&primary), None);
+            draw_symbol_label(new_rect, "plus", s.btn_new_download, &btn_font, &NSColor::whiteColor());
             hits.push(ToolbarHit {
                 rect: new_rect,
                 action: ToolbarAction::NewDownload,
@@ -985,6 +1003,8 @@ impl ToolbarView {
 // ---------- Task List Canvas View (crisp Retina cards + context menu + drag & drop) ----------
 
 struct TaskListIvars {
+    frame_pending: Cell<bool>,
+    animation_start: Instant,
     shared: OnceCell<Arc<SharedUi>>,
     hits: RefCell<Vec<HitButton>>,
     cards: RefCell<Vec<CardHit>>,
@@ -996,6 +1016,8 @@ struct TaskListIvars {
 impl Default for TaskListIvars {
     fn default() -> Self {
         Self {
+            frame_pending: Cell::new(false),
+            animation_start: Instant::now(),
             shared: OnceCell::new(),
             hits: RefCell::new(Vec::new()),
             cards: RefCell::new(Vec::new()),
@@ -1014,6 +1036,14 @@ define_class!(
     struct TaskListView;
 
     impl TaskListView {
+        #[unsafe(method(onProgressFrame:))]
+        fn on_progress_frame(&self, _sender: Option<&AnyObject>) {
+            self.ivars().frame_pending.set(false);
+            if self.window().is_some_and(|w| w.isVisible() && !w.isMiniaturized()) {
+                self.setNeedsDisplay(true);
+            }
+        }
+
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
@@ -1101,7 +1131,10 @@ define_class!(
                 return;
             }
 
-            let name_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightMedium });
+            let dark = is_effective_dark(MainThreadMarker::from(self));
+            let accent = accent_text(dark);
+            let visible = self.visibleRect();
+            let name_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightSemibold });
             let meta_font =
                 NSFont::monospacedDigitSystemFontOfSize_weight(11.5, unsafe { NSFontWeightRegular });
             let speed_font =
@@ -1109,7 +1142,11 @@ define_class!(
             let badge_font = NSFont::systemFontOfSize_weight(10.0, unsafe { NSFontWeightSemibold });
             let action_font = NSFont::systemFontOfSize_weight(11.5, unsafe { NSFontWeightMedium });
 
-            let card_bg = NSColor::controlBackgroundColor();
+            let card_bg = if dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.15, 0.16, 0.19, 1.)
+            } else {
+                NSColor::controlBackgroundColor()
+            };
             let card_border = NSColor::separatorColor();
             let track_bg = NSColor::labelColor().colorWithAlphaComponent(0.08);
             let card_w = (bounds.size.width - CARD_PAD_X * 2.0).max(320.0);
@@ -1125,6 +1162,10 @@ define_class!(
                 };
                 let card_rect =
                     CGRect::new(CGPoint::new(CARD_PAD_X, y), CGSize::new(card_w, card_h));
+                if y + card_h < visible.origin.y || y > visible.origin.y + visible.size.height {
+                    y += card_h + CARD_GAP_Y;
+                    continue;
+                }
                 draw_rounded_rect(card_rect, 11.0, Some(&card_bg), Some(&card_border));
                 cards.push(CardHit {
                     rect: card_rect,
@@ -1154,7 +1195,7 @@ define_class!(
 
                 let right_text = format_task_right_status(task, lang);
                 let right_col = match &task.status {
-                    TaskStatus::Downloading | TaskStatus::Probing => accent_blue(),
+                    TaskStatus::Downloading | TaskStatus::Probing => accent.clone(),
                     TaskStatus::Queued | TaskStatus::Canceled => NSColor::secondaryLabelColor(),
                     TaskStatus::Paused => NSColor::systemOrangeColor(),
                     TaskStatus::Completed => NSColor::systemGreenColor(),
@@ -1168,8 +1209,9 @@ define_class!(
                     &right_col,
                 );
 
-                let max_chars = ((content_w - rsz.width - 16.0) / 7.5).max(16.0) as usize;
-                let display_name = truncate_middle(&task.filename, max_chars);
+                let display_name = fit_middle(&task.filename, content_w - rsz.width - 16., |text| {
+                    measure_text(text, &name_font).width
+                });
                 draw_text(
                     &display_name,
                     CGPoint::new(content_x, y + 14.0),
@@ -1185,20 +1227,19 @@ define_class!(
 
                 let ratio = task.progress_ratio();
                 if task.is_indeterminate_progress() {
-                    let anim_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    let phase = ((anim_ms % 1400) as f64) / 1400.0;
-                    let seg_w = (content_w * 0.28).max(28.0);
-                    let travel = (content_w - seg_w).max(0.0);
-                    let t = if phase < 0.5 { phase * 2.0 } else { (1.0 - phase) * 2.0 };
-                    let eased = t * t * (3.0 - 2.0 * t);
+                    // Only a visible, indeterminate row schedules another frame.
+                    if !self.ivars().frame_pending.replace(true) {
+                        unsafe {
+                            let _: () = msg_send![self, performSelector: sel!(onProgressFrame:),
+                                withObject: Option::<&AnyObject>::None, afterDelay: 1.0_f64 / 30.0];
+                        }
+                    }
+                    let elapsed = self.ivars().animation_start.elapsed().as_millis();
+                    let (offset, length) = progress_sweep(elapsed, content_w);
                     let fill_rect = CGRect::new(
-                        CGPoint::new(content_x + travel * eased, bar_y),
-                        CGSize::new(seg_w.min(content_w), bar_h),
+                        CGPoint::new(content_x + offset, bar_y), CGSize::new(length, bar_h),
                     );
-                    draw_rounded_rect(fill_rect, 2.75, Some(&accent_blue()), None);
+                    draw_rounded_rect(fill_rect, 2.75, Some(&accent), None);
                 } else {
                     let fill_w = (content_w * ratio).max(if ratio > 0.0 { 4.0 } else { 0.0 });
                     if fill_w > 0.0 {
@@ -1288,7 +1329,10 @@ define_class!(
                         label,
                         CGPoint::new(prect.origin.x + 9.0, prect.origin.y + 3.5),
                         &action_font,
-                        &NSColor::labelColor(),
+                        &*match act {
+                            CardAction::Pause(_) | CardAction::Resume(_) | CardAction::Open(_) => accent.clone(),
+                            _ => NSColor::labelColor(),
+                        },
                     );
                     hits.push(HitButton {
                         rect: prect,
@@ -1297,13 +1341,9 @@ define_class!(
                     rx_cursor -= 6.0;
                 }
 
-                let meta_avail_w = (rx_cursor - content_x - 6.0).max(80.0);
-                let display_meta = if measure_text(&meta_str, &meta_font).width > meta_avail_w {
-                    let max_meta_chars = (meta_avail_w / 6.8).max(12.0) as usize;
-                    truncate_middle(&meta_str, max_meta_chars)
-                } else {
-                    meta_str
-                };
+                let display_meta = fit_middle(&meta_str, rx_cursor - content_x - 6., |text| {
+                    measure_text(text, &meta_font).width
+                });
                 draw_text(
                     &display_meta,
                     CGPoint::new(content_x, meta_y + 3.0),
@@ -1670,6 +1710,7 @@ define_class!(
                 shared.startup_ms.set(t0.elapsed().as_secs_f64() * 1000.0);
                 shared.bump();
             }
+            self.on_engine_wake(sel!(onEngineWake:), None);
             self.redraw_all();
         }
 
@@ -1752,6 +1793,10 @@ define_class!(
                 return;
             };
             shared.refresh_queued.store(false, Ordering::Release);
+            crate::picker::drain(&shared.manager, |request, zh| {
+                self.show_main_window();
+                picker::show(MainThreadMarker::from(self), request, zh)
+            });
             if shared.refresh_if_needed(&self.ivars().last_seen_ver) {
                 self.redraw_all();
             }
@@ -2485,7 +2530,7 @@ impl AppDelegate {
             if let Some(btn) = item.button(mtm) {
                 if snap.active_count > 0 {
                     btn.setImagePosition(NSCellImagePosition::ImageLeft);
-                    btn.setTitle(&ns_str(&format!("↓ {}", format_speed(snap.total_speed_bps))));
+                    btn.setTitle(&ns_str(&format!(" {}", format_speed(snap.total_speed_bps))));
                 } else {
                     btn.setImagePosition(NSCellImagePosition::ImageOnly);
                     btn.setTitle(&ns_str(""));

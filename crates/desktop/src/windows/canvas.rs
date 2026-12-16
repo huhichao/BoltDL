@@ -686,6 +686,29 @@ impl Canvas {
         self.fill_polygon_aa(&body_pts, rgb(15, 111, 255));
     }
 
+    pub(crate) fn glyph(&mut self, glyph: super::glyph::Glyph, left: i32, top: i32, size: i32, color: COLORREF) {
+        let (r, g, b) = unpack_rgb(color);
+        let (width, height) = (self.width, self.height);
+        let pixels = self.pixels_mut();
+        for y in top.max(0)..(top + size).min(height) {
+            for x in left.max(0)..(left + size).min(width) {
+                let coverage = glyph.coverage(x - left, y - top, size);
+                let pixel = &mut pixels[y as usize * width as usize + x as usize];
+                *pixel = blend_over(*pixel, r, g, b, coverage);
+            }
+        }
+    }
+
+    pub(crate) unsafe fn text_width(&self, text: &str, font: HFONT) -> i32 {
+        use windows::Win32::{Foundation::SIZE, Graphics::Gdi::GetTextExtentPoint32W};
+        let old = SelectObject(self.mem_dc, HGDIOBJ(font.0));
+        let mut size = SIZE::default();
+        let wide: Vec<_> = text.encode_utf16().collect();
+        let _ = GetTextExtentPoint32W(self.mem_dc, &wide, &mut size);
+        SelectObject(self.mem_dc, old);
+        size.cx
+    }
+
     pub(crate) unsafe fn draw_text(
         &mut self,
         text: &str,

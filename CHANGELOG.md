@@ -6,21 +6,25 @@ All notable changes to **BoltDL** are documented in this file.
 
 ---
 
-## [v0.3.2] - 2026-12-16
+## [v0.3.2] - 2026-12-18
 
 ### 简体中文
 
-- **视频下载**。修复暂停请求可能在两次进度更新之间丢失的问题。下载工具没有提供速度或剩余时间时，清除过期的估算值。macOS 现在会把程序异常写入应用数据目录下的 `crash.log`。
-- **磁力链接与种子**。桌面端在获取多文件种子的元数据后显示文件选择窗口，暂停后可恢复已确认的选择。支持磁力链接中的 `x.pe` 节点提示。等待元数据超过 120 秒时会提示重试或使用种子文件。下载仍取决于可用节点。
-- **Windows**。将临时文件清理和网络初始化移出启动流程。新增独立托盘图标，改进跨屏缩放、窗口最小尺寸和列表滚动时的工具栏显示。
-- **macOS 与 Windows**。更新应用图标、主题按钮和设置按钮，改善深色模式下的对比度。长文件名按实际宽度缩略，保留扩展名与速度显示空间。macOS 使用 SF Symbols，保留原生菜单栏图标。
+- **全新设置与主界面体验**。macOS 与 Windows 端均升级为独立三标签页设置弹窗（下载与网络 / 工具与扩展 / 外观与行为），Hugging Face Token 默认密文隐藏，新增保存前参数校验与错误定位提示。主界面新增实时文件名搜索（`⌘F` / `Ctrl+F`）、按状态启禁的批量操作按钮，并全面精调浅色/深色主题层次、进度条配色与卡片按钮质感。
+- **新建下载窗口升级**。默认精简为下载链接与保存位置，「打开种子文件」前置到输入区旁，分片数、请求头/Cookie 和自定义文件名收进可折叠「高级选项」；支持多行批量识别、自动去重与有效/重复/无效数量实时统计，部分失败时仅保留未添加条目便于修改重试。
+- **GitHub / Gitee 双源更新检查**。桌面端启动自动查询并支持在「关于与更新」中手动检查最新稳定版，优先新版本、同版本按响应速度择优并在失败时自动切换备用源；下载安装包后自动校验 `SHA256SUMS.txt`（双源校验冲突即中止），通过后定位到安装包供手动安装。
+- **磁力链接与种子**。桌面端在获取多文件种子的元数据后显示文件选择窗口，暂停后可恢复已确认的选择。支持磁力链接中的 `x.pe` 节点提示；等待元数据超过 120 秒时提示重试或使用种子文件。
+- **视频下载与稳定性**。修复暂停请求可能在两次进度更新之间丢失的问题；下载工具未返回速度或剩余时间时自动清除过期估算值；macOS 异常日志写入应用数据目录下的 `crash.log`。
+- **桌面端细节与图标**。更新应用图标与托盘图标（macOS 使用 SF Symbols，Windows 新增独立托盘图标并优化跨屏缩放与启动速度）；长文件名按实际宽度中间缩略，保留扩展名与速度显示空间。
 
 ### English
 
-- **Video downloads**. Pause requests now survive gaps between progress updates. Missing speed and ETA updates clear stale estimates. macOS now writes panic reports to `crash.log` in the app data directory.
-- **Magnets and torrents**. Desktop users can choose files after metadata arrives and resume with the same selection. BoltDL uses explicit `x.pe` peer hints and offers a retry after a 120-second metadata timeout. Availability still depends on peers.
-- **Windows**. Moved temporary file cleanup and network initialization off the startup path. Added a separate tray icon and improved per-monitor scaling, minimum window dimensions and toolbar visibility while scrolling.
-- **Both desktops**. Refreshed app icons, theme and settings controls, dark mode contrast and progress animations. Long filenames now use measured text widths to keep extensions and speed visible. macOS uses SF Symbols and retains its native menu bar icon.
+- **Upgraded Desktop UI & 3-Tab Settings**. Both macOS and Windows now use a dedicated 3-tab Settings popup window (Downloads & Network, Tools & Extensions, Appearance & Behavior) with masked Hugging Face Token input and pre-save validation. The main window adds real-time filename search (`⌘F` / `Ctrl+F`), status-aware batch toolbar buttons, and refined light/dark surface contrast, progress bar colors, and card action styling.
+- **Streamlined Batch Add Download Dialog**. Defaults to download links + save folder with Open Torrent right beside the link box, tucking segments, custom headers/cookies, and single-task filename into collapsible Advanced options. Counts valid, duplicate, and invalid entries in real time, deduplicates identical inputs per batch, and keeps only failed entries for quick retry.
+- **Dual-Source Update Checker (GitHub & Gitee)**. Automatically checks both official release mirrors on startup (and manually from About), preferring the newest stable version and fastest response with automatic mirror fallback. Verifies downloaded installers against `SHA256SUMS.txt` (stopping on checksum mismatch or mirror conflict) and reveals the verified installer for manual installation.
+- **Magnets and Torrents**. Desktop users can select files once multi-file torrent metadata arrives and resume with the same selection. Supports explicit `x.pe` peer hints and offers a retry prompt after a 120-second metadata timeout.
+- **Video Downloads & Stability**. Pause requests now survive gaps between progress updates; missing speed/ETA clears stale estimates; macOS writes panic reports to `crash.log` in the app data directory.
+- **Icons & Platform Polish**. Refreshed app and tray icons across macOS and Windows (SF Symbols on macOS, dedicated tray icon, faster startup, and improved per-monitor DPI scaling on Windows), plus measured middle-ellipsis for long filenames.
 
 [Full changelog / 完整变更](https://github.com/huhichao/BoltDL/compare/v0.3.1...v0.3.2)
 

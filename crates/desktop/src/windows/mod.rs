@@ -338,7 +338,9 @@ struct Palette {
     shadow_alpha: f32,
     track_bg: COLORREF,
     green: COLORREF,
+    bar_green: COLORREF,
     orange: COLORREF,
+    bar_orange: COLORREF,
     red: COLORREF,
     seg_active: COLORREF,
     seg_done: COLORREF,
@@ -348,79 +350,83 @@ impl Palette {
     fn for_theme(dark: bool) -> Self {
         if dark {
             Self {
-                bg: rgb(20, 23, 30),
-                sidebar_bg: rgb(26, 30, 39),
-                sidebar_hover: rgb(40, 41, 49),
-                card_bg: rgb(32, 37, 47),
-                overlay_bg: rgb(38, 40, 47),
-                overlay_footer_bg: rgb(33, 35, 42),
-                input_bg: rgb(46, 49, 58),
-                border: rgb(54, 62, 76),
-                border_strong: rgb(84, 88, 104),
+                bg: rgb(28, 29, 31),
+                sidebar_bg: rgb(32, 33, 36),
+                sidebar_hover: rgb(44, 46, 52),
+                card_bg: rgb(37, 38, 41),
+                overlay_bg: rgb(38, 40, 44),
+                overlay_footer_bg: rgb(33, 35, 39),
+                input_bg: rgb(46, 48, 54),
+                border: rgb(56, 58, 65),
+                border_strong: rgb(82, 85, 96),
                 text: rgb(244, 245, 248),
                 text_secondary: rgb(206, 211, 222),
-                text_muted: rgb(163, 174, 193),
-                accent: rgb(116, 184, 255),
-                primary: rgb(27, 103, 212),
-                accent_hover: rgb(28, 113, 224),
-                accent_soft: rgb(36, 58, 86),
-                chip_sel_bg: rgb(44, 58, 78),
-                chip_sel_border: rgb(88, 144, 222),
-                pill_bg: rgb(36, 42, 54),
-                pill_hover: rgb(56, 59, 70),
-                btn_sec_bg: rgb(50, 53, 63),
-                btn_sec_hover: rgb(62, 66, 78),
-                danger: rgb(218, 76, 76),
-                danger_hover: rgb(232, 92, 92),
+                text_muted: rgb(156, 163, 178),
+                accent: rgb(96, 172, 255),
+                primary: rgb(37, 123, 255),
+                accent_hover: rgb(60, 138, 255),
+                accent_soft: rgb(34, 54, 80),
+                chip_sel_bg: rgb(40, 56, 78),
+                chip_sel_border: rgb(82, 144, 232),
+                pill_bg: rgb(45, 47, 52),
+                pill_hover: rgb(58, 60, 68),
+                btn_sec_bg: rgb(53, 55, 62),
+                btn_sec_hover: rgb(66, 69, 78),
+                danger: rgb(224, 82, 82),
+                danger_hover: rgb(238, 96, 96),
                 danger_soft: rgb(68, 36, 40),
                 warn_soft: rgb(68, 54, 28),
                 scrim: rgb(6, 8, 12),
                 scrim_alpha: 0.56,
                 shadow_alpha: 0.42,
-                track_bg: rgb(52, 52, 62),
-                green: rgb(52, 211, 128),
-                orange: rgb(245, 166, 35),
-                red: rgb(255, 123, 126),
-                seg_active: rgb(56, 189, 248),
-                seg_done: rgb(38, 122, 232),
+                track_bg: rgb(54, 56, 62),
+                green: rgb(50, 210, 114),
+                bar_green: rgb(50, 210, 114),
+                orange: rgb(251, 176, 59),
+                bar_orange: rgb(251, 176, 59),
+                red: rgb(248, 113, 113),
+                seg_active: rgb(38, 186, 250),
+                seg_done: rgb(32, 128, 245),
             }
         } else {
             Self {
-                bg: rgb(248, 249, 251),
+                bg: rgb(246, 247, 249),
                 sidebar_bg: rgb(240, 242, 246),
-                sidebar_hover: rgb(231, 235, 242),
+                sidebar_hover: rgb(230, 234, 241),
                 card_bg: rgb(255, 255, 255),
                 overlay_bg: rgb(255, 255, 255),
                 overlay_footer_bg: rgb(247, 248, 251),
                 input_bg: rgb(249, 250, 252),
-                border: rgb(224, 228, 236),
-                border_strong: rgb(196, 203, 216),
+                border: rgb(226, 229, 235),
+                border_strong: rgb(198, 204, 214),
                 text: rgb(24, 26, 32),
                 text_secondary: rgb(74, 82, 96),
-                text_muted: rgb(94, 105, 123),
-                accent: rgb(15, 96, 200),
-                primary: rgb(19, 102, 217),
-                accent_hover: rgb(18, 102, 224),
+                text_muted: rgb(104, 112, 126),
+                accent: rgb(15, 111, 255),
+                primary: rgb(15, 111, 255),
+                accent_hover: rgb(32, 124, 255),
                 accent_soft: rgb(228, 240, 255),
                 chip_sel_bg: rgb(240, 246, 255),
                 chip_sel_border: rgb(146, 190, 248),
-                pill_bg: rgb(242, 244, 248),
-                pill_hover: rgb(232, 236, 243),
+                pill_bg: rgb(243, 244, 247),
+                pill_hover: rgb(233, 236, 242),
                 btn_sec_bg: rgb(255, 255, 255),
                 btn_sec_hover: rgb(242, 245, 250),
-                danger: rgb(212, 58, 58),
-                danger_hover: rgb(190, 44, 44),
+                danger: rgb(220, 56, 56),
+                danger_hover: rgb(198, 42, 42),
                 danger_soft: rgb(254, 232, 232),
                 warn_soft: rgb(254, 245, 210),
                 scrim: rgb(15, 20, 32),
                 scrim_alpha: 0.36,
                 shadow_alpha: 0.22,
                 track_bg: rgb(232, 235, 240),
-                green: rgb(14, 125, 77),
-                orange: rgb(163, 88, 8),
-                red: rgb(220, 38, 38),
-                seg_active: rgb(14, 165, 233),
-                seg_done: rgb(37, 99, 235),
+                green: rgb(24, 155, 82),
+                bar_green: rgb(40, 196, 106),
+                orange: rgb(206, 119, 6),
+                bar_orange: rgb(245, 158, 11),
+                red: rgb(229, 57, 53),
+                seg_active: rgb(34, 184, 248),
+                seg_done: rgb(31, 120, 245),
             }
         }
     }
@@ -3229,7 +3235,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         };
                         canvas.fill_round_rect(
                             card_r,
-                            scale_f(11.0, dpi),
+                            scale_f(12.0, dpi),
                             pal.card_bg,
                             Some((pal.border, bw)),
                         );
@@ -3241,11 +3247,12 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         }
 
                         let ext = task.extension_badge();
+                        let b_sz = scale(40, dpi);
                         let b_r = rect_xywh(
                             card_left + scale(14, dpi),
-                            y + scale(16, dpi),
-                            scale(40, dpi),
-                            scale(40, dpi),
+                            y + (card_h - b_sz) / 2,
+                            b_sz,
+                            b_sz,
                         );
                         canvas.fill_round_rect(b_r, scale_f(8.0, dpi), pal.accent_soft, None);
                         canvas.draw_text(
@@ -3307,15 +3314,15 @@ unsafe fn paint_main_window(hwnd: HWND) {
                                     right: (sx + seg_w).min(cright),
                                     bottom: bar_y + bar_h,
                                 };
-                                canvas.fill_round_rect(fr, bar_h as f32 * 0.5, pal.accent, None);
+                                canvas.fill_round_rect(fr, bar_h as f32 * 0.5, pal.primary, None);
                             } else {
                                 let fill_w = ((cw as f64) * ratio) as i32;
                                 if fill_w > 0 {
                                     let fill_col = match task.status {
-                                        TaskStatus::Completed => pal.green,
-                                        TaskStatus::Paused => pal.orange,
+                                        TaskStatus::Completed => pal.bar_green,
+                                        TaskStatus::Paused => pal.bar_orange,
                                         TaskStatus::Failed(_) => pal.red,
-                                        _ => pal.accent,
+                                        _ => pal.primary,
                                     };
                                     let fr = RECT {
                                         left: cx,
@@ -3407,21 +3414,37 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         };
                         let mut rx_cur = cright;
                         for (label, act) in actions {
-                            let pw = scale(54, dpi).max(canvas.text_width(label, f_meta) + scale(12, dpi));
-                            let ph = scale(22, dpi);
+                            let is_primary = matches!(
+                                act,
+                                HitAction::Pause(_) | HitAction::Resume(_) | HitAction::Open(_)
+                            );
+                            let pw = scale(54, dpi).max(canvas.text_width(label, f_meta) + scale(14, dpi));
+                            let ph = scale(23, dpi);
                             rx_cur -= pw;
                             let pr = rect_xywh(rx_cur, meta_y, pw, ph);
                             let is_hov = !has_modal && hovered_hit == Some(hits.len());
                             let action_color = match act {
-                                HitAction::Pause(_) | HitAction::Resume(_) | HitAction::Open(_) => pal.accent,
                                 HitAction::Cancel(_) | HitAction::Delete(_) if is_hov => pal.red,
+                                _ if is_primary => pal.text,
                                 _ => pal.text_secondary,
+                            };
+                            let fill = if is_hov {
+                                if is_primary { pal.btn_sec_hover } else { pal.pill_hover }
+                            } else if is_primary {
+                                pal.btn_sec_bg
+                            } else {
+                                pal.pill_bg
+                            };
+                            let border = if is_hov || is_primary {
+                                pal.border_strong
+                            } else {
+                                pal.border
                             };
                             canvas.fill_round_rect(
                                 pr,
-                                scale_f(6.0, dpi),
-                                if is_hov { pal.pill_hover } else { pal.pill_bg },
-                                Some((if is_hov { pal.border_strong } else { pal.border }, bw)),
+                                scale_f(6.5, dpi),
+                                fill,
+                                Some((border, bw)),
                             );
                             canvas.draw_text(
                                 label,
@@ -3459,7 +3482,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
             }
 
             // Paint the fixed toolbar last so partially scrolled rows stay behind it.
-            canvas.fill_rect(rect_xywh(sw, 0, width - sw, th), pal.bg);
+            canvas.fill_rect(rect_xywh(sw, 0, width - sw, th), pal.card_bg);
             canvas.fill_rect(rect_xywh(sw, th - div_px, width - sw, div_px), pal.border);
             // Tasks Top Toolbar
             let btn_y = scale(13, dpi);
@@ -3498,7 +3521,13 @@ unsafe fn paint_main_window(hwnd: HWND) {
                 canvas.fill_round_rect(
                     r,
                     scale_f(8.0, dpi),
-                    if is_hov { pal.pill_hover } else { pal.pill_bg },
+                    if !enabled {
+                        pal.bg
+                    } else if is_hov {
+                        pal.pill_hover
+                    } else {
+                        pal.pill_bg
+                    },
                     Some((if is_hov { pal.border_strong } else { pal.border }, bw)),
                 );
                 canvas.draw_text(

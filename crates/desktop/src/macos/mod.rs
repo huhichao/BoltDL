@@ -289,9 +289,61 @@ fn draw_symbol_label(
 
 fn accent_text(dark: bool) -> Retained<NSColor> {
     if dark {
-        NSColor::colorWithSRGBRed_green_blue_alpha(0.46, 0.73, 1., 1.)
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.38, 0.68, 1.0, 1.0)
     } else {
-        NSColor::colorWithSRGBRed_green_blue_alpha(0.06, 0.37, 0.77, 1.)
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.059, 0.435, 1.0, 1.0)
+    }
+}
+
+fn primary_button_color(dark: bool) -> Retained<NSColor> {
+    if dark {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.145, 0.482, 1.0, 1.0) // #257BFF
+    } else {
+        accent_blue() // #0F6FFF
+    }
+}
+
+fn status_green(dark: bool, for_bar: bool) -> Retained<NSColor> {
+    if dark {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.196, 0.824, 0.447, 1.0) // #32D272
+    } else if for_bar {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.157, 0.769, 0.416, 1.0) // #28C46A
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.094, 0.608, 0.322, 1.0) // #189B52
+    }
+}
+
+fn status_orange(dark: bool, for_bar: bool) -> Retained<NSColor> {
+    if dark {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.984, 0.690, 0.231, 1.0) // #FBB03B
+    } else if for_bar {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.961, 0.620, 0.043, 1.0) // #F59E0B
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.808, 0.467, 0.024, 1.0) // #CE7706
+    }
+}
+
+fn status_red(dark: bool) -> Retained<NSColor> {
+    if dark {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.973, 0.443, 0.443, 1.0) // #F87171
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.898, 0.224, 0.208, 1.0) // #E53935
+    }
+}
+
+fn list_canvas_bg(dark: bool) -> Retained<NSColor> {
+    if dark {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.110, 0.114, 0.122, 1.0) // #1C1D1F
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.965, 0.969, 0.976, 1.0) // #F6F7F9
+    }
+}
+
+fn toolbar_surface_bg(dark: bool) -> Retained<NSColor> {
+    if dark {
+        NSColor::colorWithSRGBRed_green_blue_alpha(0.125, 0.129, 0.137, 1.0) // #202123
+    } else {
+        NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 1.0)
     }
 }
 
@@ -543,6 +595,7 @@ define_class!(
                 &NSColor::secondaryLabelColor(),
             );
 
+            let dark = is_effective_dark(MainThreadMarker::from(self));
             let query = shared.query.borrow();
             let tabs = FilterTab::tabs(&snap.tasks, snap.config.language, &query);
             let nav_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightMedium });
@@ -555,11 +608,12 @@ define_class!(
                     CGRect::new(CGPoint::new(12.0, y), CGSize::new(bounds.size.width - 24.0, 34.0));
                 let selected = tab == cur_tab;
                 if selected {
-                    let fill = NSColor::controlAccentColor().colorWithAlphaComponent(0.16);
+                    let fill = primary_button_color(dark)
+                        .colorWithAlphaComponent(if dark { 0.22 } else { 0.12 });
                     draw_rounded_rect(rect, 8.0, Some(&fill), None);
                 }
                 let text_col = if selected {
-                    NSColor::controlAccentColor()
+                    accent_text(dark)
                 } else {
                     NSColor::labelColor()
                 };
@@ -579,7 +633,7 @@ define_class!(
                     rect,
                     action: SidebarAction::Tab(tab),
                 });
-                y += 36.0;
+                y += 38.0;
             }
 
             let footer_top = (bounds.size.height - 116.0).max(y + 20.0);
@@ -591,7 +645,6 @@ define_class!(
 
             let speed_font =
                 NSFont::monospacedDigitSystemFontOfSize_weight(13.0, unsafe { NSFontWeightSemibold });
-            let dark = is_effective_dark(MainThreadMarker::from(self));
             let speed_str = format_speed(snap.total_speed_bps);
             let speed_col = if snap.total_speed_bps > 0 {
                 accent_text(dark)
@@ -889,18 +942,19 @@ define_class!(
             let s = tr(snap.config.language);
             let bounds = self.bounds();
 
-            NSColor::windowBackgroundColor().setFill();
+            let dark = is_effective_dark(MainThreadMarker::from(self));
+            toolbar_surface_bg(dark).setFill();
             NSBezierPath::fillRect(bounds);
 
             let mut hits = Vec::new();
             let btn_font = NSFont::systemFontOfSize_weight(12.5, unsafe { NSFontWeightMedium });
             let btn_h = 30.0;
-            let btn_y = (bounds.size.height - btn_h) / 2.0 + 2.0;
+            let btn_y = (bounds.size.height - btn_h) / 2.0 + 1.0;
 
             let nsz = measure_text(s.btn_new_download, &btn_font);
             let new_rect =
                 CGRect::new(CGPoint::new(18.0, btn_y), CGSize::new(nsz.width + 46.0, btn_h));
-            let primary = NSColor::colorWithSRGBRed_green_blue_alpha(0.075, 0.40, 0.85, 1.);
+            let primary = primary_button_color(dark);
             draw_rounded_rect(new_rect, 8.0, Some(&primary), None);
             draw_symbol_label(new_rect, "plus", s.btn_new_download, &btn_font, &NSColor::whiteColor());
             hits.push(ToolbarHit {
@@ -909,8 +963,26 @@ define_class!(
             });
 
             let mut x = new_rect.origin.x + new_rect.size.width + 10.0;
-            let secondary_bg = NSColor::labelColor().colorWithAlphaComponent(0.055);
-            let secondary_border = NSColor::separatorColor();
+            let secondary_bg = if dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.065)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.04)
+            };
+            let disabled_bg = if dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.025)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.018)
+            };
+            let secondary_border = if dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.11)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.10)
+            };
+            let disabled_border = if dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.05)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.05)
+            };
             for ((label, action), enabled) in [
                 (s.btn_pause_all, ToolbarAction::PauseAll),
                 (s.btn_resume_all, ToolbarAction::ResumeAll),
@@ -918,7 +990,12 @@ define_class!(
             ].into_iter().zip(batch_actions(&snap.tasks)) {
                 let sz = measure_text(label, &btn_font);
                 let rect = CGRect::new(CGPoint::new(x, btn_y), CGSize::new(sz.width + 22.0, btn_h));
-                draw_rounded_rect(rect, 8.0, Some(&secondary_bg), Some(&secondary_border));
+                draw_rounded_rect(
+                    rect,
+                    8.0,
+                    Some(if enabled { &secondary_bg } else { &disabled_bg }),
+                    Some(if enabled { &secondary_border } else { &disabled_border }),
+                );
                 draw_text(
                     label,
                     CGPoint::new(rect.origin.x + 11.0, btn_y + 6.5),
@@ -1099,8 +1176,9 @@ define_class!(
             let s = tr(lang);
             let filter = *shared.filter.borrow();
             let bounds = self.bounds();
+            let dark = is_effective_dark(MainThreadMarker::from(self));
 
-            NSColor::windowBackgroundColor().setFill();
+            list_canvas_bg(dark).setFill();
             NSBezierPath::fillRect(bounds);
 
             let tasks: Vec<&DownloadTask> = snap.tasks.iter().filter(|t| filter.matches(t, &shared.query.borrow())).collect();
@@ -1139,8 +1217,8 @@ define_class!(
                 return;
             }
 
-            let dark = is_effective_dark(MainThreadMarker::from(self));
             let accent = accent_text(dark);
+            let active_bar = primary_button_color(dark);
             let visible = self.visibleRect();
             let name_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightSemibold });
             let meta_font =
@@ -1151,12 +1229,41 @@ define_class!(
             let action_font = NSFont::systemFontOfSize_weight(11.5, unsafe { NSFontWeightMedium });
 
             let card_bg = if dark {
-                NSColor::colorWithSRGBRed_green_blue_alpha(0.15, 0.16, 0.19, 1.)
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.145, 0.149, 0.161, 1.0) // #252629
             } else {
-                NSColor::controlBackgroundColor()
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 1.0)
             };
-            let card_border = NSColor::separatorColor();
-            let track_bg = NSColor::labelColor().colorWithAlphaComponent(0.08);
+            let card_border = if dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.085)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.08)
+            };
+            let track_bg = if dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.095)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.068)
+            };
+            let primary_pill_bg = if dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.095)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 1.0)
+            };
+            let primary_pill_border = if dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.15)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.14)
+            };
+            let pill_bg = if dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.045)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.035)
+            };
+            let pill_border = if dark {
+                NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 1.0, 1.0, 0.09)
+            } else {
+                NSColor::colorWithSRGBRed_green_blue_alpha(0.0, 0.0, 0.0, 0.085)
+            };
+            let secondary_pill_text = NSColor::labelColor().colorWithAlphaComponent(0.82);
             let card_w = (bounds.size.width - CARD_PAD_X * 2.0).max(320.0);
 
             let mut y = 16.0;
@@ -1169,7 +1276,7 @@ define_class!(
                     y += card_h + CARD_GAP_Y;
                     continue;
                 }
-                draw_rounded_rect(card_rect, 11.0, Some(&card_bg), Some(&card_border));
+                draw_rounded_rect(card_rect, 12.0, Some(&card_bg), Some(&card_border));
                 cards.push(CardHit {
                     rect: card_rect,
                     id: task.id,
@@ -1177,10 +1284,10 @@ define_class!(
 
                 let ext = task.extension_badge();
                 let b_rect = CGRect::new(
-                    CGPoint::new(CARD_PAD_X + 14.0, y + 16.0),
+                    CGPoint::new(CARD_PAD_X + 14.0, y + ((card_h - 40.0) / 2.0).round()),
                     CGSize::new(40.0, 40.0),
                 );
-                draw_rounded_rect(b_rect, 9.0, Some(&badge_color(&ext)), None);
+                draw_rounded_rect(b_rect, 10.0, Some(&badge_color(&ext)), None);
                 let bsz = measure_text(&ext, &badge_font);
                 draw_text(
                     &ext,
@@ -1200,9 +1307,9 @@ define_class!(
                 let right_col = match &task.status {
                     TaskStatus::Downloading | TaskStatus::Probing => accent.clone(),
                     TaskStatus::Queued | TaskStatus::Canceled => NSColor::secondaryLabelColor(),
-                    TaskStatus::Paused => NSColor::systemOrangeColor(),
-                    TaskStatus::Completed => NSColor::systemGreenColor(),
-                    TaskStatus::Failed(_) => NSColor::systemRedColor(),
+                    TaskStatus::Paused => status_orange(dark, false),
+                    TaskStatus::Completed => status_green(dark, false),
+                    TaskStatus::Failed(_) => status_red(dark),
                 };
                 let rsz = measure_text(&right_text, &speed_font);
                 draw_text(
@@ -1224,10 +1331,10 @@ define_class!(
 
                 if layout.progress {
                     let bar_y = y + 39.0;
-                    let bar_h = 5.5;
+                    let bar_h = 6.0;
                     let track_rect =
                         CGRect::new(CGPoint::new(content_x, bar_y), CGSize::new(content_w, bar_h));
-                    draw_rounded_rect(track_rect, 2.75, Some(&track_bg), None);
+                    draw_rounded_rect(track_rect, 3.0, Some(&track_bg), None);
 
                     let ratio = task.progress_ratio();
                     if task.is_indeterminate_progress() {
@@ -1243,19 +1350,19 @@ define_class!(
                         let fill_rect = CGRect::new(
                             CGPoint::new(content_x + offset, bar_y), CGSize::new(length, bar_h),
                         );
-                        draw_rounded_rect(fill_rect, 2.75, Some(&accent), None);
+                        draw_rounded_rect(fill_rect, 3.0, Some(&active_bar), None);
                     } else {
                         let fill_w = (content_w * ratio).max(if ratio > 0.0 { 4.0 } else { 0.0 });
                         if fill_w > 0.0 {
                             let fill_col = match task.status {
-                                TaskStatus::Completed => NSColor::systemGreenColor(),
-                                TaskStatus::Paused => NSColor::systemOrangeColor(),
-                                TaskStatus::Failed(_) => NSColor::systemRedColor(),
-                                _ => accent_blue(),
+                                TaskStatus::Completed => status_green(dark, true),
+                                TaskStatus::Paused => status_orange(dark, true),
+                                TaskStatus::Failed(_) => status_red(dark),
+                                _ => active_bar.clone(),
                             };
                             let fill_rect =
                                 CGRect::new(CGPoint::new(content_x, bar_y), CGSize::new(fill_w, bar_h));
-                            draw_rounded_rect(fill_rect, 2.75, Some(&fill_col), None);
+                            draw_rounded_rect(fill_rect, 3.0, Some(&fill_col), None);
                         }
                     }
 
@@ -1270,9 +1377,9 @@ define_class!(
                             draw_rounded_rect(seg_bg, 2.0, Some(&track_bg), None);
 
                             let active_col =
-                                NSColor::colorWithSRGBRed_green_blue_alpha(0.16, 0.72, 0.98, 0.95);
+                                NSColor::colorWithSRGBRed_green_blue_alpha(0.15, 0.73, 0.98, 0.95);
                             let done_col =
-                                NSColor::colorWithSRGBRed_green_blue_alpha(0.10, 0.50, 0.96, 0.65);
+                                NSColor::colorWithSRGBRed_green_blue_alpha(0.12, 0.50, 0.96, 0.65);
 
                             for seg in &task.segments {
                                 if seg.downloaded == 0 {
@@ -1285,7 +1392,7 @@ define_class!(
                                     CGPoint::new(sx, seg_y),
                                     CGSize::new(sw.min(content_right - sx), seg_h),
                                 );
-                                draw_rounded_rect(sr, 1.5, Some(col), None);
+                                draw_rounded_rect(sr, 2.0, Some(col), None);
                             }
                         }
                     }
@@ -1321,22 +1428,31 @@ define_class!(
                     ],
                 };
 
-                let pill_bg = NSColor::labelColor().colorWithAlphaComponent(0.06);
                 let mut rx_cursor = content_right;
                 for (label, act) in actions {
+                    let is_primary = matches!(
+                        act,
+                        CardAction::Pause(_) | CardAction::Resume(_) | CardAction::Open(_)
+                    );
                     let sz = measure_text(label, &action_font);
-                    let pw = sz.width + 18.0;
-                    let ph = 22.0;
+                    let pw = sz.width + 20.0;
+                    let ph = 23.0;
                     rx_cursor -= pw;
                     let prect = CGRect::new(CGPoint::new(rx_cursor, meta_y), CGSize::new(pw, ph));
-                    draw_rounded_rect(prect, 6.0, Some(&pill_bg), Some(&card_border));
+                    draw_rounded_rect(
+                        prect,
+                        6.5,
+                        Some(if is_primary { &primary_pill_bg } else { &pill_bg }),
+                        Some(if is_primary { &primary_pill_border } else { &pill_border }),
+                    );
                     draw_text(
                         label,
-                        CGPoint::new(prect.origin.x + 9.0, prect.origin.y + 3.5),
+                        CGPoint::new(prect.origin.x + 10.0, prect.origin.y + 4.0),
                         &action_font,
-                        &*match act {
-                            CardAction::Pause(_) | CardAction::Resume(_) | CardAction::Open(_) => accent.clone(),
-                            _ => NSColor::labelColor(),
+                        &*if is_primary {
+                            NSColor::labelColor()
+                        } else {
+                            secondary_pill_text.clone()
                         },
                     );
                     hits.push(HitButton {
@@ -1351,7 +1467,7 @@ define_class!(
                 });
                 draw_text(
                     &display_meta,
-                    CGPoint::new(content_x, meta_y + 3.0),
+                    CGPoint::new(content_x, meta_y + 4.0),
                     &meta_font,
                     &NSColor::secondaryLabelColor(),
                 );

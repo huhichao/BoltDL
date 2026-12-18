@@ -320,19 +320,12 @@ pub struct CardLayout {
 pub fn card_layout(task: &DownloadTask) -> CardLayout {
     let segments = task.segments.len() > 1
         && matches!(task.status, TaskStatus::Downloading | TaskStatus::Paused);
-    let progress = !matches!(task.status, TaskStatus::Completed);
-    let (height, meta_y) = if !progress {
-        (70, 36)
-    } else if segments {
-        (106, 66)
-    } else {
-        (86, 54)
-    };
+    let (height, meta_y) = if segments { (106, 66) } else { (86, 54) };
     CardLayout {
         height,
         meta_y,
         segments,
-        progress,
+        progress: true,
     }
 }
 
@@ -696,7 +689,10 @@ pub fn format_task_meta(task: &DownloadTask, lang: Language, max_err_chars: usiz
                     &h[..h.len().min(12)]
                 )
             } else {
-                format_bytes(task.total_size.unwrap_or(task.downloaded_bytes))
+                format!(
+                    "{} · 100%",
+                    format_bytes(task.total_size.unwrap_or(task.downloaded_bytes))
+                )
             }
         }
         _ => {
@@ -974,8 +970,8 @@ mod tests {
         assert_eq!(batch_actions(&[]), [false; 3]);
         assert_eq!(batch_actions(&tasks), [true; 3]);
         assert_eq!(batch_actions(&tasks[3..5]), [false, true, false]);
-        assert!(card_layout(&tasks[5]).height < card_layout(&tasks[0]).height);
-        assert!(!card_layout(&tasks[5]).progress);
+        assert_eq!(card_layout(&tasks[5]).height, 86);
+        assert!(card_layout(&tasks[5]).progress);
     }
 
     #[test]

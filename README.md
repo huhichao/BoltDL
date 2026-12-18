@@ -154,12 +154,17 @@ boltdl-cli "https://example.com/video" --media -f 1080p -d ~/Downloads
 
 ## Shortcuts & Everyday Controls
 
+Paste one link per line in New Download. The dialog counts valid, duplicate and invalid entries. It adds identical inputs once per batch and keeps unsuccessful entries for correction. Expand Advanced options to edit segments, headers and the filename for a single download.
+
+On startup, the desktop app checks GitHub and Gitee for stable releases. You can also check manually from About. The newest version takes priority, with the faster response breaking ties. After confirmation, BoltDL downloads the installer to your default download folder and retries the other mirror if it has the same release. Conflicting SHA-256 checksums stop the update. BoltDL reveals the verified file for manual installation.
+
 - **Light / Dark Theme**: Click the theme button at the bottom-left or press `⌘T` / `Ctrl+T` to switch, or set **System** in Settings.
 - **Paste to Download**: Copy any direct URL, magnet/torrent link, multi-line batch links, or browser "Copy as cURL" command and press `⌘V` / `Ctrl+V` — or drag `.torrent` files straight onto the window.
 - **Handy Right-Click Actions**: Right-click any task to **refresh an expired link without losing progress**, view error details, or delete the task with its local file; double-click completed tasks to open directly.
 
 | Action | macOS | Windows |
 | :--- | :--- | :--- |
+| Search filenames | `⌘F` | `Ctrl+F` |
 | New Download | `⌘N` | `Ctrl+N` |
 | Paste Clipboard URL(s) | `⌘V` / `⇧⌘V` | `Ctrl+V` |
 | Switch Light / Dark Theme | `⌘T` | `Ctrl+T` |

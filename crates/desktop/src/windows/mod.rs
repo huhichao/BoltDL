@@ -7,17 +7,18 @@ mod picker;
 use glyph::Glyph;
 
 use canvas::{rgb, Canvas};
+use crate::add_download::{Batch, Preview};
 use crate::platform::{
-    export_embedded_extension, extension_install_dir, extract_http_urls, format_startup_secs,
-    format_task_meta, format_task_right_status, has_embedded_extension,
-    open_browser_extensions_page_with_url, open_file, open_url, reveal_in_folder,
-    reveal_task_in_folder, fit_middle, progress_sweep, FilterTab, APP_AUTHOR, APP_LICENSE,
-    CHROME_EXTENSIONS_URL, EXTENSION_RELEASE_ZIP_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
+    batch_actions, card_layout, empty_text, export_embedded_extension, extension_install_dir,
+    extract_http_urls, fit_middle, format_startup_secs, format_task_meta, format_task_right_status,
+    has_embedded_extension, localized, open_browser_extensions_page_with_url, open_file, open_url,
+    progress_sweep, reveal_in_folder, reveal_task_in_folder, search_hint, DownloadSettings,
+    FilterTab, APP_AUTHOR, APP_LICENSE, CHROME_EXTENSIONS_URL, EXTENSION_RELEASE_ZIP_URL,
+    GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
-    format_speed, parse_header_lines, tr, BridgeHandle, BridgeHooks,
-    CloseDecision, DownloadManager, DownloadRequest, DownloadTask, EngineEvent, EngineSnapshot,
-    Language, TaskId, TaskStatus, ThemeMode,
+    format_speed, tr, BridgeHandle, BridgeHooks, CloseDecision, DownloadManager, DownloadRequest,
+    DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus, ThemeMode,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -94,6 +95,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_APP_REFRESH: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
+const WM_APP_UPDATE: u32 = WM_APP + 4;
 const WM_APP_SHOW: u32 = WM_APP + 3;
 const TIMER_ANIM: usize = 1;
 
@@ -111,8 +113,12 @@ const ID_ADD_THREADS: usize = 1005;
 const ID_ADD_OK: usize = 1006;
 const ID_ADD_CANCEL: usize = 1007;
 const ID_ADD_HEADERS: usize = 1008;
+const ID_ADVANCED: usize = 1010;
 const ID_ADD_TORRENT: usize = 1009;
 
+const ID_SEARCH: usize = 2020;
+const ID_SET_TOKEN: usize = 2021;
+const ID_SET_CAP: usize = 2022;
 const ID_SET_DIR: usize = 2001;
 const ID_SET_BROWSE: usize = 2002;
 const ID_SET_THREADS: usize = 2003;
@@ -159,8 +165,6 @@ const SIDEBAR_W: i32 = 204;
 const TOOLBAR_H: i32 = 56;
 const CARD_PAD_X: i32 = 18;
 const CARD_GAP_Y: i32 = 10;
-const CARD_H_ACTIVE: i32 = 106;
-const CARD_H_COMPACT: i32 = 86;
 
 const CF_UNICODETEXT_ID: u32 = 13;
 
@@ -262,7 +266,7 @@ enum HitAction {
     ToggleSettings,
     OpenAbout,
     OpenGitHub,
-    OpenReleases,
+    CheckUpdates,
     NewDownload,
     PauseAll,
     ResumeAll,
@@ -429,8 +433,13 @@ struct EditEntry {
 }
 
 struct WinAppState {
+    updater: crate::updates::Updater,
+    expanded: bool,
+    preview: Preview,
     manager: DownloadManager,
     view: ActiveView,
+    search: String,
+    query: String,
     filter: FilterTab,
     scroll_y: i32,
     max_scroll_y: i32,
@@ -795,6 +804,8 @@ unsafe fn measure_wrapped_text_height(
 // ---------------------------------------------------------------------------
 
 struct AddCardLayout {
+    toggle: RECT,
+    summary: RECT,
     card: RECT,
     header_div_y: i32,
     footer_div_y: i32,
@@ -816,16 +827,22 @@ struct AddCardLayout {
     ok_btn: RECT,
 }
 
-fn compute_add_layout(width: i32, height: i32, dpi: u32) -> AddCardLayout {
+fn compute_add_layout(
+    width: i32,
+    height: i32,
+    dpi: u32,
+    expanded: bool,
+    batch: bool,
+) -> AddCardLayout {
     let pad = scale(22, dpi);
     let cw = scale(540, dpi).min((width - scale(48, dpi)).max(scale(360, dpi)));
-    let ch = scale(446, dpi);
+    let ch = scale(if expanded { 470 } else { 352 }, dpi);
     let cx = (width - cw) / 2;
-    let cy = ((height - ch) / 2).max(scale(16, dpi));
+    let cy = ((height - ch) / 2).max(0);
     let card = rect_xywh(cx, cy, cw, ch);
 
-    let header_h = scale(50, dpi);
-    let footer_h = scale(58, dpi);
+    let header_h = scale(44, dpi);
+    let footer_h = scale(54, dpi);
     let header_div_y = cy + header_h;
     let footer_div_y = cy + ch - footer_h;
 
@@ -846,43 +863,55 @@ fn compute_add_layout(width: i32, height: i32, dpi: u32) -> AddCardLayout {
     let inner_x = cx + pad;
     let inner_w = cw - pad * 2;
 
-    let mut y = header_div_y + scale(14, dpi);
-    let url_label = rect_xywh(inner_x, y, inner_w, scale(18, dpi));
-    y += scale(22, dpi);
-    let url_box = rect_xywh(inner_x, y, inner_w, scale(70, dpi));
-
-    y += scale(82, dpi);
-    let hdr_label = rect_xywh(inner_x, y, inner_w, scale(18, dpi));
-    y += scale(22, dpi);
-    let hdr_box = rect_xywh(inner_x, y, inner_w, scale(52, dpi));
-
-    y += scale(64, dpi);
-    let dir_label = rect_xywh(inner_x, y, inner_w, scale(18, dpi));
-    y += scale(22, dpi);
-    let browse_w = scale(84, dpi);
-    let gap = scale(8, dpi);
-    let dir_box = rect_xywh(inner_x, y, (inner_w - browse_w - gap).max(80), scale(34, dpi));
-    let browse_btn = rect_xywh(dir_box.right + gap, y, browse_w, scale(34, dpi));
-
-    y += scale(46, dpi);
+    let row = |y, h| rect_xywh(inner_x, cy + scale(y, dpi), inner_w, scale(h, dpi));
+    let url_label = row(54, 20);
+    let torrent_btn = rect_xywh(
+        card.right - pad - scale(134, dpi),
+        cy + scale(49, dpi),
+        scale(134, dpi),
+        scale(28, dpi),
+    );
+    let url_box = row(82, 88);
+    let summary = row(173, 20);
+    let dir_label = row(200, 18);
+    let mut dir_box = row(221, 32);
+    dir_box.right -= scale(92, dpi);
+    let browse_btn = rect_xywh(
+        dir_box.right + scale(8, dpi),
+        dir_box.top,
+        scale(84, dpi),
+        scale(32, dpi),
+    );
+    let toggle = rect_xywh(
+        inner_x,
+        cy + scale(260, dpi),
+        scale(162, dpi),
+        scale(28, dpi),
+    );
     let thr_w = scale(128, dpi);
-    let col_gap = scale(12, dpi);
-    let name_w = (inner_w - thr_w - col_gap).max(100);
-    let name_label = rect_xywh(inner_x, y, name_w, scale(18, dpi));
-    let thr_label = rect_xywh(inner_x + name_w + col_gap, y, thr_w, scale(18, dpi));
-    y += scale(22, dpi);
-    let name_box = rect_xywh(inner_x, y, name_w, scale(34, dpi));
-    let thr_box = rect_xywh(inner_x + name_w + col_gap, y, thr_w, scale(34, dpi));
+    let name_w = inner_w - thr_w - scale(12, dpi);
+    let name_label = rect_xywh(inner_x, cy + scale(291, dpi), name_w, scale(18, dpi));
+    let name_box = rect_xywh(inner_x, cy + scale(311, dpi), name_w, scale(30, dpi));
+    let tx = if batch {
+        inner_x
+    } else {
+        card.right - pad - thr_w
+    };
+    let thr_label = rect_xywh(tx, name_label.top, thr_w, scale(18, dpi));
+    let thr_box = rect_xywh(tx, name_box.top, thr_w, scale(30, dpi));
+    let hdr_label = row(346, 18);
+    let hdr_box = row(366, 44);
 
     let btn_h = scale(32, dpi);
     let btn_y = footer_div_y + (footer_h - btn_h) / 2;
-    let torrent_btn = rect_xywh(inner_x, btn_y, scale(132, dpi), btn_h);
-    let ok_w = scale(96, dpi);
+    let ok_w = scale(166, dpi);
     let cancel_w = scale(82, dpi);
     let ok_btn = rect_xywh(card.right - pad - ok_w, btn_y, ok_w, btn_h);
     let cancel_btn = rect_xywh(ok_btn.left - scale(10, dpi) - cancel_w, btn_y, cancel_w, btn_h);
 
     AddCardLayout {
+        toggle,
+        summary,
         card,
         header_div_y,
         footer_div_y,
@@ -1089,6 +1118,11 @@ struct SettingsPageLayout {
     spd_box: RECT,
     prx_label: RECT,
     prx_box: RECT,
+    tools_card: RECT,
+    token_label: RECT,
+    token_box: RECT,
+    cap_label: RECT,
+    cap_box: RECT,
     bridge_label: RECT,
     bridge_checkbox: RECT,
     bridge_port_label: RECT,
@@ -1138,7 +1172,7 @@ fn compute_settings_layout(width: i32, dpi: u32, scroll_y: i32) -> SettingsPageL
 
     // Card 1: Download & Network
     let c1_top = th + scale(16, dpi) - scroll_y;
-    let mut y = c1_top + scale(16, dpi);
+    let mut y = c1_top + scale(46, dpi);
 
     let dir_label = rect_xywh(ix, y, iw, scale(18, dpi));
     y += scale(22, dpi);
@@ -1164,7 +1198,20 @@ fn compute_settings_layout(width: i32, dpi: u32, scroll_y: i32) -> SettingsPageL
     y += scale(22, dpi);
     let prx_box = rect_xywh(ix, y, iw, scale(32, dpi));
 
-    y += scale(44, dpi);
+    let card1 = rect_xywh(
+        card_x,
+        c1_top,
+        card_w,
+        prx_box.bottom + scale(18, dpi) - c1_top,
+    );
+    let tools_top = card1.bottom + scale(14, dpi);
+    y = tools_top + scale(46, dpi);
+    let token_label = rect_xywh(ix, y, iw, scale(18, dpi));
+    let token_box = rect_xywh(ix, y + scale(22, dpi), iw, scale(32, dpi));
+    y += scale(66, dpi);
+    let cap_label = rect_xywh(ix, y, iw, scale(18, dpi));
+    let cap_box = rect_xywh(ix, y + scale(22, dpi), iw, scale(32, dpi));
+    y += scale(66, dpi);
     let bridge_label = rect_xywh(ix, y, iw, scale(18, dpi));
     y += scale(22, dpi);
     let row_h = scale(32, dpi);
@@ -1185,16 +1232,16 @@ fn compute_settings_layout(width: i32, dpi: u32, scroll_y: i32) -> SettingsPageL
     );
 
     let c1_bottom = y + row_h + scale(18, dpi);
-    let card1 = RECT {
+    let tools_card = RECT {
         left: card_x,
-        top: c1_top,
+        top: tools_top,
         right: card_x + card_w,
         bottom: c1_bottom,
     };
 
     // Card 2: Appearance & Behavior
     let c2_top = c1_bottom + scale(14, dpi);
-    let mut y2 = c2_top + scale(16, dpi);
+    let mut y2 = c2_top + scale(46, dpi);
 
     let theme_label = rect_xywh(ix, y2, iw, scale(18, dpi));
     y2 += scale(22, dpi);
@@ -1279,6 +1326,11 @@ fn compute_settings_layout(width: i32, dpi: u32, scroll_y: i32) -> SettingsPageL
         spd_box,
         prx_label,
         prx_box,
+        tools_card,
+        token_label,
+        token_box,
+        cap_label,
+        cap_box,
         bridge_label,
         bridge_checkbox,
         bridge_port_label,
@@ -1382,6 +1434,11 @@ unsafe fn spawn_child_edit(
     } else {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32)
     };
+    let style = if id == ID_SET_TOKEN {
+        style | WINDOW_STYLE(windows::Win32::UI::WindowsAndMessaging::ES_PASSWORD as u32)
+    } else {
+        style
+    };
     let ch = CreateWindowExW(
         Default::default(),
         w!("EDIT"),
@@ -1463,7 +1520,7 @@ unsafe fn sync_active_edits_layout(hwnd: HWND) {
         let alert_open = st.alert.is_some();
         match st.overlay {
             Some(OverlayKind::Add) => {
-                let lay = compute_add_layout(width, height, dpi);
+                let lay = compute_add_layout(width, height, dpi, st.expanded, st.preview.batch());
                 st.active_edits
                     .iter()
                     .filter_map(|e| {
@@ -1475,7 +1532,7 @@ unsafe fn sync_active_edits_layout(hwnd: HWND) {
                             ID_ADD_THREADS => lay.thr_box,
                             _ => return None,
                         };
-                        Some((e.hwnd, r, e.multiline, !alert_open))
+                        Some((e.hwnd, r, e.multiline, !alert_open && st.add_visible(e.id)))
                     })
                     .collect()
             }
@@ -1504,6 +1561,8 @@ unsafe fn sync_active_edits_layout(hwnd: HWND) {
                             ID_SET_CONCURRENT => lay.conc_box,
                             ID_SET_SPEED => lay.spd_box,
                             ID_SET_PROXY => lay.prx_box,
+                            ID_SET_TOKEN => lay.token_box,
+                            ID_SET_CAP => lay.cap_box,
                             ID_SET_BRIDGE_PORT => lay.bridge_port_box,
                             _ => return None,
                         };
@@ -1512,7 +1571,12 @@ unsafe fn sync_active_edits_layout(hwnd: HWND) {
                     })
                     .collect()
             }
-            None => Vec::new(),
+            None => st
+                .active_edits
+                .iter()
+                .filter(|e| e.id == ID_SEARCH)
+                .map(|e| (e.hwnd, search_rect(dpi), false, !alert_open))
+                .collect(),
         }
     });
 
@@ -1526,6 +1590,48 @@ unsafe fn sync_active_edits_layout(hwnd: HWND) {
 // ---------------------------------------------------------------------------
 // Open / Close Embedded Settings & In-Window Overlays
 // ---------------------------------------------------------------------------
+
+fn search_rect(dpi: u32) -> RECT {
+    rect_xywh(
+        scale(12, dpi),
+        scale(76, dpi),
+        scale(SIDEBAR_W - 24, dpi),
+        scale(30, dpi),
+    )
+}
+
+unsafe fn open_search(hwnd: HWND) {
+    let Some((text, dark, lang)) = APP_STATE.with(|c| {
+        let b = c.borrow();
+        let st = b.as_ref()?;
+        (st.view == ActiveView::Tasks && st.overlay.is_none() && st.active_edits.is_empty())
+            .then(|| (st.search.clone(), st.dark_mode, st.snapshot.config.language))
+    }) else {
+        return;
+    };
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let font = create_ui_font_f(9.5, FW_NORMAL.0 as i32, dpi);
+    let Some(edit) = spawn_child_edit(
+        hwnd,
+        font,
+        dark,
+        dpi,
+        search_rect(dpi),
+        ID_SEARCH,
+        &text,
+        false,
+        Some(search_hint(lang)),
+    ) else {
+        let _ = DeleteObject(HGDIOBJ(font.0));
+        return;
+    };
+    APP_STATE.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            st.active_edits.push(edit);
+            st.edit_font = Some(font);
+        }
+    });
+}
 
 unsafe fn open_settings_view(hwnd: HWND) {
     destroy_active_edits();
@@ -1567,6 +1673,18 @@ unsafe fn open_settings_view(hwnd: HWND) {
             Some("http://127.0.0.1:7890 / socks5://127.0.0.1:1080"),
         ),
         (
+            ID_SET_TOKEN,
+            lay.token_box,
+            cfg.hf_token.unwrap_or_default(),
+            Some(tr(cfg.language).placeholder_hf_token),
+        ),
+        (
+            ID_SET_CAP,
+            lay.cap_box,
+            cfg.hf_anon_max_connections.to_string(),
+            None,
+        ),
+        (
             ID_SET_BRIDGE_PORT,
             lay.bridge_port_box,
             cfg.browser_bridge_port.to_string(),
@@ -1596,7 +1714,34 @@ unsafe fn close_settings_view(hwnd: HWND) {
             st.hovered_hit = None;
         }
     });
+    open_search(hwnd);
     let _ = SetFocus(Some(hwnd));
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+impl WinAppState {
+    fn add_visible(&self, id: usize) -> bool {
+        match id {
+            ID_ADD_NAME => self.expanded && !self.preview.batch(),
+            ID_ADD_HEADERS | ID_ADD_THREADS => self.expanded,
+            _ => true,
+        }
+    }
+}
+
+unsafe fn refresh_add(hwnd: HWND) {
+    let url = get_control_text(hwnd, ID_ADD_URL);
+    let changed = APP_STATE.with(|c| {
+        let mut b = c.borrow_mut();
+        let Some(st) = b.as_mut() else { return false };
+        let batch = st.preview.batch();
+        st.preview = Batch::parse(&url, st.snapshot.config.language).preview;
+        st.hovered_hit = None;
+        batch != st.preview.batch()
+    });
+    if changed {
+        sync_active_edits_layout(hwnd);
+    }
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
@@ -1607,20 +1752,24 @@ unsafe fn open_add_overlay(hwnd: HWND, prefill: Option<String>) {
         let st = b.as_mut().unwrap();
         st.view = ActiveView::Tasks;
         st.overlay = Some(OverlayKind::Add);
+        st.expanded = false;
         st.hovered_hit = None;
         let cfg = st.manager.config();
         (cfg.clone(), cfg.language, st.dark_mode)
     });
     let s = tr(lang);
-    let initial_url =
-        prefill.or_else(|| read_clipboard_text(hwnd).and_then(|r| extract_http_urls(&r)));
+    let initial_url = prefill
+        .or_else(|| read_clipboard_text(hwnd).and_then(|r| extract_http_urls(&r)))
+        .unwrap_or_default()
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n");
 
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     let width = (rc.right - rc.left).max(1);
     let height = (rc.bottom - rc.top).max(1);
     let dpi = GetDpiForWindow(hwnd).max(96);
-    let lay = compute_add_layout(width, height, dpi);
+    let lay = compute_add_layout(width, height, dpi, false, false);
     let font = create_ui_font_f(9.5, FW_NORMAL.0 as i32, dpi);
 
     let mut edits = Vec::new();
@@ -1632,7 +1781,7 @@ unsafe fn open_add_overlay(hwnd: HWND, prefill: Option<String>) {
         dpi,
         lay.url_box,
         ID_ADD_URL,
-        initial_url.as_deref().unwrap_or(""),
+        &initial_url,
         true,
         None,
     ) {
@@ -1689,6 +1838,8 @@ unsafe fn open_add_overlay(hwnd: HWND, prefill: Option<String>) {
             st.focused_edit = Some(ID_ADD_URL);
         }
     });
+    refresh_add(hwnd);
+    sync_active_edits_layout(hwnd);
     if let Some(ed) = first_ed {
         let _ = SetFocus(Some(ed));
     }
@@ -1805,6 +1956,8 @@ unsafe fn close_overlay(hwnd: HWND) {
     });
     if was_non_edit {
         sync_active_edits_layout(hwnd);
+    } else {
+        open_search(hwnd);
     }
     let _ = SetFocus(Some(hwnd));
     let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1881,58 +2034,78 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
             }
         }
         ID_ADD_CANCEL => close_overlay(hwnd),
-        ID_ADD_OK => {
-            let url = get_control_text(hwnd, ID_ADD_URL);
-            let headers_raw = get_control_text(hwnd, ID_ADD_HEADERS);
-            let dir = get_control_text(hwnd, ID_ADD_DIR);
-            let name = get_control_text(hwnd, ID_ADD_NAME);
-            let threads = get_control_text(hwnd, ID_ADD_THREADS)
-                .trim()
-                .parse::<usize>()
-                .ok();
-            let extra_headers = parse_header_lines(&headers_raw);
-            let (ok, lang) = APP_STATE.with(|c| {
+        ID_ADVANCED => {
+            APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
-                    let save_dir = if dir.trim().is_empty() {
-                        None
-                    } else {
-                        Some(PathBuf::from(dir.trim()))
-                    };
-                    let fname = if name.trim().is_empty() {
-                        None
-                    } else {
-                        Some(name.trim().to_string())
-                    };
-                    let res = st.manager.add_batch_with_headers(
-                        &url,
-                        &extra_headers,
-                        save_dir,
-                        fname,
-                        threads,
-                    );
-                    st.snapshot = st.manager.snapshot();
-                    (res.iter().any(|r| r.is_ok()), st.snapshot.config.language)
-                } else {
-                    (false, Language::ZhCn)
+                    st.expanded = !st.expanded;
+                    st.hovered_hit = None;
                 }
             });
-            if ok {
-                close_overlay(hwnd);
-            } else {
+            sync_active_edits_layout(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        ID_ADD_OK => {
+            let Some((manager, lang)) = APP_STATE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|st| (st.manager.clone(), st.snapshot.config.language))
+            }) else {
+                return;
+            };
+            let batch = Batch::parse(&get_control_text(hwnd, ID_ADD_URL), lang);
+            if batch.preview.valid == 0 {
+                return;
+            }
+            let multiple = batch.preview.batch();
+            let threads = get_control_text(hwnd, ID_ADD_THREADS);
+            let result = batch.submit(
+                lang,
+                &get_control_text(hwnd, ID_ADD_DIR),
+                &get_control_text(hwnd, ID_ADD_NAME),
+                &threads,
+                &get_control_text(hwnd, ID_ADD_HEADERS),
+                |req| manager.add_download(req).is_ok(),
+            );
+            APP_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.snapshot = manager.snapshot();
+                }
+            });
+            if let Err(err) = result {
+                if !matches!(threads.trim().parse::<usize>(), Ok(1..=32)) {
+                    APP_STATE.with(|c| {
+                        if let Some(st) = c.borrow_mut().as_mut() {
+                            st.expanded = true;
+                        }
+                    });
+                } else {
+                    if let Ok(ch) = GetDlgItem(Some(hwnd), ID_ADD_URL as i32) {
+                        let text = to_wide(&err.remaining.replace('\n', "\r\n"));
+                        let _ = SetWindowTextW(ch, PCWSTR(text.as_ptr()));
+                    }
+                    if multiple {
+                        if let Ok(ch) = GetDlgItem(Some(hwnd), ID_ADD_NAME as i32) {
+                            let _ = SetWindowTextW(ch, w!(""));
+                        }
+                    }
+                    refresh_add(hwnd);
+                }
                 let s = tr(lang);
                 open_alert_overlay(
                     hwnd,
                     AlertOverlay {
                         kind: AlertKind::Warning,
-                        title: s.modal_new_title.to_string(),
-                        body: s.msg_invalid_url.to_string(),
-                        confirm_label: s.btn_close.to_string(),
+                        title: s.modal_new_title.into(),
+                        body: err.message,
+                        confirm_label: s.btn_close.into(),
                         cancel_label: None,
                         confirm_kind: BtnKind::Primary,
                         default_confirm: true,
                         action: AlertAction::None,
                     },
                 );
+            } else {
+                close_overlay(hwnd);
             }
         }
         ID_UPD_CANCEL => close_overlay(hwnd),
@@ -2051,65 +2224,67 @@ unsafe fn handle_form_button(hwnd: HWND, id: usize) {
         }
         ID_EXT_RELEASES => open_url(GITHUB_RELEASES_URL),
         ID_SET_OK => {
-            let dir = get_control_text(hwnd, ID_SET_DIR);
-            let threads = get_control_text(hwnd, ID_SET_THREADS)
-                .trim()
-                .parse::<usize>()
-                .ok();
-            let conc = get_control_text(hwnd, ID_SET_CONCURRENT)
-                .trim()
-                .parse::<usize>()
-                .ok();
-            let speed_kb = get_control_text(hwnd, ID_SET_SPEED)
-                .trim()
-                .parse::<u64>()
-                .ok();
+            let Some((manager, form)) = APP_STATE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|st| (st.manager.clone(), st.settings_form))
+            }) else {
+                return;
+            };
+            let mut cfg = manager.config();
+            let lang = cfg.language;
+            let report = |message: &str| {
+                let s = tr(lang);
+                open_alert_overlay(
+                    hwnd,
+                    AlertOverlay {
+                        kind: AlertKind::Warning,
+                        title: s.modal_settings_title.to_string(),
+                        body: message.to_string(),
+                        confirm_label: s.btn_close.to_string(),
+                        cancel_label: None,
+                        confirm_kind: BtnKind::Primary,
+                        default_confirm: true,
+                        action: AlertAction::None,
+                    },
+                );
+            };
+            let fields = DownloadSettings {
+                dir: &get_control_text(hwnd, ID_SET_DIR),
+                threads: &get_control_text(hwnd, ID_SET_THREADS),
+                concurrent: &get_control_text(hwnd, ID_SET_CONCURRENT),
+                speed: &get_control_text(hwnd, ID_SET_SPEED),
+                port: &get_control_text(hwnd, ID_SET_BRIDGE_PORT),
+                hf_cap: &get_control_text(hwnd, ID_SET_CAP),
+            };
+            if let Err(message) = fields.apply(&mut cfg) {
+                report(message);
+                return;
+            }
             let proxy = get_control_text(hwnd, ID_SET_PROXY);
-            let bridge_port = get_control_text(hwnd, ID_SET_BRIDGE_PORT)
-                .trim()
-                .parse::<u16>()
-                .ok();
-
-            let next_dark = APP_STATE.with(|c| {
+            let token = get_control_text(hwnd, ID_SET_TOKEN);
+            cfg.proxy_url = (!proxy.trim().is_empty()).then(|| proxy.trim().to_owned());
+            cfg.hf_token = (!token.trim().is_empty()).then(|| token.trim().to_owned());
+            cfg.browser_bridge_enabled = form.browser_bridge_enabled;
+            cfg.theme = form.theme;
+            cfg.minimize_to_tray = form.minimize_to_tray;
+            cfg.language = form.language;
+            let dark = resolve_dark_mode(cfg.theme);
+            if manager.update_config(cfg).is_err() {
+                report(localized(
+                    lang,
+                    "保存失败，请检查代理地址和配置文件权限。",
+                    "Cannot save. Check the proxy address and config file permissions.",
+                ));
+                return;
+            }
+            APP_STATE.with(|c| {
                 if let Some(st) = c.borrow_mut().as_mut() {
-                    let mut cfg = st.manager.config();
-                    if !dir.trim().is_empty() {
-                        cfg.default_dir = PathBuf::from(dir.trim());
-                    }
-                    if let Some(t) = threads {
-                        cfg.default_connections = t.clamp(1, 32);
-                    }
-                    if let Some(cc) = conc {
-                        cfg.max_concurrent_tasks = cc.clamp(1, 16);
-                    }
-                    if let Some(kb) = speed_kb {
-                        cfg.speed_limit_bps = kb.saturating_mul(1024);
-                    }
-                    cfg.proxy_url = if proxy.trim().is_empty() {
-                        None
-                    } else {
-                        Some(proxy.trim().to_string())
-                    };
-                    cfg.browser_bridge_enabled = st.settings_form.browser_bridge_enabled;
-                    if let Some(p) = bridge_port {
-                        if p >= 1024 {
-                            cfg.browser_bridge_port = p;
-                        }
-                    }
-                    cfg.theme = st.settings_form.theme;
-                    cfg.minimize_to_tray = st.settings_form.minimize_to_tray;
-                    cfg.language = st.settings_form.language;
-                    st.dark_mode = resolve_dark_mode(cfg.theme);
-                    let _ = st.manager.update_config(cfg);
-                    st.snapshot = st.manager.snapshot();
-                    Some(st.dark_mode)
-                } else {
-                    None
+                    st.dark_mode = dark;
+                    st.snapshot = manager.snapshot();
                 }
             });
-            if let Some(dark) = next_dark {
-                apply_window_theme(hwnd, dark);
-            }
+            apply_window_theme(hwnd, dark);
             close_settings_view(hwnd);
         }
         _ => {}
@@ -2444,12 +2619,19 @@ unsafe fn paint_main_window(hwnd: HWND) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
 
-        let tabs = [
-            (FilterTab::All, s.nav_all, snap.tasks.len()),
-            (FilterTab::Active, s.nav_active, snap.active_count),
-            (FilterTab::Completed, s.nav_completed, snap.completed_count),
-        ];
+        let tabs = FilterTab::tabs(&snap.tasks, lang, &st.query);
         let mut ny = scale(78, dpi);
+        if st.view == ActiveView::Tasks {
+            draw_input_box(
+                &mut canvas,
+                search_rect(dpi),
+                st.focused_edit == Some(ID_SEARCH),
+                &pal,
+                dpi,
+                bw,
+            );
+            ny = scale(116, dpi);
+        }
         for (tab, label, count) in tabs {
             let r = RECT {
                 left: scale(12, dpi),
@@ -2496,7 +2678,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     pointer: true,
                 });
             }
-            ny += scale(40, dpi);
+            ny += scale(36, dpi);
         }
 
         let footer_y = (height - scale(96, dpi)).max(ny + scale(16, dpi));
@@ -2604,7 +2786,47 @@ unsafe fn paint_main_window(hwnd: HWND) {
             canvas.fill_round_rect(lay.card2, scale_f(11.0, dpi), pal.card_bg, Some((pal.border, bw)));
             canvas.fill_round_rect(lay.card3, scale_f(11.0, dpi), pal.card_bg, Some((pal.border, bw)));
 
+            canvas.fill_round_rect(
+                lay.tools_card,
+                scale_f(11.0, dpi),
+                pal.card_bg,
+                Some((pal.border, bw)),
+            );
+            for (card, title) in [
+                (
+                    lay.card1,
+                    localized(lang, "下载与网络", "Downloads & Network"),
+                ),
+                (
+                    lay.tools_card,
+                    localized(lang, "模型与扩展", "Models & Extensions"),
+                ),
+                (
+                    lay.card2,
+                    localized(lang, "外观与行为", "Appearance & Behavior"),
+                ),
+            ] {
+                canvas.draw_text(
+                    title,
+                    rect_xywh(
+                        lay.dir_label.left,
+                        card.top + scale(12, dpi),
+                        card.right - lay.dir_label.left,
+                        scale(22, dpi),
+                    ),
+                    f_heading,
+                    pal.text,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
             for (fid, lbl_r, box_r, lbl) in [
+                (
+                    ID_SET_TOKEN,
+                    lay.token_label,
+                    lay.token_box,
+                    s.label_hf_token,
+                ),
+                (ID_SET_CAP, lay.cap_label, lay.cap_box, s.label_hf_anon_cap),
                 (ID_SET_DIR, lay.dir_label, lay.dir_box, s.label_save_dir),
                 (ID_SET_THREADS, lay.thr_label, lay.thr_box, s.label_threads),
                 (ID_SET_CONCURRENT, lay.conc_label, lay.conc_box, s.label_max_concurrent),
@@ -2866,7 +3088,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                 draw_button(
                     &mut canvas,
                     lay.about_updates_btn,
-                    s.btn_check_updates,
+                    st.updater.label(lang),
                     BtnKind::Primary,
                     upd_hov,
                     &pal,
@@ -2878,7 +3100,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                 if !has_modal && lay.about_updates_btn.top >= th {
                     hits.push(HitZone {
                         rect: lay.about_updates_btn,
-                        action: HitAction::OpenReleases,
+                        action: HitAction::CheckUpdates,
                         pointer: true,
                     });
                 }
@@ -2938,10 +3160,15 @@ unsafe fn paint_main_window(hwnd: HWND) {
             let tasks: Vec<&DownloadTask> = snap
                 .tasks
                 .iter()
-                .filter(|t| st.filter.matches(t))
+                .filter(|t| st.filter.matches(t, &st.query))
                 .collect();
 
             if tasks.is_empty() {
+                let (title, subtitle) = empty_text(
+                    lang,
+                    st.filter != FilterTab::All || !st.query.is_empty(),
+                    s.empty_subtitle_win,
+                );
                 let cy = th + (height - th) / 2 - scale(14, dpi);
                 canvas.draw_velocity_bolt(
                     (sw + (width - sw - scale(44, dpi)) / 2) as f32,
@@ -2949,7 +3176,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     scale_f(44.0, dpi),
                 );
                 canvas.draw_text(
-                    s.empty_title,
+                    title,
                     RECT {
                         left: sw,
                         top: cy,
@@ -2961,7 +3188,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
                 canvas.draw_text(
-                    s.empty_subtitle_win,
+                    subtitle,
                     RECT {
                         left: sw,
                         top: cy + scale(30, dpi),
@@ -2982,10 +3209,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
 
                 let mut total_content_h = scale(28, dpi);
                 for t in &tasks {
-                    let seg = t.segments.len() > 1
-                        && matches!(t.status, TaskStatus::Downloading | TaskStatus::Paused);
-                    total_content_h +=
-                        scale(if seg { CARD_H_ACTIVE } else { CARD_H_COMPACT }, dpi) + gap_y;
+                    total_content_h += scale(card_layout(t).height, dpi) + gap_y;
                 }
                 let view_h = (height - th).max(1);
                 st.max_scroll_y = (total_content_h - view_h).max(0);
@@ -2993,9 +3217,8 @@ unsafe fn paint_main_window(hwnd: HWND) {
 
                 let mut y = th + scale(14, dpi) - st.scroll_y;
                 for task in tasks {
-                    let show_seg = task.segments.len() > 1
-                        && matches!(task.status, TaskStatus::Downloading | TaskStatus::Paused);
-                    let card_h = scale(if show_seg { CARD_H_ACTIVE } else { CARD_H_COMPACT }, dpi);
+                    let layout = card_layout(task);
+                    let card_h = scale(layout.height, dpi);
 
                     if y + card_h >= th && y <= height {
                         let card_r = RECT {
@@ -3062,93 +3285,96 @@ unsafe fn paint_main_window(hwnd: HWND) {
                             RECT { left: status_left, right: cright, ..name_rect },
                             f_title, right_col, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-                        let bar_y = y + scale(39, dpi);
-                        let bar_h = scale(6, dpi);
-                        let track_r = RECT {
-                            left: cx,
-                            top: bar_y,
-                            right: cright,
-                            bottom: bar_y + bar_h,
-                        };
-                        canvas.fill_round_rect(track_r, bar_h as f32 * 0.5, pal.track_bg, None);
-
-                        let ratio = task.progress_ratio();
-                        if task.is_indeterminate_progress() {
-                            let (offset, length) = progress_sweep(anim_ms, cw as f64);
-                            let sx = cx + offset.round() as i32;
-                            let seg_w = length.round() as i32;
-                            let fr = RECT {
-                                left: sx,
+                        if layout.progress {
+                            let bar_y = y + scale(39, dpi);
+                            let bar_h = scale(6, dpi);
+                            let track_r = RECT {
+                                left: cx,
                                 top: bar_y,
-                                right: (sx + seg_w).min(cright),
+                                right: cright,
                                 bottom: bar_y + bar_h,
                             };
-                            canvas.fill_round_rect(fr, bar_h as f32 * 0.5, pal.accent, None);
-                        } else {
-                            let fill_w = ((cw as f64) * ratio) as i32;
-                            if fill_w > 0 {
-                                let fill_col = match task.status {
-                                    TaskStatus::Completed => pal.green,
-                                    TaskStatus::Paused => pal.orange,
-                                    TaskStatus::Failed(_) => pal.red,
-                                    _ => pal.accent,
-                                };
+                            canvas.fill_round_rect(track_r, bar_h as f32 * 0.5, pal.track_bg, None);
+
+                            let ratio = task.progress_ratio();
+                            if task.is_indeterminate_progress() {
+                                let (offset, length) = progress_sweep(anim_ms, cw as f64);
+                                let sx = cx + offset.round() as i32;
+                                let seg_w = length.round() as i32;
                                 let fr = RECT {
-                                    left: cx,
+                                    left: sx,
                                     top: bar_y,
-                                    right: cx + fill_w.max(scale(4, dpi)).min(cw),
+                                    right: (sx + seg_w).min(cright),
                                     bottom: bar_y + bar_h,
                                 };
-                                canvas.fill_round_rect(fr, bar_h as f32 * 0.5, fill_col, None);
-                            }
-                        }
-
-                        if show_seg {
-                            if let Some(total) = task.total_size.filter(|&v| v > 0) {
-                                let sy = bar_y + scale(10, dpi);
-                                let sh = scale(4, dpi);
-                                canvas.fill_round_rect(
-                                    RECT {
-                                        left: cx,
-                                        top: sy,
-                                        right: cright,
-                                        bottom: sy + sh,
-                                    },
-                                    sh as f32 * 0.5,
-                                    pal.track_bg,
-                                    None,
-                                );
-                                for seg in &task.segments {
-                                    if seg.downloaded == 0 {
-                                        continue;
-                                    }
-                                    let sx =
-                                        cx + ((seg.start as f64 / total as f64) * cw as f64) as i32;
-                                    let sw_px = (((seg.downloaded as f64 / total as f64)
-                                        * cw as f64)
-                                        as i32)
-                                        .max(2);
-                                    let col = if seg.active {
-                                        pal.seg_active
-                                    } else {
-                                        pal.seg_done
+                                canvas.fill_round_rect(fr, bar_h as f32 * 0.5, pal.accent, None);
+                            } else {
+                                let fill_w = ((cw as f64) * ratio) as i32;
+                                if fill_w > 0 {
+                                    let fill_col = match task.status {
+                                        TaskStatus::Completed => pal.green,
+                                        TaskStatus::Paused => pal.orange,
+                                        TaskStatus::Failed(_) => pal.red,
+                                        _ => pal.accent,
                                     };
+                                    let fr = RECT {
+                                        left: cx,
+                                        top: bar_y,
+                                        right: cx + fill_w.max(scale(4, dpi)).min(cw),
+                                        bottom: bar_y + bar_h,
+                                    };
+                                    canvas.fill_round_rect(fr, bar_h as f32 * 0.5, fill_col, None);
+                                }
+                            }
+
+                            if layout.segments {
+                                if let Some(total) = task.total_size.filter(|&v| v > 0) {
+                                    let sy = bar_y + scale(10, dpi);
+                                    let sh = scale(4, dpi);
                                     canvas.fill_round_rect(
                                         RECT {
-                                            left: sx,
+                                            left: cx,
                                             top: sy,
-                                            right: (sx + sw_px).min(cright),
+                                            right: cright,
                                             bottom: sy + sh,
                                         },
                                         sh as f32 * 0.5,
-                                        col,
+                                        pal.track_bg,
                                         None,
                                     );
+                                    for seg in &task.segments {
+                                        if seg.downloaded == 0 {
+                                            continue;
+                                        }
+                                        let sx = cx
+                                            + ((seg.start as f64 / total as f64) * cw as f64)
+                                                as i32;
+                                        let sw_px = (((seg.downloaded as f64 / total as f64)
+                                            * cw as f64)
+                                            as i32)
+                                            .max(2);
+                                        let col = if seg.active {
+                                            pal.seg_active
+                                        } else {
+                                            pal.seg_done
+                                        };
+                                        canvas.fill_round_rect(
+                                            RECT {
+                                                left: sx,
+                                                top: sy,
+                                                right: (sx + sw_px).min(cright),
+                                                bottom: sy + sh,
+                                            },
+                                            sh as f32 * 0.5,
+                                            col,
+                                            None,
+                                        );
+                                    }
                                 }
                             }
                         }
 
-                        let meta_y = y + scale(if show_seg { 66 } else { 54 }, dpi);
+                        let meta_y = y + scale(layout.meta_y, dpi);
                         let meta_str = format_task_meta(task, lang, 48);
 
                         let actions: Vec<(&str, HitAction)> = match task.status {
@@ -3259,13 +3485,16 @@ unsafe fn paint_main_window(hwnd: HWND) {
             }
             bx = new_r.right + scale(10, dpi);
 
-            for (label, bw_btn, action) in [
+            for ((label, bw_btn, action), enabled) in [
                 (s.btn_pause_all, 84, HitAction::PauseAll),
                 (s.btn_resume_all, 84, HitAction::ResumeAll),
                 (s.btn_clear_done, 92, HitAction::ClearDone),
-            ] {
+            ]
+            .into_iter()
+            .zip(batch_actions(&snap.tasks))
+            {
                 let r = rect_xywh(bx, btn_y, scale(bw_btn, dpi), btn_h);
-                let is_hov = !has_modal && hovered_hit == Some(hits.len());
+                let is_hov = enabled && !has_modal && hovered_hit == Some(hits.len());
                 canvas.fill_round_rect(
                     r,
                     scale_f(8.0, dpi),
@@ -3276,10 +3505,10 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     label,
                     r,
                     f_meta,
-                    pal.text,
+                    if enabled { pal.text } else { pal.text_muted },
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                 );
-                if !has_modal {
+                if enabled && !has_modal {
                     hits.push(HitZone {
                         rect: r,
                         action,
@@ -3299,7 +3528,8 @@ unsafe fn paint_main_window(hwnd: HWND) {
 
             match ov {
                 OverlayKind::Add => {
-                    let lay = compute_add_layout(width, height, dpi);
+                    let lay =
+                        compute_add_layout(width, height, dpi, st.expanded, st.preview.batch());
                     st.overlay_card_rect = Some(lay.card);
                     canvas.draw_drop_shadow(
                         lay.card,
@@ -3372,59 +3602,30 @@ unsafe fn paint_main_window(hwnd: HWND) {
                         });
                     }
 
-                    canvas.draw_text(
-                        s.label_url,
-                        lay.url_label,
-                        f_meta,
-                        pal.text_secondary,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                    draw_input_box(&mut canvas, lay.url_box, st.focused_edit == Some(ID_ADD_URL), &pal, dpi, bw);
-
-                    canvas.draw_text(
-                        s.label_headers,
-                        lay.hdr_label,
-                        f_meta,
-                        pal.text_secondary,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                    draw_input_box(&mut canvas, lay.hdr_box, st.focused_edit == Some(ID_ADD_HEADERS), &pal, dpi, bw);
-
-                    canvas.draw_text(
-                        s.label_save_dir,
-                        lay.dir_label,
-                        f_meta,
-                        pal.text_secondary,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                    draw_input_box(&mut canvas, lay.dir_box, st.focused_edit == Some(ID_ADD_DIR), &pal, dpi, bw);
-
-                    canvas.draw_text(
-                        s.label_filename,
-                        lay.name_label,
-                        f_meta,
-                        pal.text_secondary,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                    draw_input_box(&mut canvas, lay.name_box, st.focused_edit == Some(ID_ADD_NAME), &pal, dpi, bw);
-
-                    canvas.draw_text(
-                        s.label_threads,
-                        lay.thr_label,
-                        f_meta,
-                        pal.text_secondary,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                    );
-                    draw_input_box(&mut canvas, lay.thr_box, st.focused_edit == Some(ID_ADD_THREADS), &pal, dpi, bw);
-
-                    if !alert_on_top {
-                        for (fid, r) in [
-                            (ID_ADD_URL, lay.url_box),
-                            (ID_ADD_HEADERS, lay.hdr_box),
-                            (ID_ADD_DIR, lay.dir_box),
-                            (ID_ADD_NAME, lay.name_box),
-                            (ID_ADD_THREADS, lay.thr_box),
-                        ] {
+                    for (fid, label, label_rect, r) in [
+                        (
+                            ID_ADD_URL,
+                            localized(lang, "下载链接", "Download links"),
+                            lay.url_label,
+                            lay.url_box,
+                        ),
+                        (ID_ADD_DIR, s.label_save_dir, lay.dir_label, lay.dir_box),
+                        (ID_ADD_NAME, s.label_filename, lay.name_label, lay.name_box),
+                        (ID_ADD_THREADS, s.label_threads, lay.thr_label, lay.thr_box),
+                        (ID_ADD_HEADERS, s.label_headers, lay.hdr_label, lay.hdr_box),
+                    ] {
+                        if !st.add_visible(fid) {
+                            continue;
+                        }
+                        canvas.draw_text(
+                            label,
+                            label_rect,
+                            f_meta,
+                            pal.text_secondary,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        );
+                        draw_input_box(&mut canvas, r, st.focused_edit == Some(fid), &pal, dpi, bw);
+                        if !alert_on_top {
                             hits.push(HitZone {
                                 rect: r,
                                 action: HitAction::FocusField(fid),
@@ -3432,13 +3633,54 @@ unsafe fn paint_main_window(hwnd: HWND) {
                             });
                         }
                     }
-
+                    canvas.draw_text(
+                        &st.preview.hint(lang),
+                        lay.summary,
+                        f_meta,
+                        if st.preview.invalid > 0 {
+                            pal.danger
+                        } else {
+                            pal.text_muted
+                        },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    let toggle = if st.expanded {
+                        localized(lang, "− 高级选项", "− Advanced options")
+                    } else {
+                        localized(lang, "+ 高级选项", "+ Advanced options")
+                    };
+                    canvas.draw_text(
+                        toggle,
+                        lay.toggle,
+                        f_body,
+                        pal.accent,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                    );
+                    if !alert_on_top {
+                        hits.push(HitZone {
+                            rect: lay.toggle,
+                            action: HitAction::FormBtn(ID_ADVANCED),
+                            pointer: true,
+                        });
+                    }
+                    let start = st.preview.button(lang);
                     for (bid, r, lbl, kind) in [
                         (ID_ADD_BROWSE, lay.browse_btn, s.btn_browse, BtnKind::Secondary),
                         (ID_ADD_TORRENT, lay.torrent_btn, s.btn_open_torrent, BtnKind::Secondary),
                         (ID_ADD_CANCEL, lay.cancel_btn, s.btn_close, BtnKind::Secondary),
-                        (ID_ADD_OK, lay.ok_btn, s.btn_start, BtnKind::Primary),
+                        (ID_ADD_OK, lay.ok_btn, start.as_str(), BtnKind::Primary),
                     ] {
+                        if bid == ID_ADD_OK && st.preview.valid == 0 {
+                            canvas.fill_round_rect(r, scale_f(8.0, dpi), pal.btn_sec_bg, None);
+                            canvas.draw_text(
+                                lbl,
+                                r,
+                                f_body,
+                                pal.text_muted,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                            );
+                            continue;
+                        }
                         let hov = !alert_on_top && hovered_hit == Some(hits.len());
                         draw_button(&mut canvas, r, lbl, kind, hov, &pal, dpi, bw, f_meta, f_body);
                         if !alert_on_top {
@@ -3693,8 +3935,18 @@ unsafe fn paint_main_window(hwnd: HWND) {
                     );
 
                     for (act, r, lbl, kind) in [
-                        (HitAction::OpenGitHub, lay.github_btn, s.btn_github, BtnKind::Secondary),
-                        (HitAction::OpenReleases, lay.updates_btn, s.btn_check_updates, BtnKind::Primary),
+                        (
+                            HitAction::OpenGitHub,
+                            lay.github_btn,
+                            s.btn_github,
+                            BtnKind::Secondary,
+                        ),
+                        (
+                            HitAction::CheckUpdates,
+                            lay.updates_btn,
+                            st.updater.label(lang),
+                            BtnKind::Primary,
+                        ),
                     ] {
                         let hov = !alert_on_top && hovered_hit == Some(hits.len());
                         draw_button(&mut canvas, r, lbl, kind, hov, &pal, dpi, bw, f_meta, f_body);
@@ -4450,6 +4702,23 @@ unsafe extern "system" fn main_wnd_proc(
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if id == ID_ADD_URL && code == windows::Win32::UI::WindowsAndMessaging::EN_CHANGE {
+                refresh_add(hwnd);
+                return LRESULT(0);
+            }
+            if id == ID_SEARCH && code == windows::Win32::UI::WindowsAndMessaging::EN_CHANGE {
+                let search = get_control_text(hwnd, ID_SEARCH);
+                APP_STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        st.query = search.trim().to_lowercase();
+                        st.search = search;
+                        st.scroll_y = 0;
+                        st.hovered_hit = None;
+                    }
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
             if code == EN_SETFOCUS || code == EN_KILLFOCUS {
                 let changed = APP_STATE.with(|c| {
                     let Ok(mut b) = c.try_borrow_mut() else {
@@ -4663,6 +4932,35 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(1)
         }
+        WM_APP_UPDATE => {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                MessageBoxW, IDYES, MB_ICONINFORMATION, MB_OK, MB_YESNO,
+            };
+            let info = APP_STATE.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .map(|st| (st.manager.clone(), st.updater.clone()))
+            });
+            if let Some((manager, updater)) = info {
+                updater.drain(&manager, |message, ask| {
+                    let title = to_wide(localized(
+                        manager.config().language,
+                        "BoltDL 软件更新",
+                        "BoltDL Update",
+                    ));
+                    let text = to_wide(message);
+                    let buttons = if ask { MB_YESNO } else { MB_OK };
+                    MessageBoxW(
+                        Some(hwnd),
+                        PCWSTR(text.as_ptr()),
+                        PCWSTR(title.as_ptr()),
+                        buttons | MB_ICONINFORMATION,
+                    ) == IDYES
+                });
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
         WM_APP_REFRESH => {
             let manager = APP_STATE.with(|c| c.borrow().as_ref().map(|st| st.manager.clone()));
             if let Some(manager) = manager {
@@ -4853,7 +5151,14 @@ unsafe extern "system" fn main_wnd_proc(
                     HitAction::NewDownload => open_add_overlay(hwnd, None),
                     HitAction::OpenAbout => open_about_overlay(hwnd),
                     HitAction::OpenGitHub => open_url(GITHUB_REPO_URL),
-                    HitAction::OpenReleases => open_url(GITHUB_RELEASES_URL),
+                    HitAction::CheckUpdates => {
+                        APP_STATE.with(|c| {
+                            if let Some(st) = c.borrow().as_ref() {
+                                st.updater.check(&st.manager, true);
+                            }
+                        });
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                     HitAction::ToggleSettings => {
                         let currently_settings = APP_STATE.with(|c| {
                             c.borrow()
@@ -4900,7 +5205,7 @@ unsafe extern "system" fn main_wnd_proc(
                                 .is_some_and(|st| st.view == ActiveView::Settings)
                         });
                         if leaving_settings {
-                            destroy_active_edits();
+                            close_settings_view(hwnd);
                         }
                         APP_STATE.with(|c| {
                             if let Some(st) = c.borrow_mut().as_mut() {
@@ -5011,6 +5316,11 @@ unsafe extern "system" fn main_wnd_proc(
                                 st.snapshot = st.manager.snapshot();
                             }
                         });
+                        if let Ok(search) = GetDlgItem(Some(hwnd), ID_SEARCH as i32) {
+                            let lang = APP_STATE
+                                .with(|c| c.borrow().as_ref().unwrap().snapshot.config.language);
+                            set_edit_cue_banner(search, search_hint(lang));
+                        }
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                     'T' => {
@@ -5070,6 +5380,18 @@ unsafe fn handle_form_key_event(main_hwnd: HWND, msg: &MSG) -> bool {
     let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
     let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
 
+    if let Ok(search) = GetDlgItem(Some(main_hwnd), ID_SEARCH as i32) {
+        if ctrl && vk == b'F' as u16 && IsWindowVisible(search).as_bool() {
+            let _ = SetFocus(Some(search));
+            SendMessageW(search, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            return true;
+        }
+        if vk == VK_ESCAPE.0 && GetFocus() == search {
+            let _ = SetWindowTextW(search, w!(""));
+            let _ = SetFocus(Some(main_hwnd));
+            return true;
+        }
+    }
     if ctrl && vk == b'A' as u16 {
         let focused = GetFocus();
         let is_our_edit = APP_STATE.with(|c| {
@@ -5125,14 +5447,22 @@ unsafe fn handle_form_key_event(main_hwnd: HWND, msg: &MSG) -> bool {
             {
                 return None;
             }
-            let len = st.active_edits.len();
-            let cur = st.active_edits.iter().position(|e| e.hwnd == focused);
+            let edits: Vec<_> = st
+                .active_edits
+                .iter()
+                .filter(|e| !matches!(st.overlay, Some(OverlayKind::Add)) || st.add_visible(e.id))
+                .collect();
+            let len = edits.len();
+            if len == 0 {
+                return None;
+            }
+            let cur = edits.iter().position(|e| e.hwnd == focused);
             let idx = match cur {
                 Some(i) if shift => (i + len - 1) % len,
                 Some(i) => (i + 1) % len,
                 None => 0,
             };
-            Some(st.active_edits[idx].hwnd)
+            Some(edits[idx].hwnd)
         });
         if let Some(ed) = next_ed {
             let _ = SetFocus(Some(ed));
@@ -5333,10 +5663,21 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
             language: snap.config.language,
             browser_bridge_enabled: snap.config.browser_bridge_enabled,
         };
+        let hwnd_raw = hwnd.0 as usize;
+        let updater = crate::updates::Updater::new(move || {
+            let h = HWND(hwnd_raw as *mut std::ffi::c_void);
+            let _ = PostMessageW(Some(h), WM_APP_UPDATE, WPARAM(0), LPARAM(0));
+        });
+        updater.check(&manager, false);
         APP_STATE.with(|c| {
             *c.borrow_mut() = Some(WinAppState {
+                updater,
+                expanded: false,
+                preview: Preview::default(),
                 manager: manager.clone(),
                 view: ActiveView::Tasks,
+                search: String::new(),
+                query: String::new(),
                 filter: FilterTab::All,
                 scroll_y: 0,
                 max_scroll_y: 0,
@@ -5367,12 +5708,12 @@ pub fn run(manager: DownloadManager, start_instant: Instant) {
             });
         });
 
+        open_search(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         manager
             .runtime_handle()
             .spawn_blocking(|| register_boltdl_url_scheme());
 
-        let hwnd_raw = hwnd.0 as usize;
         let bridge = BridgeHandle::start(
             manager.clone(),
             BridgeHooks {

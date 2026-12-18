@@ -1,16 +1,18 @@
 mod picker;
 
+use crate::add_download::Batch;
+
 use crate::platform::{
-    export_embedded_extension, extension_install_dir, extract_http_urls, format_startup_secs,
-    format_task_meta, format_task_right_status, has_embedded_extension,
-    open_browser_extensions_page, open_file, open_url, reveal_in_folder, reveal_task_in_folder,
-    fit_middle, progress_sweep, FilterTab, APP_AUTHOR, APP_LICENSE, CHROME_EXTENSIONS_URL,
-    EXTENSION_RELEASE_ZIP_URL, GITHUB_RELEASES_URL, GITHUB_REPO_URL,
+    batch_actions, card_layout, empty_text, export_embedded_extension, extension_install_dir,
+    extract_http_urls, fit_middle, format_startup_secs, format_task_meta, format_task_right_status,
+    has_embedded_extension, localized, open_browser_extensions_page, open_file, open_url,
+    progress_sweep, reveal_in_folder, reveal_task_in_folder, search_hint, DownloadSettings,
+    FilterTab, APP_AUTHOR, APP_LICENSE, CHROME_EXTENSIONS_URL, EXTENSION_RELEASE_ZIP_URL,
+    GITHUB_RELEASES_URL, GITHUB_REPO_URL,
 };
 use boltdl_core::{
-    format_speed, parse_header_lines, tr, BridgeHandle, BridgeHooks,
-    CloseDecision, DownloadManager, DownloadRequest, DownloadTask, EngineEvent, EngineSnapshot,
-    Language, TaskId, TaskStatus, ThemeMode,
+    format_speed, tr, BridgeHandle, BridgeHooks, CloseDecision, DownloadManager, DownloadRequest,
+    DownloadTask, EngineEvent, EngineSnapshot, Language, TaskId, TaskStatus, ThemeMode,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
@@ -18,16 +20,16 @@ use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSAppearance, NSAppearanceNameAqua,
     NSAppearanceNameDarkAqua, NSApplication, NSApplicationActivationOptions,
-    NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSBezierPath,
-    NSBezelStyle, NSButton, NSCellImagePosition, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSCursor,
-    NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName,
-    NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName,
-    NSCompositingOperation, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSOpenPanel, NSPanel, NSPasteboard, NSPasteboardTypeFileURL,
-    NSPasteboardTypeString, NSPasteboardTypeURL, NSRunningApplication, NSScrollView, NSStatusBar,
-    NSStatusItem,
-    NSStringDrawing, NSTextAlignment, NSTextField, NSView, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial,
+    NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSBezelStyle,
+    NSBezierPath, NSBorderType, NSButton, NSCellImagePosition, NSColor, NSCompositingOperation,
+    NSControlStateValueOff, NSControlStateValueOn, NSCursor, NSDragOperation, NSDraggingInfo,
+    NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontWeightMedium,
+    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSImage,
+    NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSOpenPanel, NSPanel, NSPasteboard,
+    NSPasteboardTypeFileURL, NSPasteboardTypeString, NSPasteboardTypeURL, NSRunningApplication,
+    NSScrollView, NSSearchField, NSSecureTextField, NSStatusBar, NSStatusItem, NSStringDrawing,
+    NSTabView, NSTabViewItem, NSTextAlignment, NSTextDelegate, NSTextField, NSTextView,
+    NSTextViewDelegate, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
     NSWindowTitleVisibility,
 };
@@ -46,8 +48,6 @@ const SIDEBAR_W: CGFloat = 204.0;
 const TOOLBAR_H: CGFloat = 56.0;
 const CARD_PAD_X: CGFloat = 18.0;
 const CARD_GAP_Y: CGFloat = 10.0;
-const CARD_H_ACTIVE: CGFloat = 106.0;
-const CARD_H_COMPACT: CGFloat = 86.0;
 const NS_VARIABLE_STATUS_ITEM_LENGTH: CGFloat = -1.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,10 +101,12 @@ struct ToolbarHit {
 }
 
 struct SharedUi {
+    updater: crate::updates::Updater,
     manager: DownloadManager,
     version: Arc<AtomicU64>,
     refresh_queued: Arc<AtomicBool>,
     delegate_addr: Arc<AtomicUsize>,
+    query: RefCell<String>,
     filter: RefCell<FilterTab>,
     cached_snapshot: RefCell<EngineSnapshot>,
     startup_ms: Cell<f64>,
@@ -115,11 +117,17 @@ struct SharedUi {
 impl SharedUi {
     fn new(manager: DownloadManager) -> Arc<Self> {
         let snap = manager.snapshot();
+        let delegate_addr = Arc::new(AtomicUsize::new(0));
+        let refresh_queued = Arc::new(AtomicBool::new(false));
+        let addr = delegate_addr.clone();
+        let queued = refresh_queued.clone();
         Arc::new(Self {
+            updater: crate::updates::Updater::new(move || wake_main_ui(&addr, &queued)),
             manager,
             version: Arc::new(AtomicU64::new(1)),
-            refresh_queued: Arc::new(AtomicBool::new(false)),
-            delegate_addr: Arc::new(AtomicUsize::new(0)),
+            refresh_queued,
+            delegate_addr,
+            query: RefCell::default(),
             filter: RefCell::new(FilterTab::All),
             cached_snapshot: RefCell::new(snap),
             startup_ms: Cell::new(0.0),
@@ -535,16 +543,13 @@ define_class!(
                 &NSColor::secondaryLabelColor(),
             );
 
-            let tabs = [
-                (FilterTab::All, s.nav_all, snap.tasks.len()),
-                (FilterTab::Active, s.nav_active, snap.active_count),
-                (FilterTab::Completed, s.nav_completed, snap.completed_count),
-            ];
+            let query = shared.query.borrow();
+            let tabs = FilterTab::tabs(&snap.tasks, snap.config.language, &query);
             let nav_font = NSFont::systemFontOfSize_weight(13.5, unsafe { NSFontWeightMedium });
             let count_font =
                 NSFont::monospacedDigitSystemFontOfSize_weight(11.5, unsafe { NSFontWeightMedium });
 
-            let mut y = 104.0;
+            let mut y = 128.0;
             for (tab, label, count) in tabs {
                 let rect =
                     CGRect::new(CGPoint::new(12.0, y), CGSize::new(bounds.size.width - 24.0, 34.0));
@@ -574,7 +579,7 @@ define_class!(
                     rect,
                     action: SidebarAction::Tab(tab),
                 });
-                y += 40.0;
+                y += 36.0;
             }
 
             let footer_top = (bounds.size.height - 116.0).max(y + 20.0);
@@ -906,11 +911,11 @@ define_class!(
             let mut x = new_rect.origin.x + new_rect.size.width + 10.0;
             let secondary_bg = NSColor::labelColor().colorWithAlphaComponent(0.055);
             let secondary_border = NSColor::separatorColor();
-            for (label, action) in [
+            for ((label, action), enabled) in [
                 (s.btn_pause_all, ToolbarAction::PauseAll),
                 (s.btn_resume_all, ToolbarAction::ResumeAll),
                 (s.btn_clear_done, ToolbarAction::ClearDone),
-            ] {
+            ].into_iter().zip(batch_actions(&snap.tasks)) {
                 let sz = measure_text(label, &btn_font);
                 let rect = CGRect::new(CGPoint::new(x, btn_y), CGSize::new(sz.width + 22.0, btn_h));
                 draw_rounded_rect(rect, 8.0, Some(&secondary_bg), Some(&secondary_border));
@@ -918,9 +923,11 @@ define_class!(
                     label,
                     CGPoint::new(rect.origin.x + 11.0, btn_y + 6.5),
                     &btn_font,
-                    &NSColor::labelColor(),
+                    &*if enabled { NSColor::labelColor() } else { NSColor::disabledControlTextColor() },
                 );
-                hits.push(ToolbarHit { rect, action });
+                if enabled {
+                    hits.push(ToolbarHit { rect, action });
+                }
                 x += rect.size.width + 8.0;
             }
 
@@ -1096,11 +1103,12 @@ define_class!(
             NSColor::windowBackgroundColor().setFill();
             NSBezierPath::fillRect(bounds);
 
-            let tasks: Vec<&DownloadTask> = snap.tasks.iter().filter(|t| filter.matches(t)).collect();
+            let tasks: Vec<&DownloadTask> = snap.tasks.iter().filter(|t| filter.matches(t, &shared.query.borrow())).collect();
             let mut hits = Vec::new();
             let mut cards = Vec::new();
 
             if tasks.is_empty() {
+                let (title, subtitle) = empty_text(lang, filter != FilterTab::All || !shared.query.borrow().is_empty(), s.empty_subtitle_mac);
                 let title_font =
                     NSFont::systemFontOfSize_weight(15.0, unsafe { NSFontWeightSemibold });
                 let sub_font =
@@ -1112,16 +1120,16 @@ define_class!(
                     44.0,
                     None,
                 );
-                let tsz = measure_text(s.empty_title, &title_font);
+                let tsz = measure_text(title, &title_font);
                 draw_text(
-                    s.empty_title,
+                    title,
                     CGPoint::new((bounds.size.width - tsz.width) / 2.0, cy + 8.0),
                     &title_font,
                     &NSColor::labelColor(),
                 );
-                let ssz = measure_text(s.empty_subtitle_mac, &sub_font);
+                let ssz = measure_text(subtitle, &sub_font);
                 draw_text(
-                    s.empty_subtitle_mac,
+                    subtitle,
                     CGPoint::new((bounds.size.width - ssz.width) / 2.0, cy + 34.0),
                     &sub_font,
                     &NSColor::secondaryLabelColor(),
@@ -1153,13 +1161,8 @@ define_class!(
 
             let mut y = 16.0;
             for task in tasks {
-                let show_segments = task.segments.len() > 1
-                    && matches!(task.status, TaskStatus::Downloading | TaskStatus::Paused);
-                let card_h = if show_segments {
-                    CARD_H_ACTIVE
-                } else {
-                    CARD_H_COMPACT
-                };
+                let layout = card_layout(task);
+                let card_h = CGFloat::from(layout.height);
                 let card_rect =
                     CGRect::new(CGPoint::new(CARD_PAD_X, y), CGSize::new(card_w, card_h));
                 if y + card_h < visible.origin.y || y > visible.origin.y + visible.size.height {
@@ -1219,74 +1222,76 @@ define_class!(
                     &NSColor::labelColor(),
                 );
 
-                let bar_y = y + 39.0;
-                let bar_h = 5.5;
-                let track_rect =
-                    CGRect::new(CGPoint::new(content_x, bar_y), CGSize::new(content_w, bar_h));
-                draw_rounded_rect(track_rect, 2.75, Some(&track_bg), None);
+                if layout.progress {
+                    let bar_y = y + 39.0;
+                    let bar_h = 5.5;
+                    let track_rect =
+                        CGRect::new(CGPoint::new(content_x, bar_y), CGSize::new(content_w, bar_h));
+                    draw_rounded_rect(track_rect, 2.75, Some(&track_bg), None);
 
-                let ratio = task.progress_ratio();
-                if task.is_indeterminate_progress() {
-                    // Only a visible, indeterminate row schedules another frame.
-                    if !self.ivars().frame_pending.replace(true) {
-                        unsafe {
-                            let _: () = msg_send![self, performSelector: sel!(onProgressFrame:),
-                                withObject: Option::<&AnyObject>::None, afterDelay: 1.0_f64 / 30.0];
-                        }
-                    }
-                    let elapsed = self.ivars().animation_start.elapsed().as_millis();
-                    let (offset, length) = progress_sweep(elapsed, content_w);
-                    let fill_rect = CGRect::new(
-                        CGPoint::new(content_x + offset, bar_y), CGSize::new(length, bar_h),
-                    );
-                    draw_rounded_rect(fill_rect, 2.75, Some(&accent), None);
-                } else {
-                    let fill_w = (content_w * ratio).max(if ratio > 0.0 { 4.0 } else { 0.0 });
-                    if fill_w > 0.0 {
-                        let fill_col = match task.status {
-                            TaskStatus::Completed => NSColor::systemGreenColor(),
-                            TaskStatus::Paused => NSColor::systemOrangeColor(),
-                            TaskStatus::Failed(_) => NSColor::systemRedColor(),
-                            _ => accent_blue(),
-                        };
-                        let fill_rect =
-                            CGRect::new(CGPoint::new(content_x, bar_y), CGSize::new(fill_w, bar_h));
-                        draw_rounded_rect(fill_rect, 2.75, Some(&fill_col), None);
-                    }
-                }
-
-                if show_segments {
-                    if let Some(total) = task.total_size.filter(|&v| v > 0) {
-                        let seg_y = bar_y + 10.0;
-                        let seg_h = 4.0;
-                        let seg_bg = CGRect::new(
-                            CGPoint::new(content_x, seg_y),
-                            CGSize::new(content_w, seg_h),
-                        );
-                        draw_rounded_rect(seg_bg, 2.0, Some(&track_bg), None);
-
-                        let active_col =
-                            NSColor::colorWithSRGBRed_green_blue_alpha(0.16, 0.72, 0.98, 0.95);
-                        let done_col =
-                            NSColor::colorWithSRGBRed_green_blue_alpha(0.10, 0.50, 0.96, 0.65);
-
-                        for seg in &task.segments {
-                            if seg.downloaded == 0 {
-                                continue;
+                    let ratio = task.progress_ratio();
+                    if task.is_indeterminate_progress() {
+                        // Only a visible, indeterminate row schedules another frame.
+                        if !self.ivars().frame_pending.replace(true) {
+                            unsafe {
+                                let _: () = msg_send![self, performSelector: sel!(onProgressFrame:),
+                                    withObject: Option::<&AnyObject>::None, afterDelay: 1.0_f64 / 30.0];
                             }
-                            let sx = content_x + (seg.start as f64 / total as f64) * content_w;
-                            let sw = ((seg.downloaded as f64 / total as f64) * content_w).max(1.5);
-                            let col = if seg.active { &active_col } else { &done_col };
-                            let sr = CGRect::new(
-                                CGPoint::new(sx, seg_y),
-                                CGSize::new(sw.min(content_right - sx), seg_h),
+                        }
+                        let elapsed = self.ivars().animation_start.elapsed().as_millis();
+                        let (offset, length) = progress_sweep(elapsed, content_w);
+                        let fill_rect = CGRect::new(
+                            CGPoint::new(content_x + offset, bar_y), CGSize::new(length, bar_h),
+                        );
+                        draw_rounded_rect(fill_rect, 2.75, Some(&accent), None);
+                    } else {
+                        let fill_w = (content_w * ratio).max(if ratio > 0.0 { 4.0 } else { 0.0 });
+                        if fill_w > 0.0 {
+                            let fill_col = match task.status {
+                                TaskStatus::Completed => NSColor::systemGreenColor(),
+                                TaskStatus::Paused => NSColor::systemOrangeColor(),
+                                TaskStatus::Failed(_) => NSColor::systemRedColor(),
+                                _ => accent_blue(),
+                            };
+                            let fill_rect =
+                                CGRect::new(CGPoint::new(content_x, bar_y), CGSize::new(fill_w, bar_h));
+                            draw_rounded_rect(fill_rect, 2.75, Some(&fill_col), None);
+                        }
+                    }
+
+                    if layout.segments {
+                        if let Some(total) = task.total_size.filter(|&v| v > 0) {
+                            let seg_y = bar_y + 10.0;
+                            let seg_h = 4.0;
+                            let seg_bg = CGRect::new(
+                                CGPoint::new(content_x, seg_y),
+                                CGSize::new(content_w, seg_h),
                             );
-                            draw_rounded_rect(sr, 1.5, Some(col), None);
+                            draw_rounded_rect(seg_bg, 2.0, Some(&track_bg), None);
+
+                            let active_col =
+                                NSColor::colorWithSRGBRed_green_blue_alpha(0.16, 0.72, 0.98, 0.95);
+                            let done_col =
+                                NSColor::colorWithSRGBRed_green_blue_alpha(0.10, 0.50, 0.96, 0.65);
+
+                            for seg in &task.segments {
+                                if seg.downloaded == 0 {
+                                    continue;
+                                }
+                                let sx = content_x + (seg.start as f64 / total as f64) * content_w;
+                                let sw = ((seg.downloaded as f64 / total as f64) * content_w).max(1.5);
+                                let col = if seg.active { &active_col } else { &done_col };
+                                let sr = CGRect::new(
+                                    CGPoint::new(sx, seg_y),
+                                    CGSize::new(sw.min(content_right - sx), seg_h),
+                                );
+                                draw_rounded_rect(sr, 1.5, Some(col), None);
+                            }
                         }
                     }
                 }
 
-                let meta_y = if show_segments { y + 66.0 } else { y + 54.0 };
+                let meta_y = y + CGFloat::from(layout.meta_y);
                 let meta_str = format_task_meta(task, lang, 52);
 
                 let actions: Vec<(&str, CardAction)> = match task.status {
@@ -1581,14 +1586,12 @@ impl TaskListView {
         let snap = shared.cached_snapshot.borrow();
         let filter = *shared.filter.borrow();
         let mut h: CGFloat = 32.0;
-        for t in snap.tasks.iter().filter(|t| filter.matches(t)) {
-            let show_seg = t.segments.len() > 1
-                && matches!(t.status, TaskStatus::Downloading | TaskStatus::Paused);
-            h += if show_seg {
-                CARD_H_ACTIVE
-            } else {
-                CARD_H_COMPACT
-            } + CARD_GAP_Y;
+        for t in snap
+            .tasks
+            .iter()
+            .filter(|t| filter.matches(t, &shared.query.borrow()))
+        {
+            h += CGFloat::from(card_layout(t).height) + CARD_GAP_Y;
         }
         h.max(min_h)
     }
@@ -1613,8 +1616,10 @@ struct AppDelegateIvars {
     scroll: OnceCell<Retained<NSScrollView>>,
     task_list: OnceCell<Retained<TaskListView>>,
     add_panel: RefCell<Option<AddModalHandles>>,
+    search: OnceCell<Retained<NSSearchField>>,
     settings_panel: RefCell<Option<SettingsModalHandles>>,
     about_panel: RefCell<Option<Retained<NSPanel>>>,
+    update_button: RefCell<Option<Retained<NSButton>>>,
     ext_panel: RefCell<Option<ExtGuideHandles>>,
 }
 
@@ -1626,11 +1631,65 @@ struct ExtGuideHandles {
 
 struct AddModalHandles {
     panel: Retained<NSPanel>,
-    url_field: Retained<NSTextField>,
-    headers_field: Retained<NSTextField>,
+    top: Retained<NSView>,
+    advanced: Retained<NSView>,
+    toggle: Retained<NSButton>,
+    summary: Retained<NSTextField>,
+    start: Retained<NSButton>,
+    url_field: Retained<NSTextView>,
+    headers_field: Retained<NSTextView>,
     dir_field: Retained<NSTextField>,
+    name_label: Retained<NSTextField>,
     name_field: Retained<NSTextField>,
     threads_field: Retained<NSTextField>,
+    thread_label: Retained<NSTextField>,
+    lang: Language,
+}
+
+impl AddModalHandles {
+    fn refresh(&self) {
+        let preview = Batch::parse(&self.url_field.string().to_string(), self.lang).preview;
+        self.summary
+            .setStringValue(&ns_str(&preview.hint(self.lang)));
+        let color = if preview.invalid > 0 {
+            NSColor::systemOrangeColor()
+        } else {
+            NSColor::secondaryLabelColor()
+        };
+        self.summary.setTextColor(Some(&color));
+        self.start.setTitle(&ns_str(&preview.button(self.lang)));
+        self.start.setEnabled(preview.valid > 0);
+        self.name_label.setHidden(preview.batch());
+        self.name_field.setHidden(preview.batch());
+        let x = if preview.batch() { 0.0 } else { 362.0 };
+        self.threads_field.setFrameOrigin(CGPoint::new(x, 96.0));
+        self.thread_label.setFrameOrigin(CGPoint::new(x, 124.0));
+    }
+
+    fn expand(&self, expanded: bool) {
+        if expanded != self.advanced.isHidden() {
+            return;
+        }
+        let extra = self.advanced.frame().size.height;
+        let delta = if expanded { extra } else { -extra };
+        let mut frame = self.panel.frame();
+        frame.origin.y -= delta;
+        frame.size.height += delta;
+        if !expanded {
+            self.panel.makeFirstResponder(Some(&self.url_field));
+        }
+        self.panel.setFrame_display(frame, true);
+        self.top.setFrameOrigin(CGPoint::new(
+            22.0,
+            60.0 + if expanded { extra } else { 0.0 },
+        ));
+        self.advanced.setHidden(!expanded);
+        let title = localized(self.lang, "高级选项", "Advanced options");
+        self.toggle.setTitle(&ns_str(&format!(
+            "{} {title}",
+            if expanded { "▾" } else { "▸" }
+        )));
+    }
 }
 
 struct SettingsModalHandles {
@@ -1640,7 +1699,7 @@ struct SettingsModalHandles {
     concurrent_field: Retained<NSTextField>,
     speed_field: Retained<NSTextField>,
     proxy_field: Retained<NSTextField>,
-    hf_token_field: Retained<NSTextField>,
+    hf_token_field: Retained<NSSecureTextField>,
     hf_cap_field: Retained<NSTextField>,
     media_status_label: Retained<NSTextField>,
     media_tools_btn: Retained<NSButton>,
@@ -1674,8 +1733,10 @@ impl Default for AppDelegateIvars {
             scroll: OnceCell::new(),
             task_list: OnceCell::new(),
             add_panel: RefCell::new(None),
+            search: OnceCell::new(),
             settings_panel: RefCell::new(None),
             about_panel: RefCell::new(None),
+            update_button: RefCell::new(None),
             ext_panel: RefCell::new(None),
         }
     }
@@ -1689,6 +1750,17 @@ define_class!(
     struct AppDelegate;
 
     unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSTextViewDelegate for AppDelegate {}
+
+    unsafe impl NSTextDelegate for AppDelegate {
+        #[unsafe(method(textDidChange:))]
+        fn text_did_change(&self, _note: &NSNotification) {
+            if let Some(h) = self.ivars().add_panel.borrow().as_ref() {
+                h.refresh();
+            }
+        }
+    }
 
     unsafe impl NSApplicationDelegate for AppDelegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
@@ -1708,6 +1780,7 @@ define_class!(
                 (self.ivars().start_instant.get(), self.ivars().shared.get())
             {
                 shared.startup_ms.set(t0.elapsed().as_secs_f64() * 1000.0);
+                shared.updater.check(&shared.manager, false);
                 shared.bump();
             }
             self.on_engine_wake(sel!(onEngineWake:), None);
@@ -1793,6 +1866,19 @@ define_class!(
                 return;
             };
             shared.refresh_queued.store(false, Ordering::Release);
+            if shared.updater.drain(&shared.manager, |message, ask| {
+                let lang = shared.manager.config().language;
+                let alert = NSAlert::new(MainThreadMarker::from(self));
+                alert.setMessageText(&ns_str(localized(lang, "BoltDL 软件更新", "BoltDL Update")));
+                alert.setInformativeText(&ns_str(message));
+                if ask {
+                    alert.addButtonWithTitle(&ns_str(localized(lang, "下载并校验", "Download and verify")));
+                    alert.addButtonWithTitle(&ns_str(localized(lang, "稍后", "Later")));
+                }
+                alert.runModal() == NSAlertFirstButtonReturn
+            }) {
+                self.refresh_update_button(shared);
+            }
             crate::picker::drain(&shared.manager, |request, zh| {
                 self.show_main_window();
                 picker::show(MainThreadMarker::from(self), request, zh)
@@ -1834,6 +1920,27 @@ define_class!(
             self.trigger_quick_paste(mtm);
         }
 
+        #[unsafe(method(onFindTask:))]
+        fn on_find_task(&self, _sender: Option<&AnyObject>) {
+            if let (Some(window), Some(search)) = (self.ivars().window.get(), self.ivars().search.get()) {
+                if window.isKeyWindow() {
+                    window.makeFirstResponder(Some(search));
+                    unsafe { search.selectText(None) };
+                }
+            }
+        }
+
+        #[unsafe(method(onSearch:))]
+        fn on_search(&self, sender: &NSSearchField) {
+            if let Some(shared) = self.ivars().shared.get() {
+                *shared.query.borrow_mut() = sender.stringValue().to_string().trim().to_lowercase();
+                self.redraw_all();
+                if let Some(list) = self.ivars().task_list.get() {
+                    list.scrollPoint(CGPoint::new(0.0, 0.0));
+                }
+            }
+        }
+
         #[unsafe(method(onOpenSettings:))]
         fn on_open_settings(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
@@ -1855,7 +1962,10 @@ define_class!(
 
         #[unsafe(method(onAboutCheckUpdates:))]
         fn on_about_check_updates(&self, _sender: Option<&AnyObject>) {
-            open_url(GITHUB_RELEASES_URL);
+            if let Some(shared) = self.ivars().shared.get() {
+                shared.updater.check(&shared.manager, true);
+                self.refresh_update_button(shared);
+            }
         }
 
         #[unsafe(method(onOpenExtGuide:))]
@@ -1972,6 +2082,9 @@ define_class!(
         fn on_toggle_language(&self, _sender: Option<&AnyObject>) {
             if let Some(shared) = self.ivars().shared.get() {
                 shared.manager.toggle_language();
+                if let Some(search) = self.ivars().search.get() {
+                    search.setPlaceholderString(Some(&ns_str(search_hint(shared.manager.config().language))));
+                }
                 shared.bump();
                 self.redraw_all();
             }
@@ -2184,7 +2297,8 @@ define_class!(
             let mtm = MainThreadMarker::from(self);
             if let Some(path) = pick_torrent_file(mtm) {
                 if let Some(h) = self.ivars().add_panel.borrow().as_ref() {
-                    h.url_field.setStringValue(&ns_str(&path.to_string_lossy()));
+                    h.url_field.setString(&ns_str(&path.to_string_lossy()));
+                    h.refresh();
                 }
             }
         }
@@ -2199,52 +2313,48 @@ define_class!(
             }
         }
 
+        #[unsafe(method(onAddAdvanced:))]
+        fn on_add_advanced(&self, _sender: Option<&AnyObject>) {
+            if let Some(h) = self.ivars().add_panel.borrow().as_ref() {
+                h.expand(h.advanced.isHidden());
+            }
+        }
+
         #[unsafe(method(onAddConfirm:))]
         fn on_add_confirm(&self, _sender: Option<&AnyObject>) {
-            let maybe_data = self.ivars().add_panel.borrow().as_ref().map(|h| {
-                let url = h.url_field.stringValue().to_string();
-                let headers_raw = h.headers_field.stringValue().to_string();
-                let dir = h.dir_field.stringValue().to_string();
-                let name = h.name_field.stringValue().to_string();
-                let threads = h
-                    .threads_field
-                    .stringValue()
-                    .to_string()
-                    .trim()
-                    .parse::<usize>()
-                    .ok();
-                (url, headers_raw, dir, name, threads)
-            });
-
-            if let (Some((url, headers_raw, dir, name, threads)), Some(shared)) =
-                (maybe_data, self.ivars().shared.get())
-            {
-                let save_dir = if dir.trim().is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(dir.trim()))
-                };
-                let custom_name = if name.trim().is_empty() {
-                    None
-                } else {
-                    Some(name.trim().to_string())
-                };
-                let extra_headers = parse_header_lines(&headers_raw);
-                let results = shared
-                    .manager
-                    .add_batch_with_headers(&url, &extra_headers, save_dir, custom_name, threads);
-                if results.iter().any(|r| r.is_ok()) {
+            let Some(shared) = self.ivars().shared.get() else { return };
+            let result = {
+                let handles = self.ivars().add_panel.borrow();
+                let Some(h) = handles.as_ref() else { return };
+                let threads = h.threads_field.stringValue().to_string();
+                let batch = Batch::parse(&h.url_field.string().to_string(), h.lang);
+                let multiple = batch.preview.batch();
+                let result = batch.submit(h.lang, &h.dir_field.stringValue().to_string(),
+                    &h.name_field.stringValue().to_string(), &threads,
+                    &h.headers_field.string().to_string(), |req| shared.manager.add_download(req).is_ok());
+                if let Err(err) = &result {
+                    if !matches!(threads.trim().parse::<usize>(), Ok(1..=32)) {
+                        h.expand(true);
+                    } else {
+                        h.url_field.setString(&ns_str(&err.remaining));
+                        if multiple { h.name_field.setStringValue(&ns_str("")); }
+                        h.refresh();
+                    }
+                }
+                result
+            };
+            shared.bump();
+            self.redraw_all();
+            match result {
+                Ok(()) => {
                     if let Some(h) = self.ivars().add_panel.borrow_mut().take() {
                         h.panel.close();
                     }
-                    shared.bump();
-                    self.redraw_all();
-                } else {
-                    let mtm = MainThreadMarker::from(self);
-                    let s = tr(shared.manager.config().language);
-                    let alert = NSAlert::new(mtm);
+                }
+                Err(err) => {
+                    let alert = NSAlert::new(MainThreadMarker::from(self));
                     alert.setAlertStyle(NSAlertStyle::Warning);
-                    alert.setMessageText(&ns_str(s.msg_invalid_url));
+                    alert.setMessageText(&ns_str(&err.message));
                     alert.runModal();
                 }
             }
@@ -2328,25 +2438,28 @@ define_class!(
 
         #[unsafe(method(onSettingsSave:))]
         fn on_settings_save(&self, _sender: Option<&AnyObject>) {
-            if let (Some(h), Some(shared)) = (
-                self.ivars().settings_panel.borrow_mut().take(),
-                self.ivars().shared.get(),
-            ) {
+            let handles = self.ivars().settings_panel.borrow_mut().take();
+            if let (Some(h), Some(shared)) = (handles, self.ivars().shared.get()) {
                 let mut cfg = shared.manager.config();
-                let dir_str = h.dir_field.stringValue().to_string();
-                if !dir_str.trim().is_empty() {
-                    cfg.default_dir = PathBuf::from(dir_str.trim());
-                }
-                if let Ok(t) = h.threads_field.stringValue().to_string().trim().parse::<usize>() {
-                    cfg.default_connections = t.clamp(1, 32);
-                }
-                if let Ok(c) =
-                    h.concurrent_field.stringValue().to_string().trim().parse::<usize>()
-                {
-                    cfg.max_concurrent_tasks = c.clamp(1, 16);
-                }
-                if let Ok(kb) = h.speed_field.stringValue().to_string().trim().parse::<u64>() {
-                    cfg.speed_limit_bps = kb.saturating_mul(1024);
+                let lang = cfg.language;
+                let report = |message: &str| {
+                    let alert = NSAlert::new(MainThreadMarker::from(self));
+                    alert.setMessageText(&ns_str(tr(lang).modal_settings_title));
+                    alert.setInformativeText(&ns_str(message));
+                    alert.runModal();
+                };
+                let fields = DownloadSettings {
+                    dir: &h.dir_field.stringValue().to_string(),
+                    threads: &h.threads_field.stringValue().to_string(),
+                    concurrent: &h.concurrent_field.stringValue().to_string(),
+                    speed: &h.speed_field.stringValue().to_string(),
+                    port: &h.bridge_port_field.stringValue().to_string(),
+                    hf_cap: &h.hf_cap_field.stringValue().to_string(),
+                };
+                if let Err(message) = fields.apply(&mut cfg) {
+                    *self.ivars().settings_panel.borrow_mut() = Some(h);
+                    report(message);
+                    return;
                 }
                 let proxy = h.proxy_field.stringValue().to_string();
                 cfg.proxy_url = if proxy.trim().is_empty() {
@@ -2360,15 +2473,7 @@ define_class!(
                 } else {
                     Some(hf_tok.trim().to_string())
                 };
-                if let Ok(cap) = h.hf_cap_field.stringValue().to_string().trim().parse::<usize>() {
-                    cfg.hf_anon_max_connections = cap.min(32);
-                }
                 cfg.browser_bridge_enabled = h.bridge_enable_btn.state() == NSControlStateValueOn;
-                if let Ok(p) = h.bridge_port_field.stringValue().to_string().trim().parse::<u16>() {
-                    if p >= 1024 {
-                        cfg.browser_bridge_port = p;
-                    }
-                }
                 cfg.theme = if h.theme_light_btn.state() == NSControlStateValueOn {
                     ThemeMode::Light
                 } else if h.theme_dark_btn.state() == NSControlStateValueOn {
@@ -2383,7 +2488,15 @@ define_class!(
                     Language::ZhCn
                 };
                 let applied_theme = cfg.theme;
-                let _ = shared.manager.update_config(cfg);
+                let language = cfg.language;
+                if shared.manager.update_config(cfg).is_err() {
+                    *self.ivars().settings_panel.borrow_mut() = Some(h);
+                    report(localized(lang, "保存失败，请检查代理地址和配置文件权限。", "Cannot save. Check the proxy address and config file permissions."));
+                    return;
+                }
+                if let Some(search) = self.ivars().search.get() {
+                    search.setPlaceholderString(Some(&ns_str(search_hint(language))));
+                }
                 h.panel.close();
                 let mtm = MainThreadMarker::from(self);
                 apply_app_theme(mtm, applied_theme);
@@ -2652,6 +2765,14 @@ impl AppDelegate {
         main_menu.addItem(&edit_item);
         let edit_menu = NSMenu::initWithTitle(mtm.alloc(), &ns_str("Edit"));
         unsafe {
+            let find = NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &ns_str("Find Task / 搜索任务"),
+                Some(sel!(onFindTask:)),
+                &ns_str("f"),
+            );
+            find.setTarget(Some(self));
+            edit_menu.addItem(&find);
             for (title, action, key) in [
                 ("Cut", sel!(cut:), "x"),
                 ("Copy", sel!(copy:), "c"),
@@ -2694,7 +2815,7 @@ impl AppDelegate {
         window.setTitlebarAppearsTransparent(true);
         window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         window.setMovableByWindowBackground(true);
-        window.setMinSize(CGSize::new(720.0, 440.0));
+        window.setMinSize(CGSize::new(720.0, 490.0));
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
         window.center();
 
@@ -2731,6 +2852,21 @@ impl AppDelegate {
             on_about,
             on_refresh_1,
         );
+        let search = NSSearchField::initWithFrame(
+            mtm.alloc(),
+            CGRect::new(
+                CGPoint::new(12.0, 92.0),
+                CGSize::new(SIDEBAR_W - 24.0, 25.0),
+            ),
+        );
+        search.setPlaceholderString(Some(&ns_str(search_hint(shared.manager.config().language))));
+        search.setSendsSearchStringImmediately(true);
+        unsafe {
+            search.setTarget(Some(self));
+            search.setAction(Some(sel!(onSearch:)));
+        }
+        sidebar.addSubview(&search);
+        let _ = self.ivars().search.set(search);
         sidebar_effect.addSubview(&sidebar);
         content.addSubview(&sidebar_effect);
 
@@ -2803,6 +2939,7 @@ impl AppDelegate {
         app.activateIgnoringOtherApps(true);
         if let Some(w) = self.ivars().window.get() {
             w.makeKeyAndOrderFront(None);
+            w.makeFirstResponder(None);
         }
     }
 
@@ -2944,163 +3081,150 @@ impl AppDelegate {
         let initial_url =
             prefill_url.or_else(|| read_pasteboard_download(&NSPasteboard::generalPasteboard()));
 
-        let panel_w = 500.0;
-        let panel_h = 374.0;
-        let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
+        let lang = cfg.language;
+        let rect = |x, y, w, h| CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(panel_w, panel_h)),
-            style,
+            rect(0.0, 0.0, 550.0, 336.0),
+            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
             NSBackingStoreType::Buffered,
             false,
         );
         panel.setTitle(&ns_str(s.modal_new_title));
         panel.setFloatingPanel(true);
         panel.center();
-
         let content = panel.contentView().unwrap();
-        let add_label = |text: &str, y: CGFloat| {
+        let top = NSView::initWithFrame(mtm.alloc(), rect(22.0, 60.0, 506.0, 276.0));
+        let advanced = NSView::initWithFrame(mtm.alloc(), rect(22.0, 60.0, 506.0, 148.0));
+        advanced.setHidden(true);
+        content.addSubview(&top);
+        content.addSubview(&advanced);
+
+        let label = |parent: &NSView, text: &str, frame| {
             let lbl = NSTextField::labelWithString(&ns_str(text), mtm);
-            lbl.setFrame(CGRect::new(
-                CGPoint::new(20.0, y),
-                CGSize::new(panel_w - 40.0, 18.0),
-            ));
-            lbl.setFont(Some(&NSFont::systemFontOfSize_weight(
-                12.0,
-                unsafe { NSFontWeightMedium },
-            )));
+            lbl.setFrame(frame);
+            lbl.setFont(Some(&NSFont::systemFontOfSize_weight(12.0, unsafe {
+                NSFontWeightMedium
+            })));
             lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
-            content.addSubview(&lbl);
+            parent.addSubview(&lbl);
+            lbl
+        };
+        let button = |parent: &NSView, text: &str, action, frame| {
+            let btn = unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &ns_str(text),
+                    Some(self),
+                    Some(action),
+                    mtm,
+                )
+            };
+            btn.setFrame(frame);
+            btn.setBezelStyle(NSBezelStyle::Push);
+            parent.addSubview(&btn);
+            btn
+        };
+        let editor = |parent: &NSView, frame| {
+            let scroll = NSTextView::scrollableTextView(mtm);
+            scroll.setFrame(frame);
+            scroll.setBorderType(NSBorderType::BezelBorder);
+            scroll.setAutohidesScrollers(true);
+            let text = scroll
+                .documentView()
+                .unwrap()
+                .downcast::<NSTextView>()
+                .unwrap();
+            text.setRichText(false);
+            text.setAutomaticQuoteSubstitutionEnabled(false);
+            text.setAutomaticDashSubstitutionEnabled(false);
+            text.setAutomaticTextReplacementEnabled(false);
+            text.setAutomaticSpellingCorrectionEnabled(false);
+            text.setTextContainerInset(CGSize::new(4.0, 6.0));
+            text.setFont(Some(&NSFont::systemFontOfSize(13.0)));
+            parent.addSubview(&scroll);
+            text
         };
 
-        // Standard NSView uses bottom-up coordinates.
-        add_label(s.label_url, 336.0);
-        let url_field = NSTextField::initWithFrame(
-            mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 280.0), CGSize::new(panel_w - 40.0, 50.0)),
+        label(
+            &top,
+            localized(lang, "下载链接", "Download links"),
+            rect(0.0, 240.0, 320.0, 18.0),
         );
-        url_field.setPlaceholderString(Some(&ns_str(s.placeholder_url)));
+        button(
+            &top,
+            s.btn_open_torrent,
+            sel!(onAddPickTorrent:),
+            rect(370.0, 235.0, 136.0, 30.0),
+        );
+        let url_field = editor(&top, rect(0.0, 136.0, 506.0, 94.0));
         if let Some(u) = initial_url {
-            url_field.setStringValue(&ns_str(&u));
+            url_field.setString(&ns_str(&u));
         }
-        content.addSubview(&url_field);
-
-        add_label(s.label_headers, 252.0);
-        let headers_field = NSTextField::initWithFrame(
-            mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 206.0), CGSize::new(panel_w - 40.0, 40.0)),
-        );
-        headers_field.setPlaceholderString(Some(&ns_str(s.placeholder_headers)));
-        content.addSubview(&headers_field);
-
-        add_label(s.label_save_dir, 178.0);
-        let dir_field = NSTextField::initWithFrame(
-            mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 148.0), CGSize::new(panel_w - 130.0, 24.0)),
-        );
+        url_field.setDelegate(Some(ProtocolObject::from_ref(self)));
+        let summary = label(&top, "", rect(0.0, 111.0, 506.0, 19.0));
+        label(&top, s.label_save_dir, rect(0.0, 82.0, 506.0, 18.0));
+        let dir_field = NSTextField::initWithFrame(mtm.alloc(), rect(0.0, 52.0, 412.0, 24.0));
         dir_field.setStringValue(&ns_str(&cfg.default_dir.to_string_lossy()));
-        content.addSubview(&dir_field);
-
-        let browse_btn = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &ns_str(s.btn_browse),
-                Some(self),
-                Some(sel!(onAddBrowseDir:)),
-                mtm,
-            )
-        };
-        browse_btn.setFrame(CGRect::new(
-            CGPoint::new(panel_w - 102.0, 144.0),
-            CGSize::new(82.0, 32.0),
-        ));
-        browse_btn.setBezelStyle(NSBezelStyle::Push);
-        content.addSubview(&browse_btn);
-
-        add_label(s.label_filename, 118.0);
-        let name_field = NSTextField::initWithFrame(
-            mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 88.0), CGSize::new(306.0, 24.0)),
+        top.addSubview(&dir_field);
+        button(
+            &top,
+            s.btn_browse,
+            sel!(onAddBrowseDir:),
+            rect(420.0, 48.0, 86.0, 32.0),
         );
+        let toggle = button(
+            &top,
+            localized(lang, "▸ 高级选项", "▸ Advanced options"),
+            sel!(onAddAdvanced:),
+            rect(0.0, 6.0, 156.0, 32.0),
+        );
+        toggle.setBordered(false);
+        toggle.setAlignment(NSTextAlignment::Left);
+        let name_label = label(&advanced, s.label_filename, rect(0.0, 124.0, 340.0, 18.0));
+        let name_field = NSTextField::initWithFrame(mtm.alloc(), rect(0.0, 96.0, 344.0, 24.0));
         name_field.setPlaceholderString(Some(&ns_str(s.placeholder_filename)));
-        content.addSubview(&name_field);
-
-        let th_lbl = NSTextField::labelWithString(&ns_str(s.label_threads), mtm);
-        th_lbl.setFrame(CGRect::new(
-            CGPoint::new(340.0, 118.0),
-            CGSize::new(140.0, 18.0),
-        ));
-        th_lbl.setFont(Some(&NSFont::systemFontOfSize_weight(
-            12.0,
-            unsafe { NSFontWeightMedium },
-        )));
-        th_lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        content.addSubview(&th_lbl);
-
-        let threads_field = NSTextField::initWithFrame(
-            mtm.alloc(),
-            CGRect::new(CGPoint::new(340.0, 88.0), CGSize::new(140.0, 24.0)),
-        );
+        advanced.addSubview(&name_field);
+        let thread_label = label(&advanced, s.label_threads, rect(362.0, 124.0, 144.0, 18.0));
+        let threads_field = NSTextField::initWithFrame(mtm.alloc(), rect(362.0, 96.0, 144.0, 24.0));
         threads_field.setStringValue(&ns_str(&cfg.default_connections.to_string()));
-        content.addSubview(&threads_field);
+        advanced.addSubview(&threads_field);
+        label(&advanced, s.label_headers, rect(0.0, 68.0, 506.0, 18.0));
+        let headers_field = editor(&advanced, rect(0.0, 4.0, 506.0, 60.0));
 
-        let torrent_btn = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &ns_str(s.btn_open_torrent),
-                Some(self),
-                Some(sel!(onAddPickTorrent:)),
-                mtm,
-            )
-        };
-        torrent_btn.setFrame(CGRect::new(
-            CGPoint::new(20.0, 20.0),
-            CGSize::new(124.0, 32.0),
-        ));
-        torrent_btn.setBezelStyle(NSBezelStyle::Push);
-        content.addSubview(&torrent_btn);
-
-        let cancel_btn = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &ns_str(s.btn_close),
-                Some(self),
-                Some(sel!(onAddCancel:)),
-                mtm,
-            )
-        };
-        cancel_btn.setFrame(CGRect::new(
-            CGPoint::new(panel_w - 208.0, 20.0),
-            CGSize::new(88.0, 32.0),
-        ));
-        cancel_btn.setBezelStyle(NSBezelStyle::Push);
-        cancel_btn.setKeyEquivalent(&ns_str("\x1b"));
-        content.addSubview(&cancel_btn);
-
-        let start_btn = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &ns_str(s.btn_start),
-                Some(self),
-                Some(sel!(onAddConfirm:)),
-                mtm,
-            )
-        };
-        start_btn.setFrame(CGRect::new(
-            CGPoint::new(panel_w - 114.0, 20.0),
-            CGSize::new(94.0, 32.0),
-        ));
-        start_btn.setBezelStyle(NSBezelStyle::Push);
-        start_btn.setKeyEquivalent(&ns_str("\r"));
-        content.addSubview(&start_btn);
-
-        panel.makeKeyAndOrderFront(None);
-        panel.makeFirstResponder(Some(&url_field));
-
-        *self.ivars().add_panel.borrow_mut() = Some(AddModalHandles {
+        let cancel = button(
+            &content,
+            s.btn_close,
+            sel!(onAddCancel:),
+            rect(270.0, 16.0, 86.0, 32.0),
+        );
+        cancel.setKeyEquivalent(&ns_str("\x1b"));
+        let start = button(
+            &content,
+            s.btn_start,
+            sel!(onAddConfirm:),
+            rect(364.0, 16.0, 164.0, 32.0),
+        );
+        start.setKeyEquivalent(&ns_str("\r"));
+        let handles = AddModalHandles {
             panel,
+            top,
+            advanced,
+            toggle,
+            summary,
+            start,
             url_field,
             headers_field,
             dir_field,
+            name_label,
             name_field,
+            thread_label,
             threads_field,
-        });
+            lang,
+        };
+        handles.refresh();
+        handles.panel.makeKeyAndOrderFront(None);
+        handles.panel.makeFirstResponder(Some(&handles.url_field));
+        *self.ivars().add_panel.borrow_mut() = Some(handles);
     }
 
     fn open_settings_modal(&self, mtm: MainThreadMarker) {
@@ -3111,8 +3235,8 @@ impl AppDelegate {
         let cfg = shared.manager.config();
         let s = tr(cfg.language);
 
-        let panel_w = 460.0;
-        let panel_h = 678.0;
+        let panel_w = 520.0;
+        let panel_h = 422.0;
         let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
@@ -3126,7 +3250,27 @@ impl AppDelegate {
         panel.center();
 
         let content = panel.contentView().unwrap();
-        let add_label = |text: &str, x: CGFloat, y: CGFloat, w: CGFloat| {
+        let tabs = NSTabView::initWithFrame(
+            mtm.alloc(),
+            CGRect::new(
+                CGPoint::new(12.0, 60.0),
+                CGSize::new(panel_w - 24.0, panel_h - 74.0),
+            ),
+        );
+        content.addSubview(&tabs);
+        let page = |title: &str| {
+            let item = NSTabViewItem::init(mtm.alloc());
+            item.setLabel(&ns_str(title));
+            let view = NSView::initWithFrame(mtm.alloc(), tabs.contentRect());
+            item.setView(Some(&view));
+            tabs.addTabViewItem(&item);
+            view
+        };
+        let lang = cfg.language;
+        let download = page(localized(lang, "下载与网络", "Downloads & Network"));
+        let tools = page(localized(lang, "工具与扩展", "Tools & Extensions"));
+        let general = page(localized(lang, "外观与行为", "Appearance & Behavior"));
+        let add_label = |parent: &NSView, text: &str, x: CGFloat, y: CGFloat, w: CGFloat| {
             let lbl = NSTextField::labelWithString(&ns_str(text), mtm);
             lbl.setFrame(CGRect::new(CGPoint::new(x, y), CGSize::new(w, 18.0)));
             lbl.setFont(Some(&NSFont::systemFontOfSize_weight(
@@ -3134,16 +3278,17 @@ impl AppDelegate {
                 unsafe { NSFontWeightMedium },
             )));
             lbl.setTextColor(Some(&NSColor::secondaryLabelColor()));
-            content.addSubview(&lbl);
+            parent.addSubview(&lbl);
         };
 
-        add_label(s.label_save_dir, 20.0, 638.0, panel_w - 40.0);
+        let page_w = tabs.contentRect().size.width;
+        add_label(&download, s.label_save_dir, 20.0, 248.0, page_w - 40.0);
         let dir_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 608.0), CGSize::new(panel_w - 130.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 218.0), CGSize::new(page_w - 130.0, 24.0)),
         );
         dir_field.setStringValue(&ns_str(&cfg.default_dir.to_string_lossy()));
-        content.addSubview(&dir_field);
+        download.addSubview(&dir_field);
 
         let browse_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -3154,67 +3299,67 @@ impl AppDelegate {
             )
         };
         browse_btn.setFrame(CGRect::new(
-            CGPoint::new(panel_w - 102.0, 604.0),
+            CGPoint::new(page_w - 102.0, 214.0),
             CGSize::new(82.0, 32.0),
         ));
         browse_btn.setBezelStyle(NSBezelStyle::Push);
-        content.addSubview(&browse_btn);
+        download.addSubview(&browse_btn);
 
-        add_label(s.label_threads, 20.0, 576.0, 200.0);
+        add_label(&download, s.label_threads, 20.0, 186.0, 200.0);
         let threads_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 546.0), CGSize::new(195.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 156.0), CGSize::new(208.0, 24.0)),
         );
         threads_field.setStringValue(&ns_str(&cfg.default_connections.to_string()));
-        content.addSubview(&threads_field);
+        download.addSubview(&threads_field);
 
-        add_label(s.label_max_concurrent, 235.0, 576.0, 205.0);
+        add_label(&download, s.label_max_concurrent, 245.0, 186.0, 212.0);
         let concurrent_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(235.0, 546.0), CGSize::new(205.0, 24.0)),
+            CGRect::new(CGPoint::new(245.0, 156.0), CGSize::new(212.0, 24.0)),
         );
         concurrent_field.setStringValue(&ns_str(&cfg.max_concurrent_tasks.to_string()));
-        content.addSubview(&concurrent_field);
+        download.addSubview(&concurrent_field);
 
-        add_label(s.label_speed_limit, 20.0, 514.0, panel_w - 40.0);
+        add_label(&download, s.label_speed_limit, 20.0, 124.0, page_w - 40.0);
         let speed_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 484.0), CGSize::new(panel_w - 40.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 94.0), CGSize::new(page_w - 40.0, 24.0)),
         );
         speed_field.setStringValue(&ns_str(&(cfg.speed_limit_bps / 1024).to_string()));
-        content.addSubview(&speed_field);
+        download.addSubview(&speed_field);
 
-        add_label(s.label_proxy, 20.0, 454.0, panel_w - 40.0);
+        add_label(&download, s.label_proxy, 20.0, 64.0, page_w - 40.0);
         let proxy_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 424.0), CGSize::new(panel_w - 40.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 34.0), CGSize::new(page_w - 40.0, 24.0)),
         );
         proxy_field.setPlaceholderString(Some(&ns_str(s.placeholder_proxy)));
         if let Some(p) = &cfg.proxy_url {
             proxy_field.setStringValue(&ns_str(p));
         }
-        content.addSubview(&proxy_field);
+        download.addSubview(&proxy_field);
 
-        add_label(s.label_hf_token, 20.0, 394.0, 300.0);
-        let hf_token_field = NSTextField::initWithFrame(
+        add_label(&tools, s.label_hf_token, 20.0, 252.0, 420.0);
+        let hf_token_field = NSSecureTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(20.0, 364.0), CGSize::new(300.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 224.0), CGSize::new(420.0, 24.0)),
         );
         hf_token_field.setPlaceholderString(Some(&ns_str(s.placeholder_hf_token)));
         if let Some(tok) = &cfg.hf_token {
             hf_token_field.setStringValue(&ns_str(tok));
         }
-        content.addSubview(&hf_token_field);
+        tools.addSubview(&hf_token_field);
 
-        add_label("HF Cap", 332.0, 394.0, 108.0);
+        add_label(&tools, s.label_hf_anon_cap, 20.0, 190.0, 420.0);
         let hf_cap_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(332.0, 364.0), CGSize::new(108.0, 24.0)),
+            CGRect::new(CGPoint::new(20.0, 162.0), CGSize::new(108.0, 24.0)),
         );
         hf_cap_field.setStringValue(&ns_str(&cfg.hf_anon_max_connections.to_string()));
-        content.addSubview(&hf_cap_field);
+        tools.addSubview(&hf_cap_field);
 
-        add_label(s.label_media_tools, 20.0, 334.0, panel_w - 40.0);
+        add_label(&tools, s.label_media_tools, 20.0, 124.0, page_w - 40.0);
         let tools_ready = shared.manager.media_tools_status().is_ready();
         let media_status_label = NSTextField::labelWithString(
             &ns_str(if tools_ready {
@@ -3225,7 +3370,7 @@ impl AppDelegate {
             mtm,
         );
         media_status_label.setFrame(CGRect::new(
-            CGPoint::new(20.0, 306.0),
+            CGPoint::new(20.0, 96.0),
             CGSize::new(280.0, 18.0),
         ));
         media_status_label.setFont(Some(&NSFont::systemFontOfSize_weight(
@@ -3233,7 +3378,7 @@ impl AppDelegate {
             unsafe { NSFontWeightRegular },
         )));
         media_status_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        content.addSubview(&media_status_label);
+        tools.addSubview(&media_status_label);
 
         let media_tools_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -3248,13 +3393,13 @@ impl AppDelegate {
             )
         };
         media_tools_btn.setFrame(CGRect::new(
-            CGPoint::new(308.0, 300.0),
+            CGPoint::new(308.0, 90.0),
             CGSize::new(132.0, 32.0),
         ));
         media_tools_btn.setBezelStyle(NSBezelStyle::Push);
-        content.addSubview(&media_tools_btn);
+        tools.addSubview(&media_tools_btn);
 
-        add_label(s.label_browser_ext, 20.0, 274.0, panel_w - 40.0);
+        add_label(&tools, s.label_browser_ext, 20.0, 62.0, page_w - 40.0);
         let bridge_enable_btn = unsafe {
             NSButton::checkboxWithTitle_target_action(
                 &ns_str(s.browser_ext_enable),
@@ -3264,7 +3409,7 @@ impl AppDelegate {
             )
         };
         bridge_enable_btn.setFrame(CGRect::new(
-            CGPoint::new(20.0, 244.0),
+            CGPoint::new(20.0, 32.0),
             CGSize::new(136.0, 22.0),
         ));
         bridge_enable_btn.setState(if cfg.browser_bridge_enabled {
@@ -3272,15 +3417,15 @@ impl AppDelegate {
         } else {
             NSControlStateValueOff
         });
-        content.addSubview(&bridge_enable_btn);
+        tools.addSubview(&bridge_enable_btn);
 
-        add_label(s.browser_ext_port_label, 160.0, 246.0, 56.0);
+        add_label(&tools, s.browser_ext_port_label, 160.0, 34.0, 56.0);
         let bridge_port_field = NSTextField::initWithFrame(
             mtm.alloc(),
-            CGRect::new(CGPoint::new(220.0, 244.0), CGSize::new(78.0, 24.0)),
+            CGRect::new(CGPoint::new(220.0, 32.0), CGSize::new(78.0, 24.0)),
         );
         bridge_port_field.setStringValue(&ns_str(&cfg.browser_bridge_port.to_string()));
-        content.addSubview(&bridge_port_field);
+        tools.addSubview(&bridge_port_field);
 
         let ext_guide_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -3291,13 +3436,13 @@ impl AppDelegate {
             )
         };
         ext_guide_btn.setFrame(CGRect::new(
-            CGPoint::new(308.0, 240.0),
+            CGPoint::new(308.0, 28.0),
             CGSize::new(132.0, 32.0),
         ));
         ext_guide_btn.setBezelStyle(NSBezelStyle::Push);
-        content.addSubview(&ext_guide_btn);
+        tools.addSubview(&ext_guide_btn);
 
-        add_label(s.label_theme, 20.0, 214.0, panel_w - 40.0);
+        add_label(&general, s.label_theme, 20.0, 246.0, page_w - 40.0);
         let theme_system_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
                 &ns_str(s.theme_system),
@@ -3307,7 +3452,7 @@ impl AppDelegate {
             )
         };
         theme_system_btn.setFrame(CGRect::new(
-            CGPoint::new(20.0, 186.0),
+            CGPoint::new(20.0, 216.0),
             CGSize::new(112.0, 22.0),
         ));
         theme_system_btn.setState(if cfg.theme == ThemeMode::System {
@@ -3315,7 +3460,7 @@ impl AppDelegate {
         } else {
             NSControlStateValueOff
         });
-        content.addSubview(&theme_system_btn);
+        general.addSubview(&theme_system_btn);
 
         let theme_light_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
@@ -3326,7 +3471,7 @@ impl AppDelegate {
             )
         };
         theme_light_btn.setFrame(CGRect::new(
-            CGPoint::new(138.0, 186.0),
+            CGPoint::new(138.0, 216.0),
             CGSize::new(88.0, 22.0),
         ));
         theme_light_btn.setState(if cfg.theme == ThemeMode::Light {
@@ -3334,7 +3479,7 @@ impl AppDelegate {
         } else {
             NSControlStateValueOff
         });
-        content.addSubview(&theme_light_btn);
+        general.addSubview(&theme_light_btn);
 
         let theme_dark_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
@@ -3345,7 +3490,7 @@ impl AppDelegate {
             )
         };
         theme_dark_btn.setFrame(CGRect::new(
-            CGPoint::new(232.0, 186.0),
+            CGPoint::new(232.0, 216.0),
             CGSize::new(88.0, 22.0),
         ));
         theme_dark_btn.setState(if cfg.theme == ThemeMode::Dark {
@@ -3353,9 +3498,9 @@ impl AppDelegate {
         } else {
             NSControlStateValueOff
         });
-        content.addSubview(&theme_dark_btn);
+        general.addSubview(&theme_dark_btn);
 
-        add_label(s.label_close_action, 20.0, 154.0, panel_w - 40.0);
+        add_label(&general, s.label_close_action, 20.0, 168.0, page_w - 40.0);
         let close_min_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
                 &ns_str(s.close_minimize),
@@ -3365,7 +3510,7 @@ impl AppDelegate {
             )
         };
         close_min_btn.setFrame(CGRect::new(
-            CGPoint::new(20.0, 126.0),
+            CGPoint::new(20.0, 138.0),
             CGSize::new(196.0, 22.0),
         ));
         close_min_btn.setState(if cfg.minimize_to_tray {
@@ -3373,7 +3518,7 @@ impl AppDelegate {
         } else {
             NSControlStateValueOff
         });
-        content.addSubview(&close_min_btn);
+        general.addSubview(&close_min_btn);
 
         let close_quit_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
@@ -3384,7 +3529,7 @@ impl AppDelegate {
             )
         };
         close_quit_btn.setFrame(CGRect::new(
-            CGPoint::new(222.0, 126.0),
+            CGPoint::new(222.0, 138.0),
             CGSize::new(140.0, 22.0),
         ));
         close_quit_btn.setState(if !cfg.minimize_to_tray {
@@ -3392,9 +3537,9 @@ impl AppDelegate {
         } else {
             NSControlStateValueOff
         });
-        content.addSubview(&close_quit_btn);
+        general.addSubview(&close_quit_btn);
 
-        add_label(s.label_language, 20.0, 96.0, 140.0);
+        add_label(&general, s.label_language, 20.0, 90.0, 140.0);
         let lang_zh_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
                 &ns_str("简体中文"),
@@ -3404,7 +3549,7 @@ impl AppDelegate {
             )
         };
         lang_zh_btn.setFrame(CGRect::new(
-            CGPoint::new(20.0, 68.0),
+            CGPoint::new(20.0, 60.0),
             CGSize::new(100.0, 22.0),
         ));
         lang_zh_btn.setState(if cfg.language == Language::ZhCn {
@@ -3412,7 +3557,7 @@ impl AppDelegate {
         } else {
             NSControlStateValueOff
         });
-        content.addSubview(&lang_zh_btn);
+        general.addSubview(&lang_zh_btn);
 
         let lang_en_btn = unsafe {
             NSButton::radioButtonWithTitle_target_action(
@@ -3423,7 +3568,7 @@ impl AppDelegate {
             )
         };
         lang_en_btn.setFrame(CGRect::new(
-            CGPoint::new(124.0, 68.0),
+            CGPoint::new(124.0, 60.0),
             CGSize::new(90.0, 22.0),
         ));
         lang_en_btn.setState(if cfg.language == Language::EnUs {
@@ -3431,7 +3576,7 @@ impl AppDelegate {
         } else {
             NSControlStateValueOff
         });
-        content.addSubview(&lang_en_btn);
+        general.addSubview(&lang_en_btn);
 
         let about_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
@@ -3506,6 +3651,16 @@ impl AppDelegate {
         self.update_settings_media_status();
     }
 
+    fn refresh_update_button(&self, shared: &SharedUi) {
+        if let Some(button) = self.ivars().update_button.borrow().as_ref() {
+            let lang = shared.cached_snapshot.borrow().config.language;
+            let label = shared.updater.label(lang);
+            if button.title().to_string() != label {
+                button.setTitle(&ns_str(label));
+            }
+        }
+    }
+
     fn open_about_modal(&self, mtm: MainThreadMarker) {
         if let Some(old) = self.ivars().about_panel.borrow_mut().take() {
             old.close();
@@ -3571,7 +3726,7 @@ impl AppDelegate {
 
         let updates_btn = unsafe {
             NSButton::buttonWithTitle_target_action(
-                &ns_str(s.btn_check_updates),
+                &ns_str(shared.updater.label(lang)),
                 Some(self),
                 Some(sel!(onAboutCheckUpdates:)),
                 mtm,
@@ -3584,6 +3739,7 @@ impl AppDelegate {
         updates_btn.setBezelStyle(NSBezelStyle::Push);
         updates_btn.setKeyEquivalent(&ns_str("\r"));
         content.addSubview(&updates_btn);
+        *self.ivars().update_button.borrow_mut() = Some(updates_btn);
 
         panel.makeKeyAndOrderFront(None);
         *self.ivars().about_panel.borrow_mut() = Some(panel);

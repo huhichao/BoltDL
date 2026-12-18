@@ -277,12 +277,188 @@ pub enum FilterTab {
 }
 
 impl FilterTab {
-    pub fn matches(self, task: &DownloadTask) -> bool {
+    fn accepts(self, status: &TaskStatus) -> bool {
         match self {
             Self::All => true,
-            Self::Active => !matches!(task.status, TaskStatus::Completed | TaskStatus::Canceled),
-            Self::Completed => matches!(task.status, TaskStatus::Completed),
+            Self::Active => !status.is_terminal(),
+            Self::Completed => matches!(status, TaskStatus::Completed),
         }
+    }
+
+    pub fn matches(self, task: &DownloadTask, query: &str) -> bool {
+        self.accepts(&task.status)
+            && (query.is_empty() || task.filename.to_lowercase().contains(query))
+    }
+
+    pub fn tabs(
+        tasks: &[DownloadTask],
+        lang: Language,
+        query: &str,
+    ) -> [(Self, &'static str, usize); 3] {
+        let s = tr(lang);
+        let mut tabs = [
+            (Self::All, s.nav_all, 0),
+            (Self::Active, s.nav_active, 0),
+            (Self::Completed, s.nav_completed, 0),
+        ];
+        for task in tasks.iter().filter(|t| Self::All.matches(t, query)) {
+            for (tab, _, count) in &mut tabs {
+                *count += usize::from(tab.accepts(&task.status));
+            }
+        }
+        tabs
+    }
+}
+
+pub struct CardLayout {
+    pub height: i32,
+    pub meta_y: i32,
+    pub segments: bool,
+    pub progress: bool,
+}
+
+pub fn card_layout(task: &DownloadTask) -> CardLayout {
+    let segments = task.segments.len() > 1
+        && matches!(task.status, TaskStatus::Downloading | TaskStatus::Paused);
+    let progress = !matches!(task.status, TaskStatus::Completed);
+    let (height, meta_y) = if !progress {
+        (70, 36)
+    } else if segments {
+        (106, 66)
+    } else {
+        (86, 54)
+    };
+    CardLayout {
+        height,
+        meta_y,
+        segments,
+        progress,
+    }
+}
+
+// Batch operations always apply to the full queue, even while searching.
+pub fn batch_actions(tasks: &[DownloadTask]) -> [bool; 3] {
+    [
+        tasks.iter().any(|t| t.status.is_active()),
+        tasks
+            .iter()
+            .any(|t| matches!(t.status, TaskStatus::Paused | TaskStatus::Failed(_))),
+        tasks.iter().any(|t| t.status.is_terminal()),
+    ]
+}
+
+pub fn localized(lang: Language, zh: &'static str, en: &'static str) -> &'static str {
+    if lang == Language::ZhCn {
+        zh
+    } else {
+        en
+    }
+}
+
+pub fn search_hint(lang: Language) -> &'static str {
+    localized(lang, "搜索文件名", "Search filenames")
+}
+
+pub fn empty_text(
+    lang: Language,
+    filtered: bool,
+    subtitle: &'static str,
+) -> (&'static str, &'static str) {
+    if filtered {
+        (
+            localized(lang, "没有匹配的任务", "No matching tasks"),
+            localized(
+                lang,
+                "试试其他关键词或任务分类",
+                "Try another search or category",
+            ),
+        )
+    } else {
+        (tr(lang).empty_title, subtitle)
+    }
+}
+
+pub struct DownloadSettings<'a> {
+    pub dir: &'a str,
+    pub threads: &'a str,
+    pub concurrent: &'a str,
+    pub speed: &'a str,
+    pub port: &'a str,
+    pub hf_cap: &'a str,
+}
+
+impl DownloadSettings<'_> {
+    pub fn apply(&self, cfg: &mut boltdl_core::AppConfig) -> Result<(), &'static str> {
+        let lang = cfg.language;
+        if self.dir.trim().is_empty() {
+            return Err(localized(
+                lang,
+                "请选择下载目录。",
+                "Choose a download folder.",
+            ));
+        }
+        let threads = self
+            .threads
+            .trim()
+            .parse()
+            .ok()
+            .filter(|v| (1..=32).contains(v))
+            .ok_or(localized(
+                lang,
+                "分片数应为 1–32。",
+                "Segments must be between 1 and 32.",
+            ))?;
+        let concurrent = self
+            .concurrent
+            .trim()
+            .parse()
+            .ok()
+            .filter(|v| (1..=16).contains(v))
+            .ok_or(localized(
+                lang,
+                "同时下载任务数应为 1–16。",
+                "Concurrent downloads must be between 1 and 16.",
+            ))?;
+        let speed = self
+            .speed
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .and_then(|v| v.checked_mul(1024))
+            .ok_or(localized(
+                lang,
+                "限速请输入有效的非负整数，0 表示不限速。",
+                "Enter a valid whole number for speed, or 0 for unlimited.",
+            ))?;
+        let port = self
+            .port
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|v| *v >= 1024)
+            .ok_or(localized(
+                lang,
+                "浏览器扩展端口应为 1024–65535。",
+                "Extension port must be between 1024 and 65535.",
+            ))?;
+        let cap = self
+            .hf_cap
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|v| *v <= 32)
+            .ok_or(localized(
+                lang,
+                "Hugging Face 匿名连接上限应为 0–32。",
+                "Hugging Face anonymous connections must be between 0 and 32.",
+            ))?;
+        cfg.default_dir = self.dir.trim().into();
+        cfg.default_connections = threads;
+        cfg.max_concurrent_tasks = concurrent;
+        cfg.speed_limit_bps = speed;
+        cfg.browser_bridge_port = port;
+        cfg.hf_anon_max_connections = cap;
+        Ok(())
     }
 }
 
@@ -520,10 +696,7 @@ pub fn format_task_meta(task: &DownloadTask, lang: Language, max_err_chars: usiz
                     &h[..h.len().min(12)]
                 )
             } else {
-                format!(
-                    "{} · 100%",
-                    format_bytes(task.total_size.unwrap_or(task.downloaded_bytes))
-                )
+                format_bytes(task.total_size.unwrap_or(task.downloaded_bytes))
             }
         }
         _ => {
@@ -769,6 +942,92 @@ mod tests {
             completed_at: None,
             sha256: None,
         }
+    }
+
+    #[test]
+    fn search_and_counts_use_the_same_status_rules() {
+        let tasks: Vec<_> = [
+            TaskStatus::Downloading,
+            TaskStatus::Probing,
+            TaskStatus::Queued,
+            TaskStatus::Paused,
+            TaskStatus::Failed("error".into()),
+            TaskStatus::Completed,
+            TaskStatus::Canceled,
+        ]
+        .into_iter()
+        .map(|status| {
+            let mut task = make_task(PathBuf::new(), "镜像.ISO");
+            task.status = status;
+            task
+        })
+        .collect();
+        let tabs = FilterTab::tabs(&tasks, Language::ZhCn, "镜像.iso");
+        assert_eq!(tabs.map(|(_, _, n)| n), [7, 5, 1]);
+        for (tab, _, count) in tabs {
+            assert_eq!(
+                tasks.iter().filter(|t| tab.matches(t, "iso")).count(),
+                count
+            );
+            assert!(!tasks.iter().any(|t| tab.matches(t, "zip")));
+        }
+        assert_eq!(batch_actions(&[]), [false; 3]);
+        assert_eq!(batch_actions(&tasks), [true; 3]);
+        assert_eq!(batch_actions(&tasks[3..5]), [false, true, false]);
+        assert!(card_layout(&tasks[5]).height < card_layout(&tasks[0]).height);
+        assert!(!card_layout(&tasks[5]).progress);
+    }
+
+    #[test]
+    fn settings_validate_before_applying_any_edits() {
+        let mut cfg = boltdl_core::AppConfig::default();
+        let original = cfg.default_dir.clone();
+        let valid = DownloadSettings {
+            dir: "downloads",
+            threads: "32",
+            concurrent: "16",
+            speed: " 42 ",
+            port: "65535",
+            hf_cap: "0",
+        };
+        for invalid in [
+            DownloadSettings { dir: "  ", ..valid },
+            DownloadSettings {
+                threads: "0",
+                ..valid
+            },
+            DownloadSettings {
+                concurrent: "17",
+                ..valid
+            },
+            DownloadSettings {
+                speed: "18446744073709551615",
+                ..valid
+            },
+            DownloadSettings {
+                speed: "-1",
+                ..valid
+            },
+            DownloadSettings {
+                port: "1023",
+                ..valid
+            },
+            DownloadSettings {
+                port: "65536",
+                ..valid
+            },
+            DownloadSettings {
+                hf_cap: "33",
+                ..valid
+            },
+        ] {
+            assert!(invalid.apply(&mut cfg).is_err());
+            assert_eq!(cfg.default_dir, original);
+        }
+        valid.apply(&mut cfg).unwrap();
+        assert_eq!(cfg.speed_limit_bps, 42 * 1024);
+        assert_eq!(cfg.browser_bridge_port, 65535);
+        assert_eq!(cfg.hf_anon_max_connections, 0);
     }
 
     #[test]
